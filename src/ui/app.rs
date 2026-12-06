@@ -1,0 +1,881 @@
+use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager};
+use crate::model::plugin::{PluginCache, PluginDescriptor};
+use crate::model::session::{InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute};
+use crate::theme::{apply_studio_one_theme, S1Colors};
+use crate::ui::browser::draw_browser;
+use crate::ui::console::{draw_console, ConsoleState};
+use crate::ui::inspector::draw_inspector;
+use crate::ui::settings_modal::draw_settings_modal;
+use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
+use crate::ui::{BrowserTab, UiAction};
+use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
+use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct PeakHoldEntry {
+    hold_l: f32,
+    hold_r: f32,
+    updated_l: Instant,
+    updated_r: Instant,
+}
+
+pub struct LightningDawApp {
+    session: Session,
+    engine: AudioEngine,
+    midi: MidiManager,
+    devices: AudioDeviceLists,
+    midi_ports: Vec<String>,
+    plugin_cache: PluginCache,
+    selected_track_id: TrackId,
+    show_inspector: bool,
+    show_browser: bool,
+    show_settings: bool,
+    console_narrow: bool,
+    renaming_track: Option<TrackId>,
+    browser_tab: BrowserTab,
+    browser_search: String,
+    dragging_plugin: Option<PluginDescriptor>,
+    new_scan_path_input: String,
+    status_message: String,
+    scan_rx: Option<Receiver<Vec<PluginDescriptor>>>,
+    test_note_off_at: Option<Instant>,
+    open_editors: HashMap<InsertId, Arc<AtomicBool>>,
+    pending_drops: Vec<Arc<Mutex<Vst3Instance>>>,
+    peak_holds: HashMap<TrackId, PeakHoldEntry>,
+}
+
+impl LightningDawApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_studio_one_theme(&cc.egui_ctx);
+
+        let plugin_cache = PluginCache::load_from_disk();
+        let syncroom_plugin = plugin_cache
+            .plugins
+            .iter()
+            .find(|p| p.is_syncroom())
+            .cloned();
+
+        let mut session = Session::new_syncroom_template(syncroom_plugin);
+        let mut engine = AudioEngine::new(&session);
+        let devices = AudioEngine::list_devices();
+        let midi_ports = MidiManager::list_input_ports();
+        let mut midi = MidiManager::new();
+
+        if let Some(first_midi) = midi_ports.first() {
+            if midi
+                .connect(Some(first_midi), engine.midi_tx.clone())
+                .is_ok()
+            {
+                session.audio_config.midi_input_port = Some(first_midi.clone());
+            }
+        }
+
+        let status = match engine.start(&session.audio_config) {
+            Ok(()) => format!(
+                "Ready · {} ({} Hz)",
+                engine.active_output_name, engine.actual_sample_rate
+            ),
+            Err(e) => format!("Audio 未起動: {}", e),
+        };
+
+        let mut app = Self {
+            selected_track_id: session.tracks.first().map(|t| t.id).unwrap_or(0),
+            session,
+            engine,
+            midi,
+            devices,
+            midi_ports,
+            plugin_cache,
+            show_inspector: true,
+            show_browser: true,
+            show_settings: false,
+            console_narrow: false,
+            renaming_track: None,
+            browser_tab: BrowserTab::All,
+            browser_search: String::new(),
+            dragging_plugin: None,
+            new_scan_path_input: String::new(),
+            status_message: status,
+            scan_rx: None,
+            test_note_off_at: None,
+            open_editors: HashMap::new(),
+            pending_drops: Vec::new(),
+            peak_holds: HashMap::new(),
+        };
+
+        app.instantiate_all_session_plugins();
+        app.engine.sync_session(&app.session);
+
+        if app.plugin_cache.plugins.is_empty() {
+            app.start_background_scan();
+        }
+
+        app
+    }
+
+    fn start_background_scan(&mut self) {
+        if self.scan_rx.is_some() {
+            return;
+        }
+        let paths = self.plugin_cache.scan_paths.clone();
+        let (tx, rx) = bounded(1);
+        self.scan_rx = Some(rx);
+        self.status_message = "VST3 プラグインをスキャン中...".to_string();
+
+        std::thread::spawn(move || {
+            let found = scan_vst3_paths(&paths);
+            let _ = tx.send(found);
+        });
+    }
+
+    fn retire_plugins(&mut self, ids: &[InsertId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut removed = Vec::with_capacity(ids.len());
+        {
+            let mut reg = self.engine.plugins.lock();
+            for id in ids {
+                self.open_editors.remove(id);
+                if let Some(arc) = reg.remove(id) {
+                    removed.push(arc);
+                }
+            }
+        }
+        for arc in removed {
+            arc.lock().close_editor();
+            self.pending_drops.push(arc);
+        }
+        self.engine.notify_plugins_changed();
+    }
+
+    fn retire_all_plugins(&mut self) {
+        let all_ids: Vec<InsertId> = self.engine.plugins.lock().keys().copied().collect();
+        self.retire_plugins(&all_ids);
+    }
+
+    fn drain_pending_drops(&mut self) {
+        self.pending_drops.retain(|arc| Arc::strong_count(arc) > 1);
+    }
+
+    fn instantiate_all_session_plugins(&mut self) {
+        let sr = self.engine.actual_sample_rate;
+        let bs = self.engine.actual_buffer_size as usize;
+
+        let all_inserts: Vec<InsertSlot> = self
+            .session
+            .tracks
+            .iter()
+            .chain(std::iter::once(&self.session.master))
+            .flat_map(|t| t.inserts.clone())
+            .collect();
+
+        for ins in all_inserts {
+            if self.engine.plugins.lock().contains_key(&ins.id) {
+                continue;
+            }
+            match Vst3Instance::load(ins.plugin.clone(), sr, bs) {
+                Ok(mut inst) => {
+                    if let Some(ref hex) = ins.state_hex {
+                        inst.load_state_hex(hex);
+                    }
+                    self.engine
+                        .plugins
+                        .lock()
+                        .insert(ins.id, Arc::new(Mutex::new(inst)));
+                    self.engine.notify_plugins_changed();
+                }
+                Err(e) => {
+                    self.status_message = format!("VST3ロード失敗 ({}): {}", ins.plugin.name, e);
+                }
+            }
+        }
+    }
+
+    fn capture_all_plugin_states(&mut self) {
+        let registry = self.engine.plugins.lock().clone();
+        for tr in self
+            .session
+            .tracks
+            .iter_mut()
+            .chain(std::iter::once(&mut self.session.master))
+        {
+            for ins in &mut tr.inserts {
+                if let Some(inst_arc) = registry.get(&ins.id) {
+                    let inst = inst_arc.lock();
+                    ins.state_hex = inst.save_state_hex();
+                }
+            }
+        }
+    }
+
+    fn open_plugin_editor(&mut self, track_id: TrackId, insert_id: InsertId) {
+        let title = self
+            .session
+            .find_track(track_id)
+            .and_then(|tr| {
+                tr.inserts
+                    .iter()
+                    .find(|i| i.id == insert_id)
+                    .map(|i| format!("{} — {} | Lightning DAW", i.plugin.name, tr.name))
+            })
+            .unwrap_or_else(|| "VST3 Editor | Lightning DAW".to_string());
+
+        let inst_opt = self.engine.plugins.lock().get(&insert_id).cloned();
+        if let Some(inst_arc) = inst_opt {
+            let mut inst = inst_arc.lock();
+            match inst.open_editor(&title) {
+                Ok(closed_flag) => {
+                    self.open_editors.insert(insert_id, closed_flag);
+                    self.status_message =
+                        format!("エディタを開きました: {}", inst.descriptor.name);
+                }
+                Err(e) => {
+                    self.status_message = format!("エディタ表示エラー: {}", e);
+                }
+            }
+        }
+    }
+
+    fn insert_plugin_on_track(
+        &mut self,
+        track_id: TrackId,
+        plugin: PluginDescriptor,
+    ) -> Option<InsertId> {
+        self.session.find_track(track_id)?;
+        let sr = self.engine.actual_sample_rate;
+        let bs = self.engine.actual_buffer_size as usize;
+        match Vst3Instance::load(plugin.clone(), sr, bs) {
+            Ok(inst) => {
+                let ins_id = self.session.alloc_insert_id();
+                self.engine
+                    .plugins
+                    .lock()
+                    .insert(ins_id, Arc::new(Mutex::new(inst)));
+                self.engine.notify_plugins_changed();
+                if let Some(tr) = self.session.find_track_mut(track_id) {
+                    tr.inserts.push(InsertSlot {
+                        id: ins_id,
+                        plugin: plugin.clone(),
+                        enabled: true,
+                        state_hex: None,
+                    });
+                    self.status_message = format!("{} を {} に挿入しました", plugin.name, tr.name);
+                }
+                Some(ins_id)
+            }
+            Err(e) => {
+                self.status_message = format!("プラグイン起動エラー ({}): {}", plugin.name, e);
+                None
+            }
+        }
+    }
+
+    fn save_session_as(&mut self) {
+        self.capture_all_plugin_states();
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Lightning Session", &["ldaw"])
+            .set_file_name("session.ldaw")
+            .save_file()
+        {
+            match self.session.save_to_file(path) {
+                Ok(()) => self.status_message = "セッションを保存しました".to_string(),
+                Err(e) => self.status_message = format!("保存エラー: {}", e),
+            }
+        }
+    }
+
+    fn handle_actions(&mut self, actions: Vec<UiAction>) {
+        for action in actions {
+            match action {
+                UiAction::SelectTrack(id) => {
+                    self.selected_track_id = id;
+                }
+                UiAction::ClearAllMutes => {
+                    for tr in &mut self.session.tracks {
+                        tr.mute = false;
+                    }
+                    self.session.master.mute = false;
+                }
+                UiAction::ClearAllSolos => {
+                    for tr in &mut self.session.tracks {
+                        tr.solo = false;
+                    }
+                }
+                UiAction::AddTrack(kind) => {
+                    let prefix = match kind {
+                        TrackKind::Audio => "Audio",
+                        TrackKind::Instrument => "Inst",
+                        TrackKind::FxBus => "FX Bus",
+                        TrackKind::SyncroomBus => "SYNCROOM",
+                        TrackKind::Master => "Main",
+                    };
+                    let mut n = 1usize;
+                    let default_name = loop {
+                        let cand = if kind == TrackKind::SyncroomBus && n == 1 {
+                            prefix.to_string()
+                        } else {
+                            format!("{} {}", prefix, n)
+                        };
+                        if !self.session.tracks.iter().any(|t| t.name == cand) {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    let tr = self.session.create_track(default_name, kind);
+                    self.selected_track_id = tr.id;
+                    self.session.tracks.push(tr);
+                }
+                UiAction::DeleteTrack(id) => {
+                    if id == 0 {
+                        continue;
+                    }
+                    if let Some(pos) = self.session.tracks.iter().position(|t| t.id == id) {
+                        let removed = self.session.tracks.remove(pos);
+                        for tr in &mut self.session.tracks {
+                            if tr.output == TrackOutputRoute::Bus(id) {
+                                tr.output = TrackOutputRoute::Master;
+                            }
+                            tr.sends.retain(|s| s.target_bus_id != id);
+                        }
+                        self.engine.sync_session(&self.session);
+                        let retired_ids: Vec<InsertId> =
+                            removed.inserts.iter().map(|i| i.id).collect();
+                        self.retire_plugins(&retired_ids);
+
+                        if self.selected_track_id == id {
+                            self.selected_track_id =
+                                self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+                        }
+                    }
+                }
+                UiAction::InsertPlugin { track_id, plugin } => {
+                    let _ = self.insert_plugin_on_track(track_id, plugin);
+                }
+                UiAction::ToggleInsertBypass {
+                    track_id,
+                    insert_id,
+                } => {
+                    if let Some(tr) = self.session.find_track_mut(track_id) {
+                        if let Some(ins) = tr.inserts.iter_mut().find(|i| i.id == insert_id) {
+                            ins.enabled = !ins.enabled;
+                        }
+                    }
+                }
+                UiAction::RemoveInsert {
+                    track_id,
+                    insert_id,
+                } => {
+                    if let Some(tr) = self.session.find_track_mut(track_id) {
+                        tr.inserts.retain(|i| i.id != insert_id);
+                    }
+                    self.engine.sync_session(&self.session);
+                    self.retire_plugins(&[insert_id]);
+                }
+                UiAction::MoveInsert {
+                    track_id,
+                    index,
+                    delta,
+                } => {
+                    if let Some(tr) = self.session.find_track_mut(track_id) {
+                        if let Some(new_idx) = index.checked_add_signed(delta) {
+                            if index < tr.inserts.len() && new_idx < tr.inserts.len() {
+                                tr.inserts.swap(index, new_idx);
+                            }
+                        }
+                    }
+                }
+                UiAction::OpenPluginEditor {
+                    track_id,
+                    insert_id,
+                } => {
+                    self.open_plugin_editor(track_id, insert_id);
+                }
+                UiAction::AddSend {
+                    track_id,
+                    target_bus_id,
+                } => {
+                    if let Some(tr) = self.session.find_track_mut(track_id) {
+                        if !tr.sends.iter().any(|s| s.target_bus_id == target_bus_id) {
+                            tr.sends.push(crate::model::session::SendSlot {
+                                target_bus_id,
+                                level_db: -6.0,
+                                enabled: true,
+                                pre_fader: false,
+                            });
+                        }
+                    }
+                }
+                UiAction::RemoveSend {
+                    track_id,
+                    send_index,
+                } => {
+                    if let Some(tr) = self.session.find_track_mut(track_id) {
+                        if send_index < tr.sends.len() {
+                            tr.sends.remove(send_index);
+                        }
+                    }
+                }
+                UiAction::QuickSyncroomBridge => {
+                    let existing = self
+                        .session
+                        .tracks
+                        .iter()
+                        .chain(std::iter::once(&self.session.master))
+                        .find_map(|tr| {
+                            tr.inserts
+                                .iter()
+                                .find(|i| i.plugin.is_syncroom())
+                                .map(|i| (tr.id, i.id))
+                        });
+
+                    if let Some((tid, iid)) = existing {
+                        self.selected_track_id = tid;
+                        self.open_plugin_editor(tid, iid);
+                    } else if let Some(sr_desc) = self
+                        .plugin_cache
+                        .plugins
+                        .iter()
+                        .find(|p| p.is_syncroom())
+                        .cloned()
+                    {
+                        let sr_bus_id = if let Some(tr) = self
+                            .session
+                            .tracks
+                            .iter()
+                            .find(|t| t.kind == TrackKind::SyncroomBus)
+                        {
+                            tr.id
+                        } else {
+                            let tr = self
+                                .session
+                                .create_track("SYNCROOM", TrackKind::SyncroomBus);
+                            let id = tr.id;
+                            self.session.tracks.push(tr);
+                            id
+                        };
+                        self.selected_track_id = sr_bus_id;
+                        if let Some(iid) = self.insert_plugin_on_track(sr_bus_id, sr_desc) {
+                            self.open_plugin_editor(sr_bus_id, iid);
+                        }
+                    } else {
+                        self.status_message =
+                            "SYNCROOM VST3 が未検出です。「VST3 スキャン」を実行してください。"
+                                .to_string();
+                    }
+                }
+                UiAction::NewSyncroomTemplate => {
+                    let keep_audio_cfg = self.session.audio_config.clone();
+                    let sr = self
+                        .plugin_cache
+                        .plugins
+                        .iter()
+                        .find(|p| p.is_syncroom())
+                        .cloned();
+                    self.session = Session::new_syncroom_template(sr);
+                    self.session.audio_config = keep_audio_cfg;
+                    self.engine.sync_session(&self.session);
+                    self.retire_all_plugins();
+                    self.test_note_off_at = None;
+                    self.selected_track_id =
+                        self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+                    self.instantiate_all_session_plugins();
+                    self.status_message = "SYNCROOM テンプレートを作成しました".to_string();
+                }
+                UiAction::SaveSession => {
+                    self.capture_all_plugin_states();
+                    if let Some(path) = self.session.file_path.clone() {
+                        match self.session.save_to_file(path) {
+                            Ok(()) => self.status_message = "セッションを保存しました".to_string(),
+                            Err(e) => self.status_message = format!("保存エラー: {}", e),
+                        }
+                    } else {
+                        self.save_session_as();
+                    }
+                }
+                UiAction::SaveSessionAs => {
+                    self.save_session_as();
+                }
+                UiAction::OpenSession => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Lightning Session", &["ldaw"])
+                        .pick_file()
+                    {
+                        match Session::load_from_file(path) {
+                            Ok(loaded) => {
+                                let keep_audio_cfg = self.session.audio_config.clone();
+                                self.session = loaded;
+                                self.session.audio_config = keep_audio_cfg;
+                                self.engine.sync_session(&self.session);
+                                self.retire_all_plugins();
+                                self.test_note_off_at = None;
+                                self.selected_track_id =
+                                    self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+                                self.instantiate_all_session_plugins();
+                                self.status_message =
+                                    format!("セッションを読み込みました: {}", self.session.name);
+                            }
+                            Err(e) => self.status_message = format!("読込エラー: {}", e),
+                        }
+                    }
+                }
+                UiAction::RescanPlugins => {
+                    self.start_background_scan();
+                }
+                UiAction::ToggleAudioEngine => {
+                    if self.engine.is_running() {
+                        self.engine.stop();
+                        self.test_note_off_at = None;
+                        self.status_message = "Audio Engine 停止".to_string();
+                    } else {
+                        match self.engine.start(&self.session.audio_config) {
+                            Ok(()) => {
+                                self.status_message = format!(
+                                    "Audio Engine 起動: {}",
+                                    self.engine.active_output_name
+                                );
+                            }
+                            Err(e) => self.status_message = format!("Audio 起動エラー: {}", e),
+                        }
+                    }
+                }
+                UiAction::ApplyAudioMidiSettings => {
+                    let prev_sr = self.engine.actual_sample_rate;
+                    self.devices = AudioEngine::list_devices();
+                    self.midi_ports = MidiManager::list_input_ports();
+                    let midi_res = self.midi.connect(
+                        self.session.audio_config.midi_input_port.as_deref(),
+                        self.engine.midi_tx.clone(),
+                    );
+                    match self.engine.start(&self.session.audio_config) {
+                        Ok(()) => {
+                            let new_sr = self.engine.actual_sample_rate;
+                            if new_sr != prev_sr {
+                                let bs = self.engine.actual_buffer_size as usize;
+                                let reg = self.engine.plugins.lock().clone();
+                                for inst_arc in reg.values() {
+                                    inst_arc.lock().reconfigure(new_sr, bs);
+                                }
+                            }
+                            let midi_info = match midi_res {
+                                Ok(Some(p)) => format!(" / MIDI: {}", p),
+                                Ok(None) => String::new(),
+                                Err(e) => format!(" / MIDI Err: {}", e),
+                            };
+                            self.status_message = format!(
+                                "設定適用完了: {} ({} Hz){}",
+                                self.engine.active_output_name, new_sr, midi_info
+                            );
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Audio 再起動エラー: {}", e);
+                        }
+                    }
+                }
+                UiAction::SendTestMidiNote => {
+                    if self.test_note_off_at.is_some() {
+                        let _ = self.engine.midi_tx.try_send(MidiEvent::NoteOff {
+                            channel: 0,
+                            note: 60,
+                            velocity: 0.0,
+                        });
+                    }
+                    let _ = self.engine.midi_tx.try_send(MidiEvent::NoteOn {
+                        channel: 0,
+                        note: 60,
+                        velocity: 0.8,
+                    });
+                    self.test_note_off_at = Some(Instant::now() + Duration::from_millis(350));
+                }
+            }
+        }
+    }
+
+    fn update_peak_holds(
+        &mut self,
+        meters: &HashMap<TrackId, crate::audio::MeterLevels>,
+    ) -> HashMap<TrackId, (f32, f32)> {
+        let now = Instant::now();
+        let hold_dur = Duration::from_millis(1200);
+        let mut out = HashMap::with_capacity(meters.len());
+        for (&id, lv) in meters {
+            let entry = self.peak_holds.entry(id).or_insert(PeakHoldEntry {
+                hold_l: 0.0,
+                hold_r: 0.0,
+                updated_l: now,
+                updated_r: now,
+            });
+            if lv.peak_l >= entry.hold_l {
+                entry.hold_l = lv.peak_l;
+                entry.updated_l = now;
+            } else if now.duration_since(entry.updated_l) > hold_dur {
+                entry.hold_l *= 0.90;
+            }
+            if lv.peak_r >= entry.hold_r {
+                entry.hold_r = lv.peak_r;
+                entry.updated_r = now;
+            } else if now.duration_since(entry.updated_r) > hold_dur {
+                entry.hold_r *= 0.90;
+            }
+            out.insert(id, (entry.hold_l, entry.hold_r));
+        }
+        out
+    }
+}
+
+impl eframe::App for LightningDawApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(33));
+
+        self.drain_pending_drops();
+
+        if let Some(off_at) = self.test_note_off_at {
+            if Instant::now() >= off_at {
+                let _ = self.engine.midi_tx.try_send(MidiEvent::NoteOff {
+                    channel: 0,
+                    note: 60,
+                    velocity: 0.0,
+                });
+                self.test_note_off_at = None;
+            }
+        }
+
+        if let Some(ref rx) = self.scan_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    let count = found.len();
+                    let has_sr = found.iter().any(|p| p.is_syncroom());
+                    self.plugin_cache.plugins = found;
+                    self.plugin_cache.save_to_disk();
+                    self.scan_rx = None;
+                    self.status_message = if has_sr {
+                        format!("VST3 スキャン完了: {} 個検出 (SYNCROOM 検出済み!)", count)
+                    } else {
+                        format!("VST3 スキャン完了: {} 個検出", count)
+                    };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.status_message =
+                        "VST3 スキャンが中断されました。再度お試しください。".to_string();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        let mut actions = Vec::new();
+        let typing = ctx.wants_keyboard_input();
+        ctx.input(|i| {
+            if !typing {
+                if i.key_pressed(egui::Key::F4) {
+                    self.show_inspector = !self.show_inspector;
+                }
+                if i.key_pressed(egui::Key::F5) {
+                    self.show_browser = !self.show_browser;
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::S) {
+                actions.push(UiAction::SaveSession);
+            }
+        });
+
+        let was_settings_open = self.show_settings;
+
+        // Top Studio One Slim Toolbar
+        egui::TopBottomPanel::top("s1_top_bar")
+            .frame(
+                Frame::new()
+                    .fill(S1Colors::BG_HEADER)
+                    .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                    .inner_margin(Margin::symmetric(8, 5)),
+            )
+            .show(ctx, |ui| {
+                draw_top_bar(
+                    ui,
+                    &self.session,
+                    &mut self.show_inspector,
+                    &mut self.show_settings,
+                    self.scan_rx.is_some(),
+                    &mut actions,
+                );
+            });
+
+        if !was_settings_open && self.show_settings {
+            self.devices = AudioEngine::list_devices();
+            self.midi_ports = MidiManager::list_input_ports();
+        }
+
+        // Bottom Studio One Transport & Panel Switcher Bar
+        egui::TopBottomPanel::bottom("s1_bottom_transport")
+            .frame(
+                Frame::new()
+                    .fill(S1Colors::BG_HEADER)
+                    .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                    .inner_margin(Margin::symmetric(8, 5)),
+            )
+            .show(ctx, |ui| {
+                draw_bottom_transport(
+                    ui,
+                    &mut self.session,
+                    &self.engine,
+                    &self.status_message,
+                    &mut self.show_inspector,
+                    &mut self.show_browser,
+                    &mut actions,
+                );
+            });
+
+        let open_editor_ids: HashSet<InsertId> = self.open_editors.keys().copied().collect();
+
+        // Left Inspector Panel (F4)
+        if self.show_inspector {
+            egui::SidePanel::left("s1_inspector")
+                .resizable(true)
+                .default_width(220.0)
+                .min_width(195.0)
+                .max_width(300.0)
+                .frame(
+                    Frame::new()
+                        .fill(S1Colors::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                        .inner_margin(Margin::same(8)),
+                )
+                .show(ctx, |ui| {
+                    draw_inspector(
+                        ui,
+                        &mut self.session,
+                        self.selected_track_id,
+                        &open_editor_ids,
+                        &mut actions,
+                    );
+                });
+        }
+
+        // Right Plugin Browser Panel (F5)
+        if self.show_browser {
+            egui::SidePanel::right("s1_browser")
+                .resizable(true)
+                .default_width(250.0)
+                .min_width(220.0)
+                .max_width(360.0)
+                .frame(
+                    Frame::new()
+                        .fill(S1Colors::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                        .inner_margin(Margin::same(8)),
+                )
+                .show(ctx, |ui| {
+                    draw_browser(
+                        ui,
+                        &self.plugin_cache.plugins,
+                        &mut self.browser_tab,
+                        &mut self.browser_search,
+                        self.selected_track_id,
+                        &mut self.dragging_plugin,
+                        &mut actions,
+                    );
+                });
+        }
+
+        // Center Studio One Console (Mixer)
+        let meters = self.engine.read_meters();
+        let holds = self.update_peak_holds(&meters);
+        let allow_drop = !self.show_settings;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(S1Colors::BG_DEEP)
+                    .inner_margin(Margin::same(4)),
+            )
+            .show(ctx, |ui| {
+                let mut cstate = ConsoleState {
+                    selected_track_id: self.selected_track_id,
+                    meters: &meters,
+                    peak_holds: &holds,
+                    open_editor_ids: &open_editor_ids,
+                    available_plugins: &self.plugin_cache.plugins,
+                    dragging_plugin: &mut self.dragging_plugin,
+                    renaming_track: &mut self.renaming_track,
+                    narrow_mode: &mut self.console_narrow,
+                    allow_drop,
+                };
+                draw_console(ui, &mut self.session, &mut cstate, &mut actions);
+            });
+
+        // Settings Modal
+        draw_settings_modal(
+            ctx,
+            &mut self.show_settings,
+            &mut self.session.audio_config,
+            &self.devices,
+            &self.midi_ports,
+            &mut self.plugin_cache,
+            &mut self.new_scan_path_input,
+            &mut actions,
+        );
+
+        // Floating drag-and-drop ghost pill
+        if let Some(ref dragged) = self.dragging_plugin {
+            if let Some(pos) = ctx.pointer_interact_pos() {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::new("drag_plugin_ghost"),
+                ));
+                let rect = egui::Rect::from_min_size(
+                    pos + egui::vec2(10.0, -10.0),
+                    egui::vec2(180.0, 24.0),
+                );
+                painter.rect(
+                    rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(38, 55, 74, 240),
+                    Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("+ {}", dragged.name),
+                    FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
+            }
+            if ctx.input(|i| i.pointer.any_released()) {
+                self.dragging_plugin = None;
+            }
+        }
+
+        let had_actions = !actions.is_empty();
+        self.handle_actions(actions);
+        let ui_active = had_actions
+            || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || !i.events.is_empty());
+        if ui_active {
+            self.engine.sync_session(&self.session);
+        }
+
+        // Lock-free poll for closed VST3 editor windows
+        let closed_ids: Vec<InsertId> = self
+            .open_editors
+            .iter()
+            .filter_map(|(&id, flag)| {
+                if flag.load(Ordering::Relaxed) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in closed_ids {
+            self.open_editors.remove(&id);
+            let inst_opt = self.engine.plugins.lock().get(&id).cloned();
+            if let Some(inst_arc) = inst_opt {
+                inst_arc.lock().close_editor();
+            }
+        }
+    }
+}
