@@ -1,60 +1,65 @@
 use egui::{
-    Color32, CornerRadius, FontId, Margin, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Style,
-    Ui, Vec2, Visuals,
+    Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Response, Sense, Shape,
+    Stroke, StrokeKind, Style, TextStyle, Ui, Vec2, Visuals,
 };
 
-/// Studio One 6/7 inspired color palette
+/// Studio One (dark, blue-gray) color palette
 pub struct S1Colors;
 
 impl S1Colors {
-    pub const BG_DEEP: Color32 = Color32::from_rgb(22, 24, 29);
-    pub const BG_LCD: Color32 = Color32::from_rgb(17, 19, 24);
-    pub const BG_PANEL: Color32 = Color32::from_rgb(32, 35, 42);
-    pub const BG_STRIP: Color32 = Color32::from_rgb(41, 45, 53);
-    pub const BG_STRIP_SELECTED: Color32 = Color32::from_rgb(51, 57, 68);
-    pub const BG_SLOT: Color32 = Color32::from_rgb(28, 31, 38);
-    pub const BG_SLOT_ACTIVE: Color32 = Color32::from_rgb(38, 55, 74);
-    pub const BG_HEADER: Color32 = Color32::from_rgb(27, 30, 36);
+    pub const BG_DEEP: Color32 = Color32::from_rgb(27, 30, 35);
+    pub const BG_LCD: Color32 = Color32::from_rgb(19, 21, 25);
+    pub const BG_PANEL: Color32 = Color32::from_rgb(43, 47, 54);
+    pub const BG_STRIP: Color32 = Color32::from_rgb(57, 62, 70);
+    pub const BG_STRIP_SELECTED: Color32 = Color32::from_rgb(76, 83, 94);
+    pub const BG_SLOT: Color32 = Color32::from_rgb(50, 55, 63);
+    pub const BG_SLOT_HOVER: Color32 = Color32::from_rgb(66, 73, 84);
+    pub const BG_HEADER: Color32 = Color32::from_rgb(35, 38, 44);
+    pub const BG_BUTTON: Color32 = Color32::from_rgb(78, 85, 96);
+    pub const BG_BUTTON_HOVER: Color32 = Color32::from_rgb(98, 106, 119);
 
-    pub const BORDER: Color32 = Color32::from_rgb(56, 62, 74);
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 38, 46);
-    pub const BORDER_DARK: Color32 = Color32::from_rgb(18, 20, 24);
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(52, 57, 65);
+    pub const BORDER_DARK: Color32 = Color32::from_rgb(20, 22, 26);
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 233, 240);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 164, 178);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(104, 113, 128);
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(226, 230, 236);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 176, 188);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(118, 126, 139);
 
-    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(45, 146, 235);
-    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(46, 186, 214);
-    pub const SEND_FILL: Color32 = Color32::from_rgb(42, 134, 178);
-    pub const MUTE_RED: Color32 = Color32::from_rgb(214, 72, 72);
-    pub const SOLO_YELLOW: Color32 = Color32::from_rgb(235, 186, 48);
-    pub const MONITOR_BLUE: Color32 = Color32::from_rgb(45, 146, 235);
-    pub const ARM_RED: Color32 = Color32::from_rgb(224, 58, 58);
-    pub const SYNCROOM_GREEN: Color32 = Color32::from_rgb(42, 198, 128);
+    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(72, 160, 228);
+    pub const SEND_FILL: Color32 = Color32::from_rgb(52, 120, 178);
+    pub const SEND_FILL_PRE: Color32 = Color32::from_rgb(168, 132, 44);
+    pub const MUTE_RED: Color32 = Color32::from_rgb(218, 70, 62);
+    pub const SOLO_YELLOW: Color32 = Color32::from_rgb(238, 196, 54);
+    pub const MONITOR_BLUE: Color32 = Color32::from_rgb(72, 160, 228);
+    pub const ARM_RED: Color32 = Color32::from_rgb(226, 52, 52);
+    pub const SYNCROOM_GREEN: Color32 = Color32::from_rgb(42, 190, 124);
+    pub const INSTRUMENT_VIOLET: Color32 = Color32::from_rgb(150, 112, 220);
 
-    pub const METER_GREEN: Color32 = Color32::from_rgb(52, 204, 118);
-    pub const METER_YELLOW: Color32 = Color32::from_rgb(236, 194, 50);
+    pub const METER_BLUE: Color32 = Color32::from_rgb(84, 172, 236);
+    pub const METER_YELLOW: Color32 = Color32::from_rgb(238, 200, 60);
     pub const METER_RED: Color32 = Color32::from_rgb(235, 64, 64);
 }
 
 /// Studio One style track color swatch palette (12 colors)
 pub const S1_TRACK_PALETTE: [[u8; 3]; 12] = [
-    [45, 146, 235],  // S1 Blue
+    [61, 150, 226],  // Blue
     [46, 186, 214],  // Cyan
-    [42, 198, 128],  // SYNCROOM Emerald
+    [42, 190, 124],  // Emerald
     [118, 196, 68],  // Lime
-    [235, 186, 48],  // Amber
+    [235, 190, 52],  // Amber
     [235, 126, 48],  // Orange
     [224, 74, 74],   // Crimson
     [214, 82, 148],  // Magenta
     [156, 108, 224], // Violet
     [104, 124, 218], // Indigo
     [130, 148, 168], // Slate
-    [186, 164, 120], // Warm Sand
+    [186, 164, 120], // Sand
 ];
 
 pub fn apply_studio_one_theme(ctx: &egui::Context) {
+    // Always dark: without this egui follows the OS theme and mixes in light widgets.
+    ctx.set_theme(egui::Theme::Dark);
+
     let mut style = Style::default();
     let mut visuals = Visuals::dark();
 
@@ -62,43 +67,82 @@ pub fn apply_studio_one_theme(ctx: &egui::Context) {
     visuals.panel_fill = S1Colors::BG_PANEL;
     visuals.faint_bg_color = S1Colors::BG_DEEP;
     visuals.extreme_bg_color = S1Colors::BG_LCD;
-    visuals.code_bg_color = S1Colors::BG_SLOT;
+    visuals.code_bg_color = S1Colors::BG_LCD;
 
-    visuals.widgets.noninteractive.bg_fill = S1Colors::BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
+    let r = CornerRadius::same(2);
+    let w = &mut visuals.widgets;
+    w.noninteractive.bg_fill = S1Colors::BG_PANEL;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY);
+    w.noninteractive.corner_radius = r;
 
-    visuals.widgets.inactive.bg_fill = S1Colors::BG_SLOT;
-    visuals.widgets.inactive.weak_bg_fill = S1Colors::BG_SLOT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, S1Colors::BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+    w.inactive.bg_fill = S1Colors::BG_SLOT;
+    w.inactive.weak_bg_fill = S1Colors::BG_SLOT;
+    w.inactive.bg_stroke = Stroke::NONE;
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY);
+    w.inactive.corner_radius = r;
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 59, 71);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 59, 71);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+    w.hovered.bg_fill = S1Colors::BG_SLOT_HOVER;
+    w.hovered.weak_bg_fill = S1Colors::BG_SLOT_HOVER;
+    w.hovered.bg_stroke = Stroke::NONE;
+    w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    w.hovered.corner_radius = r;
+    w.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = S1Colors::ACCENT_BLUE;
-    visuals.widgets.active.weak_bg_fill = S1Colors::ACCENT_BLUE;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(2);
+    w.active.bg_fill = S1Colors::ACCENT_BLUE;
+    w.active.weak_bg_fill = S1Colors::ACCENT_BLUE;
+    w.active.bg_stroke = Stroke::NONE;
+    w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    w.active.corner_radius = r;
+    w.active.expansion = 0.0;
 
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(45, 146, 235, 65);
-    visuals.selection.stroke = Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE);
+    w.open.bg_fill = S1Colors::BG_SLOT_HOVER;
+    w.open.weak_bg_fill = S1Colors::BG_SLOT_HOVER;
+    w.open.bg_stroke = Stroke::NONE;
+    w.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    w.open.corner_radius = r;
 
-    visuals.window_stroke = Stroke::new(1.0_f32, S1Colors::BORDER);
+    visuals.selection.bg_fill = Color32::from_rgb(52, 110, 164);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    visuals.window_stroke = Stroke::new(1.0_f32, S1Colors::BORDER_DARK);
     visuals.window_corner_radius = CornerRadius::same(4);
+    visuals.menu_corner_radius = CornerRadius::same(3);
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(5.0, 4.0);
-    style.spacing.button_padding = Vec2::new(6.0, 3.0);
+    style.spacing.button_padding = Vec2::new(6.0, 2.0);
     style.spacing.window_margin = Margin::same(8);
+    style.spacing.indent = 12.0;
+    style.interaction.selectable_labels = false;
 
-    ctx.set_style(style);
+    for (text_style, font) in style.text_styles.iter_mut() {
+        font.size = match text_style {
+            TextStyle::Small => 9.5,
+            TextStyle::Heading => 14.0,
+            TextStyle::Monospace => 11.0,
+            _ => 11.5,
+        };
+    }
+
+    ctx.all_styles_mut(move |s| *s = style.clone());
+}
+
+/// Readable text color (dark or white) on top of a saturated fill.
+pub fn text_on(fill: Color32) -> Color32 {
+    let lum = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
+    if lum > 150.0 {
+        Color32::from_rgb(18, 20, 24)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Frameless look for menu buttons / drag values placed on a bar.
+pub fn flat_widgets(ui: &mut Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    w.inactive.bg_fill = Color32::TRANSPARENT;
 }
 
 /// Non-linear mixer fader curve matching Studio One:
@@ -123,7 +167,17 @@ pub fn fader_norm_to_db(norm: f32) -> f32 {
     }
 }
 
-/// Studio One style compact toggle button (M, S, Monitor, Arm, Power, etc.)
+fn button_colors(active: bool, active_color: Color32, hovered: bool) -> (Color32, Color32) {
+    if active {
+        (active_color, text_on(active_color))
+    } else if hovered {
+        (S1Colors::BG_BUTTON_HOVER, Color32::WHITE)
+    } else {
+        (S1Colors::BG_BUTTON, Color32::from_rgb(204, 209, 216))
+    }
+}
+
+/// Studio One style compact toggle button (M, S, ...)
 pub fn s1_toggle_button(
     ui: &mut Ui,
     label: &str,
@@ -133,230 +187,425 @@ pub fn s1_toggle_button(
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let bg = if active {
-            active_color
-        } else if response.hovered() {
-            Color32::from_rgb(58, 65, 78)
-        } else {
-            Color32::from_rgb(35, 39, 47)
-        };
-        let border = if active {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 45)
-        } else {
-            S1Colors::BORDER_DARK
-        };
-        let fg = if active {
-            if active_color == S1Colors::SOLO_YELLOW {
-                Color32::from_rgb(20, 22, 26)
-            } else {
-                Color32::WHITE
-            }
-        } else {
-            S1Colors::TEXT_SECONDARY
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(2),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        let (bg, fg) = button_colors(active, active_color, response.hovered());
+        ui.painter().rect_filled(rect, CornerRadius::same(2), bg);
         ui.painter().text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             label,
-            FontId::proportional(10.0),
+            FontId::proportional(10.5),
             fg,
         );
     }
     response
 }
 
-/// Studio One style underline-accent tab button (used in Browser & Bottom Bar)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum S1Icon {
+    Power,
+    Record,
+    Monitor,
+    Metronome,
+    Info,
+}
+
+/// Same as the toggle button but with a painted glyph (no font dependency).
+pub fn s1_icon_button(
+    ui: &mut Ui,
+    icon: S1Icon,
+    active: bool,
+    active_color: Color32,
+    size: Vec2,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (bg, fg) = button_colors(active, active_color, response.hovered());
+        ui.painter().rect_filled(rect, CornerRadius::same(2), bg);
+        paint_icon(ui.painter(), icon, rect.center(), fg);
+    }
+    response
+}
+
+fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
+    let stroke = Stroke::new(1.4_f32, col);
+    match icon {
+        S1Icon::Record => {
+            p.circle_filled(c, 4.0, col);
+        }
+        S1Icon::Power => {
+            let r = 4.5_f32;
+            let pts: Vec<Pos2> = (0..=18)
+                .map(|i| {
+                    let a = (40.0 + 280.0 * i as f32 / 18.0).to_radians();
+                    Pos2::new(c.x + r * a.sin(), c.y + 0.5 - r * a.cos())
+                })
+                .collect();
+            p.add(Shape::line(pts, stroke));
+            p.line_segment([Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y - 0.5)], stroke);
+        }
+        S1Icon::Monitor => {
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(c.x - 5.5, c.y - 2.0), Pos2::new(c.x - 2.5, c.y + 2.0)),
+                CornerRadius::ZERO,
+                col,
+            );
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.5, c.y),
+                    Pos2::new(c.x + 0.5, c.y - 5.0),
+                    Pos2::new(c.x + 0.5, c.y + 5.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = (-50.0 + 100.0 * i as f32 / 8.0).to_radians();
+                    Pos2::new(c.x + 1.0 + 4.5 * a.cos(), c.y + 4.5 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, stroke));
+        }
+        S1Icon::Metronome => {
+            p.add(Shape::closed_line(
+                vec![
+                    Pos2::new(c.x - 4.5, c.y + 5.5),
+                    Pos2::new(c.x + 4.5, c.y + 5.5),
+                    Pos2::new(c.x + 2.0, c.y - 5.5),
+                    Pos2::new(c.x - 2.0, c.y - 5.5),
+                ],
+                stroke,
+            ));
+            p.line_segment([Pos2::new(c.x, c.y + 3.0), Pos2::new(c.x + 3.5, c.y - 4.0)], stroke);
+        }
+        S1Icon::Info => {
+            p.circle_filled(Pos2::new(c.x, c.y - 4.5), 1.3, col);
+            p.line_segment(
+                [Pos2::new(c.x, c.y - 1.5), Pos2::new(c.x, c.y + 5.5)],
+                Stroke::new(2.0_f32, col),
+            );
+        }
+    }
+}
+
+/// Studio One style text tab with a blue underline when active.
 pub fn s1_tab_button(ui: &mut Ui, label: &str, active: bool, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let bg = if active {
-            S1Colors::BG_STRIP_SELECTED
+        let fg = if active {
+            Color32::WHITE
         } else if resp.hovered() {
-            Color32::from_rgb(44, 49, 58)
+            S1Colors::TEXT_PRIMARY
         } else {
-            S1Colors::BG_HEADER
+            S1Colors::TEXT_SECONDARY
         };
-        painter.rect(
-            rect,
-            CornerRadius::same(2),
-            bg,
-            Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
-            StrokeKind::Inside,
-        );
-        if active {
-            let line = Rect::from_min_max(
-                Pos2::new(rect.left() + 2.0, rect.bottom() - 2.5),
-                Pos2::new(rect.right() - 2.0, rect.bottom() - 0.5),
-            );
-            painter.rect_filled(line, CornerRadius::ZERO, S1Colors::ACCENT_BLUE);
-        }
         painter.text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             label,
-            FontId::proportional(10.5),
-            if active {
-                Color32::WHITE
-            } else {
-                S1Colors::TEXT_SECONDARY
-            },
+            FontId::proportional(11.5),
+            fg,
         );
+        if active {
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.right_bottom()),
+                CornerRadius::ZERO,
+                S1Colors::ACCENT_BLUE,
+            );
+        }
     }
     resp
 }
 
-/// Studio One style horizontal Send bar: the entire slot is a cyan level bar you drag left/right.
-/// Returns `(level_changed, toggle_enabled_clicked, toggle_pre_clicked, remove_clicked)`.
+fn paint_power_dot(p: &Painter, c: Pos2, on: bool, accent: Color32, hovered: bool) {
+    if on {
+        p.circle_filled(c, 3.5, accent);
+    } else {
+        p.circle_stroke(
+            c,
+            3.0,
+            Stroke::new(
+                1.2_f32,
+                if hovered {
+                    S1Colors::TEXT_PRIMARY
+                } else {
+                    S1Colors::TEXT_MUTED
+                },
+            ),
+        );
+    }
+}
+
+const SLOT_H: f32 = 18.0;
+const SLOT_POWER_W: f32 = 15.0;
+
+pub struct InsertSlotResponse {
+    pub power_clicked: bool,
+    pub body: Response,
+}
+
+/// Insert rack slot: [power dot][plugin name]. Click the name to open the editor.
+pub fn s1_insert_slot(
+    ui: &mut Ui,
+    name: &str,
+    enabled: bool,
+    editor_open: bool,
+    accent: Color32,
+) -> InsertSlotResponse {
+    let w = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (pr, presp) = ui.allocate_exact_size(Vec2::new(SLOT_POWER_W, SLOT_H), Sense::click());
+        let (br, bresp) = ui.allocate_exact_size(
+            Vec2::new((w - SLOT_POWER_W).max(10.0), SLOT_H),
+            Sense::click(),
+        );
+        let rect = pr.union(br);
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let hovered = presp.hovered() || bresp.hovered();
+            p.rect_filled(
+                rect,
+                CornerRadius::same(2),
+                if hovered {
+                    S1Colors::BG_SLOT_HOVER
+                } else {
+                    S1Colors::BG_SLOT
+                },
+            );
+            if editor_open {
+                p.rect_filled(
+                    Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 1.5), rect.right_bottom()),
+                    CornerRadius::ZERO,
+                    accent,
+                );
+            }
+            paint_power_dot(&p, pr.center(), enabled, accent, presp.hovered());
+            p.text(
+                Pos2::new(br.left() + 1.0, br.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(10.0),
+                if enabled {
+                    S1Colors::TEXT_PRIMARY
+                } else {
+                    S1Colors::TEXT_MUTED
+                },
+            );
+        }
+        InsertSlotResponse {
+            power_clicked: presp.clicked(),
+            body: bresp,
+        }
+    })
+    .inner
+}
+
+#[derive(Default)]
+pub struct SendBarResponse {
+    pub toggle_enabled: bool,
+    pub toggle_pre: bool,
+    pub remove: bool,
+}
+
+/// Studio One style send slot: the slot itself is the level bar (drag left/right).
+/// Right-click: Pre/Post fader, remove.
 pub fn s1_send_bar(
     ui: &mut Ui,
     bus_name: &str,
     level_db: &mut f32,
     enabled: bool,
     pre_fader: bool,
-) -> (bool, bool, bool, bool) {
-    let width = ui.available_width();
-    let h = 20.0;
-    let mut level_changed = false;
-    let mut toggle_en = false;
-    let mut toggle_pre = false;
-    let mut remove = false;
-
+) -> SendBarResponse {
+    let w = ui.available_width();
+    let mut out = SendBarResponse::default();
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 1.0;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (pr, presp) = ui.allocate_exact_size(Vec2::new(SLOT_POWER_W, SLOT_H), Sense::click());
+        let bar_w = (w - SLOT_POWER_W).max(10.0);
+        let (br, bresp) =
+            ui.allocate_exact_size(Vec2::new(bar_w, SLOT_H), Sense::click_and_drag());
+        out.toggle_enabled = presp.clicked();
 
-        if s1_toggle_button(ui, "●", enabled, S1Colors::ACCENT_CYAN, Vec2::new(14.0, h))
-            .on_hover_text("センド ON/OFF")
-            .clicked()
-        {
-            toggle_en = true;
-        }
-
-        let bar_w = (width - 46.0).max(36.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_w, h), Sense::click_and_drag());
-        if resp.double_clicked() {
+        let ctrl = ui.input(|i| i.modifiers.command);
+        if bresp.double_clicked() || (bresp.clicked() && ctrl) {
             *level_db = 0.0;
-            level_changed = true;
-        } else if resp.dragged() {
-            let fine = if ui.input(|i| i.modifiers.shift) {
-                0.25
-            } else {
-                1.0
-            };
-            let delta = (resp.drag_delta().x / bar_w.max(1.0)) * 66.0 * fine;
+        } else if bresp.dragged() {
+            let fine = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+            let delta = (bresp.drag_delta().x / bar_w) * 66.0 * fine;
             *level_db = (*level_db + delta).clamp(-60.0, 6.0);
-            level_changed = true;
         }
 
+        let rect = pr.union(br);
         if ui.is_rect_visible(rect) {
-            let p = ui.painter().with_clip_rect(rect);
-            p.rect(
+            let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let active = bresp.hovered() || bresp.dragged();
+            p.rect_filled(
                 rect,
                 CornerRadius::same(2),
-                S1Colors::BG_LCD,
-                Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
-                StrokeKind::Inside,
+                if active || presp.hovered() {
+                    S1Colors::BG_SLOT_HOVER
+                } else {
+                    S1Colors::BG_SLOT
+                },
             );
             let norm = ((*level_db + 60.0) / 66.0).clamp(0.0, 1.0);
-            let fill_w = (rect.width() - 2.0) * norm;
-            if fill_w > 0.5 {
-                let fill_color = if enabled {
-                    if pre_fader {
-                        Color32::from_rgb(176, 138, 38)
-                    } else {
-                        S1Colors::SEND_FILL
-                    }
-                } else {
-                    Color32::from_rgb(54, 58, 66)
-                };
-                p.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
-                        Pos2::new(rect.left() + 1.0 + fill_w, rect.bottom() - 1.0),
-                    ),
-                    CornerRadius::same(1),
-                    fill_color,
-                );
-            }
+            let fill = if !enabled {
+                Color32::from_rgb(74, 80, 90)
+            } else if pre_fader {
+                S1Colors::SEND_FILL_PRE
+            } else {
+                S1Colors::SEND_FILL
+            };
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(br.left(), br.bottom() - 3.0),
+                    Pos2::new(br.left() + (br.width() - 2.0) * norm, br.bottom() - 1.0),
+                ),
+                CornerRadius::ZERO,
+                fill,
+            );
+            paint_power_dot(&p, pr.center(), enabled, S1Colors::ACCENT_BLUE, presp.hovered());
+            let text = if bresp.dragged() {
+                format!("{:+.1}", *level_db)
+            } else {
+                bus_name.to_owned()
+            };
             p.text(
-                Pos2::new(rect.left() + 4.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                bus_name,
-                FontId::proportional(9.5),
+                Pos2::new(br.left() + 1.0, br.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(10.0),
                 if enabled {
-                    Color32::WHITE
+                    S1Colors::TEXT_PRIMARY
                 } else {
                     S1Colors::TEXT_MUTED
                 },
             );
         }
-        resp.on_hover_text(format!(
-            "{}: {:+.1} dB\n左右ドラッグで調整 / ダブルクリックで 0 dB / Shift で微調整",
-            bus_name, *level_db
-        ));
 
-        if s1_toggle_button(
-            ui,
-            "P",
-            pre_fader,
-            S1Colors::SOLO_YELLOW,
-            Vec2::new(14.0, h),
-        )
-        .on_hover_text(if pre_fader {
-            "Pre-Fader (ON)"
-        } else {
-            "Post-Fader (クリックでPre-Faderへ)"
-        })
-        .clicked()
-        {
-            toggle_pre = true;
-        }
-
-        if s1_toggle_button(ui, "×", false, S1Colors::MUTE_RED, Vec2::new(14.0, h)).clicked() {
-            remove = true;
-        }
+        bresp
+            .on_hover_text(format!("{}  {:+.1} dB", bus_name, *level_db))
+            .context_menu(|ui| {
+                if ui
+                    .button(if pre_fader { "Post-Fader" } else { "Pre-Fader" })
+                    .clicked()
+                {
+                    out.toggle_pre = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("削除").clicked() {
+                    out.remove = true;
+                    ui.close_menu();
+                }
+            });
     });
-
-    (level_changed, toggle_en, toggle_pre, remove)
+    out
 }
 
-/// Studio One style vertical channel fader with dB scale markings, metallic cap,
-/// non-linear mixer taper, Shift fine-drag, scroll wheel, and double-click 0 dB reset.
+pub fn pan_label(pan: f32) -> String {
+    if pan.abs() < 0.005 {
+        "<C>".to_string()
+    } else if pan < 0.0 {
+        format!("L{:.0}", -pan * 100.0)
+    } else {
+        format!("R{:.0}", pan * 100.0)
+    }
+}
+
+/// Studio One style horizontal pan bar (fill grows from the center).
+pub fn s1_pan_bar(ui: &mut Ui, pan: &mut f32, size: Vec2) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if resp.double_clicked() || (resp.clicked() && ctrl) {
+        *pan = 0.0;
+        resp.mark_changed();
+    } else if resp.dragged() {
+        let fine = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+        let delta = resp.drag_delta().x / (rect.width() * 0.5).max(1.0) * fine;
+        *pan = (*pan + delta).clamp(-1.0, 1.0);
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_LCD);
+        let cx = rect.center().x;
+        let x = cx + (*pan) * (rect.width() * 0.5 - 2.0);
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(cx.min(x), rect.top() + 2.0),
+                Pos2::new(cx.max(x), rect.bottom() - 2.0),
+            ),
+            CornerRadius::ZERO,
+            S1Colors::ACCENT_BLUE,
+        );
+        painter.line_segment(
+            [Pos2::new(x, rect.top() + 1.0), Pos2::new(x, rect.bottom() - 1.0)],
+            Stroke::new(2.0_f32, Color32::from_rgb(214, 220, 228)),
+        );
+    }
+    resp
+}
+
+/// Frameless numeric dB field: drag to change, click to type.
+pub fn s1_db_drag(ui: &mut Ui, db: &mut f32, min: f32, max: f32, font_size: f32) -> Response {
+    ui.scope(|ui| {
+        flat_widgets(ui);
+        ui.style_mut().override_font_id = Some(FontId::proportional(font_size));
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+        ui.spacing_mut().interact_size = Vec2::new(30.0, 14.0);
+        let has_inf = min <= -60.0;
+        ui.add(
+            egui::DragValue::new(db)
+                .speed(0.1)
+                .range(min..=max)
+                .custom_formatter(move |v, _| {
+                    if has_inf && v <= -59.5 {
+                        "-∞".to_string()
+                    } else {
+                        format!("{:+.1}", v)
+                    }
+                })
+                .custom_parser(|s| {
+                    s.trim()
+                        .trim_end_matches("dB")
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                }),
+        )
+    })
+    .inner
+}
+
+pub const FADER_W: f32 = 22.0;
+pub const FADER_SCALE_W: f32 = 15.0;
+const FADER_CAP_H: f32 = 26.0;
+
+/// Studio One style channel fader: thin groove, light cap, mixer taper.
+/// Shift = fine, Ctrl+click / double-click = 0 dB, wheel = 0.5 dB steps.
 pub fn s1_vertical_fader(
     ui: &mut Ui,
     volume_db: &mut f32,
     height: f32,
     show_scale: bool,
 ) -> Response {
-    let scale_w = if show_scale { 20.0 } else { 0.0 };
-    let fader_w = 32.0;
-    let total_w = scale_w + fader_w;
+    let total_w = FADER_W + if show_scale { FADER_SCALE_W } else { 0.0 };
     let (full_rect, mut response) =
         ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click_and_drag());
+    let fader_rect = Rect::from_min_size(full_rect.min, Vec2::new(FADER_W, height));
+    let travel = (height - FADER_CAP_H).max(1.0);
 
-    let fader_rect = Rect::from_min_max(
-        Pos2::new(full_rect.left() + scale_w, full_rect.top()),
-        full_rect.right_bottom(),
-    );
-
-    if response.double_clicked() {
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if response.double_clicked() || (response.clicked() && ctrl) {
         *volume_db = 0.0;
         response.mark_changed();
     } else if response.dragged() {
-        let fine = if ui.input(|i| i.modifiers.shift) {
-            0.25
-        } else {
-            1.0
-        };
+        let fine = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
         let cur_norm = fader_db_to_norm(*volume_db);
-        let travel = (height - 24.0).max(1.0);
         let delta_norm = (-response.drag_delta().y / travel) * fine;
         *volume_db = fader_norm_to_db((cur_norm + delta_norm).clamp(0.0, 1.0));
         response.mark_changed();
@@ -372,106 +621,91 @@ pub fn s1_vertical_fader(
     if ui.is_rect_visible(full_rect) {
         let painter = ui.painter();
         let groove_x = fader_rect.center().x;
-        let top = fader_rect.top() + 12.0;
-        let bottom = fader_rect.bottom() - 12.0;
+        let top = fader_rect.top() + FADER_CAP_H * 0.5;
+        let bottom = fader_rect.bottom() - FADER_CAP_H * 0.5;
 
-        let groove_rect = Rect::from_min_max(
-            Pos2::new(groove_x - 2.5, top),
-            Pos2::new(groove_x + 2.5, bottom),
-        );
-        painter.rect(
-            groove_rect,
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(groove_x - 1.5, top - 2.0),
+                Pos2::new(groove_x + 1.5, bottom + 2.0),
+            ),
             CornerRadius::same(1),
             S1Colors::BG_LCD,
-            Stroke::new(1.0_f32, Color32::from_rgb(12, 14, 18)),
-            StrokeKind::Inside,
         );
 
-        let ticks: &[(f32, &str, bool)] = &[
-            (10.0, "+10", false),
-            (5.0, "+5", false),
-            (0.0, "0", true),
-            (-5.0, "-5", false),
-            (-10.0, "-10", false),
-            (-20.0, "-20", false),
-            (-40.0, "-40", false),
-            (-60.0, "-∞", false),
+        let ticks: &[(f32, &str)] = &[
+            (10.0, "10"),
+            (0.0, "0"),
+            (-10.0, "10"),
+            (-20.0, "20"),
+            (-40.0, "40"),
         ];
-        for &(db, label, is_unity) in ticks {
+        for &(db, label) in ticks {
             let y = egui::lerp(bottom..=top, fader_db_to_norm(db));
-            let tick_color = if is_unity {
-                S1Colors::ACCENT_BLUE
+            let unity = db == 0.0;
+            let col = if unity {
+                S1Colors::TEXT_SECONDARY
             } else {
-                Color32::from_rgb(70, 77, 90)
+                S1Colors::TEXT_MUTED
             };
             painter.line_segment(
-                [Pos2::new(fader_rect.left() + 1.0, y), Pos2::new(groove_x - 4.0, y)],
-                Stroke::new(if is_unity { 1.5_f32 } else { 1.0_f32 }, tick_color),
-            );
-            painter.line_segment(
-                [Pos2::new(groove_x + 4.0, y), Pos2::new(fader_rect.right() - 1.0, y)],
-                Stroke::new(if is_unity { 1.5_f32 } else { 1.0_f32 }, tick_color),
+                [
+                    Pos2::new(groove_x - 9.0, y),
+                    Pos2::new(groove_x - 4.0, y),
+                ],
+                Stroke::new(1.0_f32, col),
             );
             if show_scale {
                 painter.text(
-                    Pos2::new(fader_rect.left() - 2.0, y),
-                    egui::Align2::RIGHT_CENTER,
+                    Pos2::new(fader_rect.right() + 1.0, y),
+                    Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(8.0),
-                    if is_unity {
-                        S1Colors::ACCENT_BLUE
-                    } else {
-                        S1Colors::TEXT_MUTED
-                    },
+                    col,
                 );
             }
         }
 
-        let norm = fader_db_to_norm(*volume_db);
-        let cap_y = egui::lerp(bottom..=top, norm);
-        let cap_rect = Rect::from_center_size(Pos2::new(groove_x, cap_y), Vec2::new(22.0, 22.0));
-
+        let cap_y = egui::lerp(bottom..=top, fader_db_to_norm(*volume_db));
+        let cap = Rect::from_center_size(Pos2::new(groove_x, cap_y), Vec2::new(15.0, FADER_CAP_H));
         painter.rect_filled(
-            cap_rect.translate(Vec2::new(0.0, 2.0)),
-            CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            cap.translate(Vec2::new(0.0, 1.5)),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 90),
         );
-
-        let top_half = Rect::from_min_max(cap_rect.left_top(), Pos2::new(cap_rect.right(), cap_y));
-        let bot_half =
-            Rect::from_min_max(Pos2::new(cap_rect.left(), cap_y), cap_rect.right_bottom());
-        let (hi, lo) = if response.dragged() || response.hovered() {
-            (
-                Color32::from_rgb(122, 134, 152),
-                Color32::from_rgb(88, 98, 114),
-            )
+        let lit = response.dragged() || response.hovered();
+        let (hi, lo) = if lit {
+            (Color32::from_rgb(236, 239, 243), Color32::from_rgb(196, 202, 211))
         } else {
-            (
-                Color32::from_rgb(98, 108, 124),
-                Color32::from_rgb(70, 78, 92),
-            )
+            (Color32::from_rgb(212, 216, 222), Color32::from_rgb(172, 178, 188))
         };
-        painter.rect_filled(top_half, CornerRadius::same(2), hi);
-        painter.rect_filled(bot_half, CornerRadius::same(2), lo);
-        painter.rect_stroke(
-            cap_rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, Color32::from_rgb(154, 166, 184)),
-            StrokeKind::Inside,
+        painter.rect_filled(cap, CornerRadius::same(3), lo);
+        painter.rect_filled(
+            Rect::from_min_max(cap.left_top(), Pos2::new(cap.right(), cap_y)),
+            CornerRadius {
+                nw: 3,
+                ne: 3,
+                sw: 0,
+                se: 0,
+            },
+            hi,
         );
         painter.line_segment(
             [
-                Pos2::new(cap_rect.left() + 2.0, cap_y),
-                Pos2::new(cap_rect.right() - 2.0, cap_y),
+                Pos2::new(cap.left() + 1.5, cap_y),
+                Pos2::new(cap.right() - 1.5, cap_y),
             ],
-            Stroke::new(2.0_f32, Color32::WHITE),
+            Stroke::new(1.5_f32, Color32::from_rgb(34, 37, 43)),
         );
     }
 
     response
 }
 
-/// Studio One style stereo peak meter (logarithmic dBFS: -60..0 dB) with peak-hold line & clip LED.
+pub const METER_W: f32 = 11.0;
+pub const METER_W_WIDE: f32 = 19.0;
+
+/// Stereo peak meter (-60..0 dBFS) with peak-hold line and clip segment.
 pub fn s1_stereo_meter_with_hold(
     ui: &mut Ui,
     peak_l: f32,
@@ -481,19 +715,12 @@ pub fn s1_stereo_meter_with_hold(
     height: f32,
     wide: bool,
 ) {
-    let width = if wide { 22.0 } else { 15.0 };
+    let width = if wide { METER_W_WIDE } else { METER_W };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::same(1),
-        S1Colors::BG_LCD,
-        Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
-        StrokeKind::Inside,
-    );
 
     let to_norm = |peak: f32| -> f32 {
         if peak <= 1e-4 {
@@ -504,53 +731,45 @@ pub fn s1_stereo_meter_with_hold(
         }
     };
 
-    let clip_h = 5.0;
-    let meter_top = rect.top() + clip_h + 2.0;
-    let meter_bottom = rect.bottom() - 1.0;
+    let gap = 1.0;
+    let bar_w = (width - gap) * 0.5;
+    let clip_h = 3.0;
+    let meter_top = rect.top() + clip_h + 1.0;
+    let meter_bottom = rect.bottom();
     let meter_h = (meter_bottom - meter_top).max(1.0);
-    let bar_w = if wide { 8.0 } else { 5.0 };
 
     let draw_ch = |x: f32, peak: f32, hold: f32| {
-        let clip_rect = Rect::from_min_max(
-            Pos2::new(x, rect.top() + 1.0),
-            Pos2::new(x + bar_w, rect.top() + 1.0 + clip_h),
-        );
         painter.rect_filled(
-            clip_rect,
+            Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + bar_w, meter_bottom)),
             CornerRadius::ZERO,
-            if hold >= 0.98 {
-                S1Colors::METER_RED
-            } else {
-                Color32::from_rgb(38, 22, 24)
-            },
+            S1Colors::BG_LCD,
         );
+        if hold >= 0.98 {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(x, rect.top()),
+                    Pos2::new(x + bar_w, rect.top() + clip_h),
+                ),
+                CornerRadius::ZERO,
+                S1Colors::METER_RED,
+            );
+        }
 
         let norm = to_norm(peak);
-        let filled_h = meter_h * norm;
-        if filled_h > 0.5 {
-            let green_top = meter_bottom - meter_h * norm.min(0.76);
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(x, green_top), Pos2::new(x + bar_w, meter_bottom)),
-                CornerRadius::ZERO,
-                S1Colors::METER_GREEN,
-            );
-            if norm > 0.76 {
-                let yellow_top = meter_bottom - meter_h * norm.min(0.93);
-                painter.rect_filled(
-                    Rect::from_min_max(Pos2::new(x, yellow_top), Pos2::new(x + bar_w, green_top)),
-                    CornerRadius::ZERO,
-                    S1Colors::METER_YELLOW,
-                );
-            }
-            if norm > 0.93 {
-                let red_top = meter_bottom - filled_h;
+        let zones = [
+            (0.0, 0.80, S1Colors::METER_BLUE),
+            (0.80, 0.95, S1Colors::METER_YELLOW),
+            (0.95, 1.0, S1Colors::METER_RED),
+        ];
+        for (lo, hi, col) in zones {
+            if norm > lo {
                 painter.rect_filled(
                     Rect::from_min_max(
-                        Pos2::new(x, red_top),
-                        Pos2::new(x + bar_w, meter_bottom - meter_h * 0.93),
+                        Pos2::new(x, meter_bottom - meter_h * norm.min(hi)),
+                        Pos2::new(x + bar_w, meter_bottom - meter_h * lo),
                     ),
                     CornerRadius::ZERO,
-                    S1Colors::METER_RED,
+                    col,
                 );
             }
         }
@@ -561,7 +780,7 @@ pub fn s1_stereo_meter_with_hold(
             painter.line_segment(
                 [Pos2::new(x, hy), Pos2::new(x + bar_w, hy)],
                 Stroke::new(
-                    1.5_f32,
+                    1.0_f32,
                     if hold >= 0.98 {
                         S1Colors::METER_RED
                     } else {
@@ -572,7 +791,33 @@ pub fn s1_stereo_meter_with_hold(
         }
     };
 
-    let gap = if wide { 3.0 } else { 2.0 };
-    draw_ch(rect.left() + 1.5, peak_l, hold_l);
-    draw_ch(rect.left() + 1.5 + bar_w + gap, peak_r, hold_r);
+    draw_ch(rect.left(), peak_l, hold_l);
+    draw_ch(rect.left() + bar_w + gap, peak_r, hold_r);
+}
+
+/// Dark recessed field with centered text (static I/O labels etc).
+pub fn s1_field(ui: &mut Ui, text: &str, color: Color32, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_LCD);
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(9.5),
+            color,
+        );
+    }
+    resp
+}
+
+/// 1px frame helper used for drop-target highlights.
+pub fn s1_highlight(p: &Painter, rect: Rect) {
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+        StrokeKind::Inside,
+    );
 }

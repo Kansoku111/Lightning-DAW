@@ -7,7 +7,8 @@ use crate::ui::console::{draw_console, ConsoleState};
 use crate::ui::inspector::draw_inspector;
 use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
-use crate::ui::{BrowserTab, UiAction};
+use crate::model::plugin::PluginCategory;
+use crate::ui::{BrowserState, BrowserTab, UiAction};
 use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
@@ -37,8 +38,7 @@ pub struct LightningDawApp {
     show_settings: bool,
     console_narrow: bool,
     renaming_track: Option<TrackId>,
-    browser_tab: BrowserTab,
-    browser_search: String,
+    browser: BrowserState,
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
     status_message: String,
@@ -75,12 +75,18 @@ impl LightningDawApp {
             }
         }
 
-        let status = match engine.start(&session.audio_config) {
+        // UI-only mode for layout work: no audio device, no plugin loading, no auto scan.
+        let ui_only = std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_some();
+        let status = if ui_only {
+            "UI only".to_string()
+        } else {
+            match engine.start(&session.audio_config) {
             Ok(()) => format!(
                 "Ready · {} ({} Hz)",
                 engine.active_output_name, engine.actual_sample_rate
             ),
             Err(e) => format!("Audio 未起動: {}", e),
+            }
         };
 
         let mut app = Self {
@@ -96,8 +102,7 @@ impl LightningDawApp {
             show_settings: false,
             console_narrow: false,
             renaming_track: None,
-            browser_tab: BrowserTab::All,
-            browser_search: String::new(),
+            browser: BrowserState::default(),
             dragging_plugin: None,
             new_scan_path_input: String::new(),
             status_message: status,
@@ -108,10 +113,24 @@ impl LightningDawApp {
             peak_holds: HashMap::new(),
         };
 
-        app.instantiate_all_session_plugins();
+        if let Some(flags) = std::env::var("LIGHTNING_DAW_UI_ONLY").ok() {
+            // Optional start-up view flags for layout checks, e.g. "narrow,vendor,instruments"
+            app.console_narrow = flags.contains("narrow");
+            if flags.contains("vendor") {
+                app.browser.sort = crate::ui::BrowserSort::Vendor;
+            }
+            if flags.contains("type") {
+                app.browser.sort = crate::ui::BrowserSort::Type;
+            }
+            if flags.contains("instruments") {
+                app.browser.tab = BrowserTab::Instruments;
+            }
+        } else {
+            app.instantiate_all_session_plugins();
+        }
         app.engine.sync_session(&app.session);
 
-        if app.plugin_cache.plugins.is_empty() {
+        if !ui_only && app.plugin_cache.plugins.is_empty() {
             app.start_background_scan();
         }
 
@@ -356,6 +375,20 @@ impl LightningDawApp {
                 }
                 UiAction::InsertPlugin { track_id, plugin } => {
                     let _ = self.insert_plugin_on_track(track_id, plugin);
+                }
+                UiAction::InsertPluginOnNewTrack(plugin) => {
+                    let kind = if plugin.is_syncroom() {
+                        TrackKind::SyncroomBus
+                    } else if plugin.category == PluginCategory::Instrument {
+                        TrackKind::Instrument
+                    } else {
+                        TrackKind::FxBus
+                    };
+                    let tr = self.session.create_track(plugin.name.clone(), kind);
+                    let id = tr.id;
+                    self.session.tracks.push(tr);
+                    self.selected_track_id = id;
+                    let _ = self.insert_plugin_on_track(id, plugin);
                 }
                 UiAction::ToggleInsertBypass {
                     track_id,
@@ -678,6 +711,45 @@ impl eframe::App for LightningDawApp {
                 if i.key_pressed(egui::Key::F5) {
                     self.show_browser = !self.show_browser;
                 }
+                // Studio One: F6 = Instruments, F7 = Effects
+                if i.key_pressed(egui::Key::F6) {
+                    self.show_browser = true;
+                    self.browser.tab = BrowserTab::Instruments;
+                }
+                if i.key_pressed(egui::Key::F7) {
+                    self.show_browser = true;
+                    self.browser.tab = BrowserTab::Effects;
+                }
+            }
+            if !typing && i.modifiers.is_none() {
+                // Studio One: M / S / R / U act on the selected channel, arrows move the selection
+                let sel = self.selected_track_id;
+                if let Some(tr) = self.session.find_track_mut(sel) {
+                    let is_master = tr.kind == TrackKind::Master;
+                    let is_source = matches!(tr.kind, TrackKind::Audio | TrackKind::Instrument);
+                    if i.key_pressed(egui::Key::M) {
+                        tr.mute = !tr.mute;
+                    }
+                    if i.key_pressed(egui::Key::S) && !is_master {
+                        tr.solo = !tr.solo;
+                    }
+                    if i.key_pressed(egui::Key::R) && is_source {
+                        tr.arm = !tr.arm;
+                    }
+                    if i.key_pressed(egui::Key::U) && is_source {
+                        tr.monitor = !tr.monitor;
+                    }
+                }
+                let step = i.key_pressed(egui::Key::ArrowRight) as isize
+                    - i.key_pressed(egui::Key::ArrowLeft) as isize;
+                if step != 0 {
+                    let mut order: Vec<TrackId> = self.session.tracks.iter().map(|t| t.id).collect();
+                    order.push(0);
+                    if let Some(pos) = order.iter().position(|id| *id == sel) {
+                        let next = (pos as isize + step).clamp(0, order.len() as isize - 1);
+                        self.selected_track_id = order[next as usize];
+                    }
+                }
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::S) {
                 actions.push(UiAction::SaveSession);
@@ -692,15 +764,17 @@ impl eframe::App for LightningDawApp {
                 Frame::new()
                     .fill(S1Colors::BG_HEADER)
                     .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                    .inner_margin(Margin::symmetric(8, 5)),
+                    .inner_margin(Margin::symmetric(6, 3)),
             )
             .show(ctx, |ui| {
                 draw_top_bar(
                     ui,
                     &self.session,
+                    self.selected_track_id,
                     &mut self.show_inspector,
+                    &mut self.show_browser,
+                    &mut self.console_narrow,
                     &mut self.show_settings,
-                    self.scan_rx.is_some(),
                     &mut actions,
                 );
             });
@@ -716,7 +790,7 @@ impl eframe::App for LightningDawApp {
                 Frame::new()
                     .fill(S1Colors::BG_HEADER)
                     .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                    .inner_margin(Margin::symmetric(8, 5)),
+                    .inner_margin(Margin::symmetric(8, 4)),
             )
             .show(ctx, |ui| {
                 draw_bottom_transport(
@@ -724,7 +798,6 @@ impl eframe::App for LightningDawApp {
                     &mut self.session,
                     &self.engine,
                     &self.status_message,
-                    &mut self.show_inspector,
                     &mut self.show_browser,
                     &mut actions,
                 );
@@ -736,9 +809,9 @@ impl eframe::App for LightningDawApp {
         if self.show_inspector {
             egui::SidePanel::left("s1_inspector")
                 .resizable(true)
-                .default_width(220.0)
-                .min_width(195.0)
-                .max_width(300.0)
+                .default_width(196.0)
+                .min_width(170.0)
+                .max_width(280.0)
                 .frame(
                     Frame::new()
                         .fill(S1Colors::BG_PANEL)
@@ -751,6 +824,7 @@ impl eframe::App for LightningDawApp {
                         &mut self.session,
                         self.selected_track_id,
                         &open_editor_ids,
+                        &self.plugin_cache.plugins,
                         &mut actions,
                     );
                 });
@@ -773,10 +847,10 @@ impl eframe::App for LightningDawApp {
                     draw_browser(
                         ui,
                         &self.plugin_cache.plugins,
-                        &mut self.browser_tab,
-                        &mut self.browser_search,
+                        &mut self.browser,
                         self.selected_track_id,
                         &mut self.dragging_plugin,
+                        self.scan_rx.is_some(),
                         &mut actions,
                     );
                 });
@@ -790,7 +864,7 @@ impl eframe::App for LightningDawApp {
             .frame(
                 Frame::new()
                     .fill(S1Colors::BG_DEEP)
-                    .inner_margin(Margin::same(4)),
+                    .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
                 let mut cstate = ConsoleState {
@@ -833,7 +907,7 @@ impl eframe::App for LightningDawApp {
                 painter.rect(
                     rect,
                     CornerRadius::same(3),
-                    Color32::from_rgba_unmultiplied(38, 55, 74, 240),
+                    Color32::from_rgba_unmultiplied(40, 62, 86, 240),
                     Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
                     egui::StrokeKind::Inside,
                 );

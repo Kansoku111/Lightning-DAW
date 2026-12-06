@@ -7,13 +7,36 @@ pub mod top_bar;
 
 use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{InsertId, TrackId, TrackKind};
+use crate::theme::{flat_widgets, S1Colors};
+use egui::{RichText, Ui};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrowserTab {
-    All,
-    Syncroom,
     Instruments,
     Effects,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserSort {
+    Flat,
+    Vendor,
+    Type,
+}
+
+pub struct BrowserState {
+    pub tab: BrowserTab,
+    pub sort: BrowserSort,
+    pub search: String,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        Self {
+            tab: BrowserTab::Effects,
+            sort: BrowserSort::Flat,
+            search: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +50,8 @@ pub enum UiAction {
         track_id: TrackId,
         plugin: PluginDescriptor,
     },
+    /// Plugin dropped on the empty console area: new channel with that plugin.
+    InsertPluginOnNewTrack(PluginDescriptor),
     ToggleInsertBypass {
         track_id: TrackId,
         insert_id: InsertId,
@@ -61,4 +86,123 @@ pub enum UiAction {
     ToggleAudioEngine,
     ApplyAudioMidiSettings,
     SendTestMidiNote,
+}
+
+pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
+    for (label, kind) in [
+        ("Audio トラック", TrackKind::Audio),
+        ("Instrument トラック", TrackKind::Instrument),
+        ("FX チャンネル", TrackKind::FxBus),
+        ("SYNCROOM バス", TrackKind::SyncroomBus),
+    ] {
+        if ui.button(label).clicked() {
+            actions.push(UiAction::AddTrack(kind));
+            ui.close_menu();
+        }
+    }
+}
+
+/// Searchable plugin list used by the "+" of every insert rack.
+pub fn plugin_pick_menu(ui: &mut Ui, plugins: &[PluginDescriptor]) -> Option<PluginDescriptor> {
+    ui.set_min_width(210.0);
+    if plugins.is_empty() {
+        ui.label(RichText::new("VST3 なし").color(S1Colors::TEXT_MUTED));
+        return None;
+    }
+    let id = egui::Id::new("plugin_pick_query");
+    let mut query: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    ui.add(
+        egui::TextEdit::singleline(&mut query)
+            .hint_text("🔍")
+            .desired_width(f32::INFINITY),
+    );
+    let needle = query.trim().to_lowercase();
+    let mut picked = None;
+    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+        for p in plugins {
+            if !needle.is_empty()
+                && !p.name.to_lowercase().contains(&needle)
+                && !p.vendor.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            if ui.button(&p.name).clicked() {
+                picked = Some(p.clone());
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, query));
+    picked
+}
+
+/// "Inserts  +" / "Sends  +" rack header.
+pub fn rack_header(ui: &mut Ui, title: &str, add_menu: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(title)
+                .size(9.5)
+                .color(S1Colors::TEXT_SECONDARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            flat_widgets(ui);
+            ui.spacing_mut().button_padding = egui::vec2(4.0, 0.0);
+            ui.menu_button(RichText::new("+").size(12.0), add_menu);
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_context_menu(
+    resp: &egui::Response,
+    track_id: TrackId,
+    insert_id: InsertId,
+    enabled: bool,
+    index: usize,
+    len: usize,
+    actions: &mut Vec<UiAction>,
+) {
+    resp.context_menu(|ui| {
+        if ui.button("エディタを開く").clicked() {
+            actions.push(UiAction::OpenPluginEditor {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
+        if ui
+            .button(if enabled { "バイパス" } else { "有効化" })
+            .clicked()
+        {
+            actions.push(UiAction::ToggleInsertBypass {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
+        if index > 0 && ui.button("上へ移動").clicked() {
+            actions.push(UiAction::MoveInsert {
+                track_id,
+                index,
+                delta: -1,
+            });
+            ui.close_menu();
+        }
+        if index + 1 < len && ui.button("下へ移動").clicked() {
+            actions.push(UiAction::MoveInsert {
+                track_id,
+                index,
+                delta: 1,
+            });
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("削除").clicked() {
+            actions.push(UiAction::RemoveInsert {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
+    });
 }

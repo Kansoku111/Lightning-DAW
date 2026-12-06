@@ -15,16 +15,6 @@ pub enum TrackKind {
 }
 
 impl TrackKind {
-    pub fn short_label(self) -> &'static str {
-        match self {
-            TrackKind::Audio => "AUDIO",
-            TrackKind::Instrument => "INST",
-            TrackKind::FxBus => "FX",
-            TrackKind::SyncroomBus => "SYNC",
-            TrackKind::Master => "MAIN",
-        }
-    }
-
     pub fn default_color(self) -> [u8; 3] {
         match self {
             TrackKind::Audio => [61, 174, 233],      // Studio One blue
@@ -46,9 +36,9 @@ pub enum AudioInputRoute {
 impl AudioInputRoute {
     pub fn label(self) -> String {
         match self {
-            AudioInputRoute::None => "No Input".to_string(),
+            AudioInputRoute::None => "None".to_string(),
             AudioInputRoute::StereoPair(p) => format!("In {}/{}", p * 2 + 1, p * 2 + 2),
-            AudioInputRoute::Mono(ch) => format!("In {} (L)", ch + 1),
+            AudioInputRoute::Mono(ch) => format!("In {}", ch + 1),
         }
     }
 }

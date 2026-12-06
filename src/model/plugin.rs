@@ -9,17 +9,6 @@ pub enum PluginCategory {
     Unknown,
 }
 
-impl PluginCategory {
-    pub fn label(self) -> &'static str {
-        match self {
-            PluginCategory::Instrument => "Instrument",
-            PluginCategory::Effect => "Effect",
-            PluginCategory::Syncroom => "SYNCROOM",
-            PluginCategory::Unknown => "Other",
-        }
-    }
-}
-
 /// Scanned VST3 plugin descriptor (cached on disk for instant startup)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginDescriptor {

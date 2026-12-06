@@ -1,300 +1,294 @@
 use crate::audio::AudioEngine;
-use crate::model::session::{Session, TrackKind};
-use crate::theme::{s1_tab_button, s1_toggle_button, S1Colors};
-use crate::ui::UiAction;
-use egui::{Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, StrokeKind, Ui, Vec2};
+use crate::model::session::{Session, TrackId};
+use crate::theme::{
+    flat_widgets, s1_icon_button, s1_tab_button, s1_toggle_button, S1Colors, S1Icon,
+};
+use crate::ui::{add_track_menu, UiAction};
+use egui::{
+    Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+};
 
+const BAR_H: f32 = 24.0;
+
+fn check(on: bool, label: &str) -> String {
+    format!("{} {}", if on { "✔" } else { "   " }, label)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw_top_bar(
     ui: &mut Ui,
     session: &Session,
+    selected_track_id: TrackId,
     show_inspector: &mut bool,
+    show_browser: &mut bool,
+    console_narrow: &mut bool,
     show_settings: &mut bool,
-    scanning: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
 
-        // Studio One style left Inspector toggle ("i")
-        if s1_toggle_button(
+    // Song title, centered on the bar
+    ui.painter().text(
+        bar.center(),
+        Align2::CENTER_CENTER,
+        &session.name,
+        FontId::proportional(12.0),
+        S1Colors::TEXT_SECONDARY,
+    );
+
+    ui.allocate_ui_with_layout(bar.size(), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        if s1_icon_button(
             ui,
-            "i",
+            S1Icon::Info,
             *show_inspector,
             S1Colors::ACCENT_BLUE,
             Vec2::new(22.0, 22.0),
         )
-        .on_hover_text("Inspector 開閉 (F4)")
+        .on_hover_text("Inspector (F4)")
         .clicked()
         {
             *show_inspector = !*show_inspector;
         }
 
-        // Compact File menu (Studio One menu bar style)
-        ui.menu_button("File", |ui| {
-            if ui.button("新規 SYNCROOM テンプレート").clicked() {
-                actions.push(UiAction::NewSyncroomTemplate);
-                ui.close_menu();
-            }
-            if ui.button("セッションを開く...").clicked() {
-                actions.push(UiAction::OpenSession);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("上書き保存 (Ctrl+S)").clicked() {
-                actions.push(UiAction::SaveSession);
-                ui.close_menu();
-            }
-            if ui.button("名前を付けて保存...").clicked() {
-                actions.push(UiAction::SaveSessionAs);
-                ui.close_menu();
-            }
+        ui.scope(|ui| {
+            flat_widgets(ui);
+
+            ui.menu_button("File", |ui| {
+                if ui.button("新規").clicked() {
+                    actions.push(UiAction::NewSyncroomTemplate);
+                    ui.close_menu();
+                }
+                if ui.button("開く…").clicked() {
+                    actions.push(UiAction::OpenSession);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("保存    Ctrl+S").clicked() {
+                    actions.push(UiAction::SaveSession);
+                    ui.close_menu();
+                }
+                if ui.button("名前を付けて保存…").clicked() {
+                    actions.push(UiAction::SaveSessionAs);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("オプション…").clicked() {
+                    *show_settings = true;
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button("Track", |ui| {
+                add_track_menu(ui, actions);
+                ui.separator();
+                if ui
+                    .add_enabled(selected_track_id != 0, egui::Button::new("トラックを削除"))
+                    .clicked()
+                {
+                    actions.push(UiAction::DeleteTrack(selected_track_id));
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button("View", |ui| {
+                if ui.button(check(*show_inspector, "Inspector    F4")).clicked() {
+                    *show_inspector = !*show_inspector;
+                    ui.close_menu();
+                }
+                if ui.button(check(*show_browser, "Browser    F5")).clicked() {
+                    *show_browser = !*show_browser;
+                    ui.close_menu();
+                }
+                if ui.button(check(*console_narrow, "Narrow コンソール")).clicked() {
+                    *console_narrow = !*console_narrow;
+                    ui.close_menu();
+                }
+            });
         });
 
-        ui.menu_button("Track", |ui| {
-            if ui.button("+ Audio トラック").clicked() {
-                actions.push(UiAction::AddTrack(TrackKind::Audio));
-                ui.close_menu();
-            }
-            if ui.button("+ Instrument トラック").clicked() {
-                actions.push(UiAction::AddTrack(TrackKind::Instrument));
-                ui.close_menu();
-            }
-            if ui.button("+ FX チャンネル").clicked() {
-                actions.push(UiAction::AddTrack(TrackKind::FxBus));
-                ui.close_menu();
-            }
-            if ui.button("+ SYNCROOM バス").clicked() {
-                actions.push(UiAction::AddTrack(TrackKind::SyncroomBus));
-                ui.close_menu();
-            }
-        });
+        ui.add_space(8.0);
 
-        ui.separator();
-
-        // Quick SYNCROOM Bridge pill
         let sr_active = session.has_syncroom_loaded();
         if s1_toggle_button(
             ui,
-            if sr_active {
-                "● SYNCROOM"
-            } else {
-                "+ SYNCROOM"
-            },
+            "SYNCROOM",
             sr_active,
             S1Colors::SYNCROOM_GREEN,
-            Vec2::new(98.0, 22.0),
+            Vec2::new(78.0, 20.0),
         )
-        .on_hover_text("SYNCROOM VST3 Bridge を起動 / エディタを前面表示")
         .clicked()
         {
             actions.push(UiAction::QuickSyncroomBridge);
         }
 
-        ui.separator();
-
-        // Session title pill
-        ui.label(
-            RichText::new(format!("⚡ {}", session.name))
-                .strong()
-                .size(12.0)
-                .color(S1Colors::TEXT_PRIMARY),
-        );
-
-        // Right-aligned Audio / Scan controls
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("⚙ Audio / MIDI").clicked() {
-                *show_settings = true;
-            }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            flat_widgets(ui);
             if ui
-                .add_enabled(
-                    !scanning,
-                    egui::Button::new(if scanning {
-                        "スキャン中..."
-                    } else {
-                        "VST3 スキャン"
-                    }),
-                )
+                .button(RichText::new("⚙").size(14.0))
+                .on_hover_text("オプション")
                 .clicked()
             {
-                actions.push(UiAction::RescanPlugins);
+                *show_settings = true;
             }
         });
     });
 }
 
-/// Studio One 6/7 signature bottom transport & view bar:
-/// Left: Performance CPU meter + Audio Info | Center: Recessed LCD Transport (Power, 4/4, BPM, Click) | Right: Inspector / Mix / Browse tabs
-#[allow(clippy::too_many_arguments)]
+/// Studio One style transport bar: performance + sample rate on the left,
+/// the tempo / metronome display in the center, the Browse switch on the right.
 pub fn draw_bottom_transport(
     ui: &mut Ui,
     session: &mut Session,
     engine: &AudioEngine,
     status_message: &str,
-    show_inspector: &mut bool,
     show_browser: &mut bool,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
+    let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
+
+    // Center group width is measured each frame and reused to keep it centered.
+    let width_id = egui::Id::new("transport_center_w");
+    let center_w = ui
+        .data(|d| d.get_temp::<f32>(width_id))
+        .unwrap_or(250.0);
+    let center = Rect::from_center_size(bar.center(), Vec2::new(center_w, BAR_H));
+    ui.painter().rect_filled(
+        center.expand2(Vec2::new(8.0, 1.0)),
+        CornerRadius::same(3),
+        S1Colors::BG_LCD,
+    );
+
+    ui.allocate_ui_with_layout(bar.size(), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
 
-        // 1. Left: Studio One Performance mini bar + Audio SR
+        // Performance meter
         let cpu = engine.cpu_load_percent();
-        let (cpu_rect, _) = ui.allocate_exact_size(Vec2::new(66.0, 26.0), egui::Sense::hover());
-        if ui.is_rect_visible(cpu_rect) {
-            let p = ui.painter();
-            p.rect(
-                cpu_rect,
-                CornerRadius::same(2),
-                S1Colors::BG_LCD,
-                Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
-                StrokeKind::Inside,
+        let (cpu_rect, cpu_resp) = ui.allocate_exact_size(Vec2::new(44.0, 8.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(cpu_rect, CornerRadius::same(1), S1Colors::BG_LCD);
+        let fill_w = (cpu / 100.0).clamp(0.0, 1.0) * cpu_rect.width();
+        if fill_w > 0.5 {
+            p.rect_filled(
+                Rect::from_min_size(cpu_rect.min, Vec2::new(fill_w, cpu_rect.height())),
+                CornerRadius::same(1),
+                if cpu > 75.0 {
+                    S1Colors::METER_RED
+                } else if cpu > 45.0 {
+                    S1Colors::METER_YELLOW
+                } else {
+                    S1Colors::METER_BLUE
+                },
             );
-            let bar_w = ((cpu / 100.0).clamp(0.0, 1.0)) * (cpu_rect.width() - 4.0);
-            let bar_col = if cpu > 75.0 {
-                S1Colors::METER_RED
-            } else if cpu > 45.0 {
-                S1Colors::METER_YELLOW
-            } else {
-                S1Colors::ACCENT_BLUE
-            };
-            if bar_w > 1.0 {
-                p.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(cpu_rect.left() + 2.0, cpu_rect.bottom() - 5.0),
-                        Pos2::new(cpu_rect.left() + 2.0 + bar_w, cpu_rect.bottom() - 2.0),
-                    ),
-                    CornerRadius::ZERO,
-                    bar_col,
-                );
-            }
-            p.text(
-                Pos2::new(cpu_rect.center().x, cpu_rect.top() + 10.0),
-                egui::Align2::CENTER_CENTER,
-                format!("CPU {:3.0}%", cpu),
-                egui::FontId::monospace(10.0),
-                S1Colors::TEXT_PRIMARY,
+        }
+        cpu_resp.on_hover_text(format!("CPU {:.0}%", cpu));
+
+        let sr = engine.actual_sample_rate as f32;
+        let latency_ms = engine.actual_buffer_size as f32 / sr.max(1.0) * 1000.0;
+        ui.label(
+            RichText::new(format!("{:.1} kHz   {:.1} ms", sr / 1000.0, latency_ms))
+                .size(10.5)
+                .color(S1Colors::TEXT_SECONDARY),
+        );
+
+        let status_w = (center.left() - 16.0 - ui.cursor().left()).max(0.0);
+        if status_w > 40.0 {
+            ui.allocate_ui_with_layout(
+                Vec2::new(status_w, BAR_H),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_message)
+                                .size(10.0)
+                                .color(S1Colors::TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                },
             );
         }
 
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                RichText::new(format!(
-                    "{:.1} kHz · {}",
-                    engine.actual_sample_rate as f32 / 1000.0,
-                    engine.active_output_name
-                ))
-                .size(10.0)
-                .color(S1Colors::TEXT_SECONDARY),
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(status_message)
-                        .size(9.5)
-                        .color(S1Colors::TEXT_MUTED),
-                )
-                .truncate(),
-            );
-        });
-
-        ui.separator();
-
-        // 2. Center: Studio One Recessed LCD Transport Panel
-        Frame::new()
-            .fill(S1Colors::BG_LCD)
-            .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let running = engine.is_running();
-                    if s1_toggle_button(
-                        ui,
-                        if running { "● ON" } else { "OFF" },
-                        running,
-                        S1Colors::SYNCROOM_GREEN,
-                        Vec2::new(48.0, 22.0),
-                    )
-                    .on_hover_text("Audio Engine 電源")
-                    .clicked()
-                    {
-                        actions.push(UiAction::ToggleAudioEngine);
-                    }
-
-                    ui.label(
-                        RichText::new("4/4")
-                            .monospace()
-                            .strong()
-                            .size(12.0)
-                            .color(S1Colors::ACCENT_CYAN),
-                    );
-
-                    ui.add(
-                        egui::DragValue::new(&mut session.bpm)
-                            .speed(0.5)
-                            .range(30.0..=300.0)
-                            .fixed_decimals(1)
-                            .suffix(" BPM"),
-                    );
-
-                    if s1_toggle_button(
-                        ui,
-                        "Click",
-                        session.metronome_enabled,
-                        S1Colors::ACCENT_BLUE,
-                        Vec2::new(42.0, 22.0),
-                    )
-                    .on_hover_text("メトロノーム ON/OFF")
-                    .clicked()
-                    {
-                        session.metronome_enabled = !session.metronome_enabled;
-                    }
-
-                    ui.add(
-                        egui::DragValue::new(&mut session.metronome_volume_db)
-                            .speed(0.5)
-                            .range(-48.0..=0.0)
-                            .fixed_decimals(0)
-                            .suffix("dB"),
-                    )
-                    .on_hover_text("メトロノーム音量");
-
-                    if s1_toggle_button(
-                        ui,
-                        "🎹 C4",
-                        false,
-                        S1Colors::ACCENT_BLUE,
-                        Vec2::new(44.0, 22.0),
-                    )
-                    .on_hover_text("Arm/Monitor中のInstrumentトラックへC4テストノート送信")
-                    .clicked()
-                    {
-                        actions.push(UiAction::SendTestMidiNote);
-                    }
-                });
-            });
-
-        // 3. Right: Studio One Signature Bottom-Right Panel Tabs (Inspector | Mix | Browse)
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if s1_tab_button(ui, "Browse", *show_browser, Vec2::new(62.0, 26.0))
-                .on_hover_text("ブラウザ開閉 (F5)")
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if s1_tab_button(ui, "Browse", *show_browser, Vec2::new(50.0, 22.0))
+                .on_hover_text("F5")
                 .clicked()
             {
                 *show_browser = !*show_browser;
             }
-            let _ = s1_tab_button(ui, "Mix", true, Vec2::new(54.0, 26.0))
-                .on_hover_text("Console (メイン画面)");
-            if s1_tab_button(ui, "Inspector", *show_inspector, Vec2::new(68.0, 26.0))
-                .on_hover_text("インスペクタ開閉 (F4)")
-                .clicked()
-            {
-                *show_inspector = !*show_inspector;
-            }
         });
     });
 
-    let _ = Color32::WHITE;
+    // Center display
+    let mut c = ui.new_child(
+        UiBuilder::new()
+            .id_salt("transport_center")
+            .max_rect(center)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    {
+        let ui = &mut c;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let b = Vec2::new(24.0, 20.0);
+
+        let running = engine.is_running();
+        if s1_icon_button(ui, S1Icon::Power, running, S1Colors::ACCENT_BLUE, b)
+            .on_hover_text("Audio Engine")
+            .clicked()
+        {
+            actions.push(UiAction::ToggleAudioEngine);
+        }
+
+        ui.label(
+            RichText::new("4/4")
+                .size(13.0)
+                .color(S1Colors::TEXT_PRIMARY),
+        );
+
+        ui.scope(|ui| {
+            flat_widgets(ui);
+            ui.style_mut().override_font_id = Some(FontId::proportional(13.0));
+            ui.add(
+                egui::DragValue::new(&mut session.bpm)
+                    .speed(0.1)
+                    .range(30.0..=300.0)
+                    .fixed_decimals(2),
+            )
+            .on_hover_text("Tempo");
+        });
+
+        if s1_icon_button(
+            ui,
+            S1Icon::Metronome,
+            session.metronome_enabled,
+            S1Colors::ACCENT_BLUE,
+            b,
+        )
+        .on_hover_text("Metronome")
+        .clicked()
+        {
+            session.metronome_enabled = !session.metronome_enabled;
+        }
+
+        ui.scope(|ui| {
+            flat_widgets(ui);
+            ui.add(
+                egui::DragValue::new(&mut session.metronome_volume_db)
+                    .speed(0.5)
+                    .range(-48.0..=0.0)
+                    .fixed_decimals(0)
+                    .suffix(" dB"),
+            );
+        });
+
+        if s1_toggle_button(ui, "C4", false, S1Colors::ACCENT_BLUE, b)
+            .on_hover_text("テストノート")
+            .clicked()
+        {
+            actions.push(UiAction::SendTestMidiNote);
+        }
+    }
+    let measured = c.min_rect().width();
+    ui.data_mut(|d| d.insert_temp(width_id, measured));
 }

@@ -4,15 +4,27 @@ use crate::model::session::{
     AudioInputRoute, InsertId, Session, Track, TrackId, TrackKind, TrackOutputRoute,
 };
 use crate::theme::{
-    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, S1Colors,
-    S1_TRACK_PALETTE,
+    pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_insert_slot, s1_pan_bar,
+    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
+    S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE, S1_TRACK_PALETTE,
 };
-use crate::ui::UiAction;
+use crate::ui::{add_track_menu, insert_context_menu, plugin_pick_menu, rack_header, UiAction};
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
 };
 use std::collections::{HashMap, HashSet};
+
+const STRIP_W: f32 = 92.0;
+const NARROW_W: f32 = 54.0;
+const MAIN_W: f32 = 104.0;
+const NAV_W: f32 = 28.0;
+const PAD: f32 = 4.0;
+const NAME_H: f32 = 22.0;
+const IO_H: f32 = 17.0;
+const BTN_H: f32 = 18.0;
+/// Height of everything in the lower strip section except the fader itself.
+const BOTTOM_FIXED: f32 = 156.0;
 
 pub struct ConsoleState<'a> {
     pub selected_track_id: TrackId,
@@ -26,6 +38,15 @@ pub struct ConsoleState<'a> {
     pub allow_drop: bool,
 }
 
+struct StripCtx<'a> {
+    buses: &'a [(TrackId, String, TrackKind)],
+    open_editor_ids: &'a HashSet<InsertId>,
+    plugins: &'a [PluginDescriptor],
+    allow_drop: bool,
+    strip_h: f32,
+    narrow: bool,
+}
+
 pub fn draw_console(
     ui: &mut Ui,
     session: &mut Session,
@@ -33,935 +54,677 @@ pub fn draw_console(
     actions: &mut Vec<UiAction>,
 ) {
     let buses = session.buses();
-    let total_h = ui.available_height().max(460.0);
-    let any_muted = session.tracks.iter().any(|t| t.mute);
+    let h = ui.available_height().max(360.0);
+    let any_muted = session.tracks.iter().any(|t| t.mute) || session.master.mute;
     let any_soloed = session.tracks.iter().any(|t| t.solo);
 
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
 
-        // 0. Studio One Console Left Vertical Toolbar (28px)
-        Frame::new()
-            .fill(S1Colors::BG_HEADER)
-            .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::symmetric(3, 6))
-            .show(ui, |ui| {
-                ui.set_width(24.0);
-                ui.set_min_height(total_h - 14.0);
-                ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+        draw_nav_column(ui, h, state.narrow_mode, any_muted, any_soloed, actions);
 
-                    if s1_toggle_button(
-                        ui,
-                        if *state.narrow_mode { "N" } else { "W" },
-                        *state.narrow_mode,
-                        S1Colors::ACCENT_BLUE,
-                        Vec2::new(22.0, 22.0),
-                    )
-                    .on_hover_text("チャンネル幅切替 (Wide / Narrow)")
-                    .clicked()
-                    {
-                        *state.narrow_mode = !*state.narrow_mode;
-                    }
+        let cx = StripCtx {
+            buses: &buses,
+            open_editor_ids: state.open_editor_ids,
+            plugins: state.available_plugins,
+            allow_drop: state.allow_drop,
+            strip_h: h,
+            narrow: *state.narrow_mode,
+        };
+        let selected_id = state.selected_track_id;
+        let meters = state.meters;
+        let holds = state.peak_holds;
 
-                    ui.separator();
-
-                    // Global Mute / Solo clear (Studio One signature)
-                    if s1_toggle_button(
-                        ui,
-                        "M",
-                        any_muted,
-                        S1Colors::MUTE_RED,
-                        Vec2::new(22.0, 20.0),
-                    )
-                    .on_hover_text("全トラックの Mute を解除")
-                    .clicked()
-                    {
-                        actions.push(UiAction::ClearAllMutes);
-                    }
-                    if s1_toggle_button(
-                        ui,
-                        "S",
-                        any_soloed,
-                        S1Colors::SOLO_YELLOW,
-                        Vec2::new(22.0, 20.0),
-                    )
-                    .on_hover_text("全トラックの Solo を解除")
-                    .clicked()
-                    {
-                        actions.push(UiAction::ClearAllSolos);
-                    }
-
-                    ui.separator();
-
-                    // Quick add channel buttons
-                    if s1_toggle_button(
-                        ui,
-                        "+A",
-                        false,
-                        S1Colors::ACCENT_BLUE,
-                        Vec2::new(22.0, 20.0),
-                    )
-                    .on_hover_text("Audio トラック追加")
-                    .clicked()
-                    {
-                        actions.push(UiAction::AddTrack(TrackKind::Audio));
-                    }
-                    if s1_toggle_button(
-                        ui,
-                        "+I",
-                        false,
-                        Color32::from_rgb(156, 108, 224),
-                        Vec2::new(22.0, 20.0),
-                    )
-                    .on_hover_text("Instrument トラック追加")
-                    .clicked()
-                    {
-                        actions.push(UiAction::AddTrack(TrackKind::Instrument));
-                    }
-                    if s1_toggle_button(
-                        ui,
-                        "+FX",
-                        false,
-                        S1Colors::ACCENT_CYAN,
-                        Vec2::new(22.0, 20.0),
-                    )
-                    .on_hover_text("FX チャンネル追加")
-                    .clicked()
-                    {
-                        actions.push(UiAction::AddTrack(TrackKind::FxBus));
-                    }
-                    if s1_toggle_button(
-                        ui,
-                        "+SR",
-                        false,
-                        S1Colors::SYNCROOM_GREEN,
-                        Vec2::new(22.0, 20.0),
-                    )
-                    .on_hover_text("SYNCROOM バス追加")
-                    .clicked()
-                    {
-                        actions.push(UiAction::AddTrack(TrackKind::SyncroomBus));
-                    }
-                });
-            });
-
-        // 1. Scrollable Channel Strips
-        let master_strip_w = 148.0;
-        let scroll_w = (ui.available_width() - master_strip_w - 10.0).max(200.0);
-
+        let scroll_w = (ui.available_width() - MAIN_W - 1.0).max(120.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(scroll_w, total_h),
-            egui::Layout::top_down(egui::Align::Min),
+            Vec2::new(scroll_w, h),
+            Layout::top_down(Align::Min),
             |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("console_tracks_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
                             for (idx, track) in session.tracks.iter_mut().enumerate() {
-                                let lv = state.meters.get(&track.id).copied().unwrap_or_default();
-                                let hold =
-                                    state.peak_holds.get(&track.id).copied().unwrap_or((0.0, 0.0));
-                                let ch_num = match track.kind {
-                                    TrackKind::FxBus => format!("FX {}", idx + 1),
-                                    TrackKind::SyncroomBus => "SYNC".to_string(),
-                                    _ => format!("{}", idx + 1),
-                                };
+                                let lv = meters.get(&track.id).copied().unwrap_or_default();
+                                let hold = holds.get(&track.id).copied().unwrap_or((0.0, 0.0));
                                 draw_channel_strip(
                                     ui,
                                     track,
-                                    &ch_num,
-                                    track.id == state.selected_track_id,
+                                    &format!("{}", idx + 1),
+                                    track.id == selected_id,
                                     lv,
                                     hold,
-                                    total_h - 14.0,
-                                    *state.narrow_mode,
-                                    &buses,
-                                    state.open_editor_ids,
-                                    state.available_plugins,
+                                    &cx,
                                     state.dragging_plugin,
                                     state.renaming_track,
-                                    state.allow_drop,
                                     actions,
                                 );
                             }
+                            draw_empty_area(ui, h, state.dragging_plugin, cx.allow_drop, actions);
                         });
                     });
             },
         );
 
-        ui.separator();
-
-        // 2. Pinned Main (Master) Strip on the Right
-        let master_lv = state.meters.get(&0).copied().unwrap_or_default();
-        let master_hold = state.peak_holds.get(&0).copied().unwrap_or((0.0, 0.0));
+        // Main output is pinned at the right edge, like the Studio One console.
+        let lv = meters.get(&0).copied().unwrap_or_default();
+        let hold = holds.get(&0).copied().unwrap_or((0.0, 0.0));
         draw_channel_strip(
             ui,
             &mut session.master,
-            "MAIN",
-            state.selected_track_id == 0,
-            master_lv,
-            master_hold,
-            total_h - 14.0,
-            false,
-            &buses,
-            state.open_editor_ids,
-            state.available_plugins,
+            "",
+            selected_id == 0,
+            lv,
+            hold,
+            &cx,
             state.dragging_plugin,
             state.renaming_track,
-            state.allow_drop,
             actions,
         );
     });
+}
+
+fn draw_nav_column(
+    ui: &mut Ui,
+    h: f32,
+    narrow_mode: &mut bool,
+    any_muted: bool,
+    any_soloed: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(NAV_W, h), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    let mut col = ui.new_child(
+        UiBuilder::new()
+            .id_salt("console_nav")
+            .max_rect(rect.shrink2(Vec2::new(4.0, 6.0)))
+            .layout(Layout::top_down(Align::Center)),
+    );
+    let ui = &mut col;
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let b = Vec2::new(20.0, 20.0);
+
+    egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new(RichText::new("+").size(13.0))
+            .fill(S1Colors::BG_BUTTON)
+            .min_size(b),
+        |ui| add_track_menu(ui, actions),
+    )
+    .response
+    .on_hover_text("トラックを追加");
+
+    if s1_toggle_button(ui, "↔", !*narrow_mode, S1Colors::BG_BUTTON_HOVER, b)
+        .on_hover_text("Narrow / Normal")
+        .clicked()
+    {
+        *narrow_mode = !*narrow_mode;
+    }
+
+    ui.add_space(6.0);
+
+    if s1_toggle_button(ui, "M", any_muted, S1Colors::MUTE_RED, b)
+        .on_hover_text("全 Mute 解除")
+        .clicked()
+    {
+        actions.push(UiAction::ClearAllMutes);
+    }
+    if s1_toggle_button(ui, "S", any_soloed, S1Colors::SOLO_YELLOW, b)
+        .on_hover_text("全 Solo 解除")
+        .clicked()
+    {
+        actions.push(UiAction::ClearAllSolos);
+    }
+}
+
+fn pointer_in(ui: &Ui, rect: Rect) -> bool {
+    let visible = rect.intersect(ui.clip_rect());
+    ui.ctx()
+        .pointer_interact_pos()
+        .is_some_and(|p| visible.contains(p))
+}
+
+fn take_drop(
+    ui: &Ui,
+    rect: Rect,
+    dragging: &mut Option<PluginDescriptor>,
+    allow: bool,
+) -> Option<PluginDescriptor> {
+    if allow
+        && dragging.is_some()
+        && pointer_in(ui, rect)
+        && ui.input(|i| i.pointer.any_released())
+    {
+        dragging.take()
+    } else {
+        None
+    }
+}
+
+/// Empty console area: right-click adds channels, dropping a plugin creates a channel for it.
+fn draw_empty_area(
+    ui: &mut Ui,
+    h: f32,
+    dragging: &mut Option<PluginDescriptor>,
+    allow_drop: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let w = ui.available_width().max(56.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    resp.context_menu(|ui| add_track_menu(ui, actions));
+
+    if let Some(plugin) = take_drop(ui, rect, dragging, allow_drop) {
+        actions.push(UiAction::InsertPluginOnNewTrack(plugin));
+    } else if allow_drop && dragging.is_some() && pointer_in(ui, rect) {
+        let target = Rect::from_min_size(rect.min, Vec2::new(STRIP_W.min(w), h)).shrink(2.0);
+        s1_highlight(ui.painter(), target);
+        ui.painter().text(
+            target.center(),
+            Align2::CENTER_CENTER,
+            "+",
+            FontId::proportional(22.0),
+            S1Colors::ACCENT_BLUE,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_channel_strip(
     ui: &mut Ui,
     track: &mut Track,
-    channel_tag: &str,
+    number: &str,
     selected: bool,
     meter: MeterLevels,
     peak_hold: (f32, f32),
-    strip_height: f32,
-    narrow: bool,
-    buses: &[(TrackId, String, TrackKind)],
-    open_editor_ids: &HashSet<InsertId>,
-    available_plugins: &[PluginDescriptor],
+    cx: &StripCtx<'_>,
     dragging_plugin: &mut Option<PluginDescriptor>,
     renaming_track: &mut Option<TrackId>,
-    allow_drop: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let is_master = track.kind == TrackKind::Master;
-    let is_bus = matches!(track.kind, TrackKind::FxBus | TrackKind::SyncroomBus);
+    let has_sends = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument);
     let track_id = track.id;
+    let narrow = cx.narrow && !is_master;
 
     let strip_w = if is_master {
-        142.0
+        MAIN_W
     } else if narrow {
-        104.0
+        NARROW_W
     } else {
-        134.0
-    };
-    let inner_w = strip_w - 10.0;
-
-    let bg = if selected {
-        S1Colors::BG_STRIP_SELECTED
-    } else {
-        S1Colors::BG_STRIP
-    };
-    let border_color = if selected {
-        S1Colors::ACCENT_BLUE
-    } else {
-        S1Colors::BORDER_DARK
+        STRIP_W
     };
 
-    let frame_resp = Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border_color))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(Margin::symmetric(5, 5))
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.set_min_height(strip_height - 10.0);
+    // The strip background is allocated first, so every control drawn on top of it wins the click.
+    let (rect, bg_resp) = ui.allocate_exact_size(Vec2::new(strip_w, cx.strip_h), Sense::click());
+    if bg_resp.clicked() {
+        actions.push(UiAction::SelectTrack(track_id));
+    }
+    let drop_hover = cx.allow_drop && dragging_plugin.is_some() && pointer_in(ui, rect);
+    if let Some(plugin) = take_drop(ui, rect, dragging_plugin, cx.allow_drop) {
+        actions.push(UiAction::InsertPlugin { track_id, plugin });
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
 
-            // 1. Inserts Section (Top of Studio One Channel Strip)
-            let inserts_h = 112.0;
-            let inserts_resp = Frame::new()
-                .fill(S1Colors::BG_DEEP)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if dragging_plugin.is_some() && allow_drop {
-                        S1Colors::ACCENT_BLUE
-                    } else {
-                        S1Colors::BORDER_DARK
-                    },
-                ))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::same(3))
-                .show(ui, |ui| {
-                    ui.set_height(inserts_h);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Inserts")
-                                .size(9.5)
-                                .strong()
-                                .color(S1Colors::TEXT_SECONDARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button(RichText::new("+").size(10.5), |ui| {
-                                ui.set_min_width(190.0);
-                                if available_plugins.is_empty() {
-                                    ui.label("VST3なし (スキャン実行)");
-                                } else {
-                                    egui::ScrollArea::vertical()
-                                        .max_height(260.0)
-                                        .show(ui, |ui| {
-                                            for p in available_plugins {
-                                                let tag = if p.is_syncroom() {
-                                                    "[SYNC] "
-                                                } else {
-                                                    ""
-                                                };
-                                                if ui
-                                                    .button(format!("{}{}", tag, p.name))
-                                                    .clicked()
-                                                {
-                                                    actions.push(UiAction::InsertPlugin {
-                                                        track_id,
-                                                        plugin: p.clone(),
-                                                    });
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        });
-                                }
-                            });
-                        });
-                    });
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        if selected {
+            S1Colors::BG_STRIP_SELECTED
+        } else {
+            S1Colors::BG_STRIP
+        },
+    );
 
-                    ui.add_space(2.0);
+    let inner = rect.shrink(PAD);
+    let fader_h = (inner.height() * 0.36).clamp(96.0, 230.0);
+    let bottom_h = BOTTOM_FIXED + fader_h;
+    let bottom = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - bottom_h),
+        inner.max,
+    );
+    let racks = Rect::from_min_max(inner.min, Pos2::new(inner.right(), bottom.top() - 4.0));
 
-                    egui::ScrollArea::vertical()
-                        .id_salt(("inserts_scroll", track_id))
-                        .max_height(inserts_h - 22.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let ins_len = track.inserts.len();
-                            for (idx, ins) in track.inserts.iter().enumerate() {
-                                let ins_id = ins.id;
-                                let enabled = ins.enabled;
-                                let is_sr = ins.plugin.is_syncroom();
-                                let is_open = open_editor_ids.contains(&ins_id);
-                                let full_name = ins.plugin.name.clone();
+    // ---- Racks (Inserts / Sends) ----
+    if !narrow && racks.height() > 44.0 {
+        let ins_rect = if has_sends {
+            Rect::from_min_max(
+                racks.min,
+                Pos2::new(racks.right(), racks.top() + (racks.height() * 0.58).floor()),
+            )
+        } else {
+            racks
+        };
 
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 1.0;
-
-                                    let pwr_color = if is_sr {
-                                        S1Colors::SYNCROOM_GREEN
-                                    } else {
-                                        S1Colors::ACCENT_BLUE
-                                    };
-                                    if s1_toggle_button(
-                                        ui,
-                                        "●",
-                                        enabled,
-                                        pwr_color,
-                                        Vec2::new(14.0, 18.0),
-                                    )
-                                    .on_hover_text("バイパス切替")
-                                    .clicked()
-                                    {
-                                        actions.push(UiAction::ToggleInsertBypass {
-                                            track_id,
-                                            insert_id: ins_id,
-                                        });
-                                    }
-
-                                    let slot_w = (inner_w - 38.0).max(40.0);
-                                    let slot_bg = if enabled {
-                                        if is_sr {
-                                            Color32::from_rgb(30, 66, 52)
-                                        } else {
-                                            S1Colors::BG_SLOT_ACTIVE
-                                        }
-                                    } else {
-                                        S1Colors::BG_SLOT
-                                    };
-                                    let (s_rect, s_resp) = ui.allocate_exact_size(
-                                        Vec2::new(slot_w, 18.0),
-                                        Sense::click(),
-                                    );
-                                    if ui.is_rect_visible(s_rect) {
-                                        let p = ui.painter().with_clip_rect(s_rect);
-                                        let stroke = if is_open {
-                                            Stroke::new(1.0_f32, S1Colors::ACCENT_CYAN)
-                                        } else {
-                                            Stroke::new(1.0_f32, S1Colors::BORDER_DARK)
-                                        };
-                                        p.rect(
-                                            s_rect,
-                                            CornerRadius::same(2),
-                                            if s_resp.hovered() {
-                                                Color32::from_rgb(56, 76, 98)
-                                            } else {
-                                                slot_bg
-                                            },
-                                            stroke,
-                                            StrokeKind::Inside,
-                                        );
-                                        p.text(
-                                            Pos2::new(s_rect.left() + 4.0, s_rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            &full_name,
-                                            FontId::proportional(9.5),
-                                            if enabled {
-                                                Color32::WHITE
-                                            } else {
-                                                S1Colors::TEXT_MUTED
-                                            },
-                                        );
-                                    }
-                                    let s_resp = s_resp.on_hover_text(format!(
-                                        "{}\nクリックでVST3エディタを開く / 右クリックで順序変更",
-                                        full_name
-                                    ));
-                                    if s_resp.clicked() {
-                                        actions.push(UiAction::OpenPluginEditor {
-                                            track_id,
-                                            insert_id: ins_id,
-                                        });
-                                    }
-                                    s_resp.context_menu(|ui| {
-                                        if ui.button("エディタを開く").clicked() {
-                                            actions.push(UiAction::OpenPluginEditor {
-                                                track_id,
-                                                insert_id: ins_id,
-                                            });
-                                            ui.close_menu();
-                                        }
-                                        if idx > 0 && ui.button("上へ移動").clicked() {
-                                            actions.push(UiAction::MoveInsert {
-                                                track_id,
-                                                index: idx,
-                                                delta: -1,
-                                            });
-                                            ui.close_menu();
-                                        }
-                                        if idx + 1 < ins_len && ui.button("下へ移動").clicked() {
-                                            actions.push(UiAction::MoveInsert {
-                                                track_id,
-                                                index: idx,
-                                                delta: 1,
-                                            });
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if ui.button("削除").clicked() {
-                                            actions.push(UiAction::RemoveInsert {
-                                                track_id,
-                                                insert_id: ins_id,
-                                            });
-                                            ui.close_menu();
-                                        }
-                                    });
-
-                                    if s1_toggle_button(
-                                        ui,
-                                        "×",
-                                        false,
-                                        S1Colors::MUTE_RED,
-                                        Vec2::new(14.0, 18.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(UiAction::RemoveInsert {
-                                            track_id,
-                                            insert_id: ins_id,
-                                        });
-                                    }
-                                });
-                            }
-                        });
-                });
-
-            ui.add_space(3.0);
-
-            // 2. Sends Section (Studio One horizontal progress-bar sends!)
-            let sends_h = 68.0;
-            if !is_master && !is_bus {
-                Frame::new()
-                    .fill(S1Colors::BG_DEEP)
-                    .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                    .corner_radius(CornerRadius::same(2))
-                    .inner_margin(Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.set_height(sends_h);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Sends")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(S1Colors::TEXT_SECONDARY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.menu_button(RichText::new("+").size(10.0), |ui| {
-                                        if buses.is_empty() {
-                                            ui.label("FX/SYNCバスがありません");
-                                        } else {
-                                            for (bid, bname, _) in buses {
-                                                if ui.button(bname).clicked() {
-                                                    actions.push(UiAction::AddSend {
-                                                        track_id,
-                                                        target_bus_id: *bid,
-                                                    });
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        }
-                                    });
-                                },
-                            );
-                        });
-
-                        egui::ScrollArea::vertical()
-                            .id_salt(("sends_scroll", track_id))
-                            .max_height(sends_h - 20.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let mut remove_send_idx = None;
-                                for (s_idx, send) in track.sends.iter_mut().enumerate() {
-                                    let bname = buses
-                                        .iter()
-                                        .find(|(id, _, _)| *id == send.target_bus_id)
-                                        .map(|(_, n, _)| n.clone())
-                                        .unwrap_or_else(|| "Bus".to_string());
-
-                                    let (_, t_en, t_pre, rem) = s1_send_bar(
-                                        ui,
-                                        &bname,
-                                        &mut send.level_db,
-                                        send.enabled,
-                                        send.pre_fader,
-                                    );
-                                    if t_en {
-                                        send.enabled = !send.enabled;
-                                    }
-                                    if t_pre {
-                                        send.pre_fader = !send.pre_fader;
-                                    }
-                                    if rem {
-                                        remove_send_idx = Some(s_idx);
-                                    }
-                                }
-                                if let Some(idx) = remove_send_idx {
-                                    actions.push(UiAction::RemoveSend {
-                                        track_id,
-                                        send_index: idx,
-                                    });
-                                }
-                            });
-                    });
-            } else {
-                ui.allocate_space(Vec2::new(inner_w, sends_h + 8.0));
-            }
-
-            ui.add_space(4.0);
-
-            // 3. Studio One I/O Routing (directly above Pan & Fader, interactive popups!)
-            draw_interactive_io_section(ui, track, buses, actions);
-
-            ui.add_space(4.0);
-
-            // 4. Pan bar
-            draw_s1_pan_bar(ui, &mut track.pan);
-            ui.add_space(4.0);
-
-            // 5. M / S / Mon / R buttons
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let btn_w = if narrow { 20.0 } else { 24.0 };
-                if s1_toggle_button(ui, "M", track.mute, S1Colors::MUTE_RED, Vec2::new(btn_w, 20.0))
-                    .clicked()
-                {
-                    track.mute = !track.mute;
-                    actions.push(UiAction::SelectTrack(track_id));
-                }
-                if !is_master {
-                    if s1_toggle_button(
-                        ui,
-                        "S",
-                        track.solo,
-                        S1Colors::SOLO_YELLOW,
-                        Vec2::new(btn_w, 20.0),
-                    )
-                    .clicked()
-                    {
-                        track.solo = !track.solo;
-                        actions.push(UiAction::SelectTrack(track_id));
-                    }
-                    if !is_bus {
-                        if s1_toggle_button(
-                            ui,
-                            "🔊",
-                            track.monitor,
-                            S1Colors::MONITOR_BLUE,
-                            Vec2::new(btn_w + 2.0, 20.0),
-                        )
-                        .on_hover_text("Input Monitor")
-                        .clicked()
-                        {
-                            track.monitor = !track.monitor;
-                            actions.push(UiAction::SelectTrack(track_id));
-                        }
-                        if s1_toggle_button(
-                            ui,
-                            "R",
-                            track.arm,
-                            S1Colors::ARM_RED,
-                            Vec2::new(btn_w, 20.0),
-                        )
-                        .on_hover_text("MIDI / Track Arm")
-                        .clicked()
-                        {
-                            track.arm = !track.arm;
-                            actions.push(UiAction::SelectTrack(track_id));
-                        }
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-
-            // 6. Vertical Fader (with dB scale) + Stereo Peak-Hold Meter
-            let fader_h = (strip_height - 360.0).clamp(115.0, 240.0);
-            ui.horizontal_centered(|ui| {
-                if !narrow {
-                    ui.add_space(4.0);
-                }
-                if s1_vertical_fader(ui, &mut track.volume_db, fader_h, !narrow).drag_started() {
-                    actions.push(UiAction::SelectTrack(track_id));
-                }
-                ui.add_space(if narrow { 6.0 } else { 10.0 });
-                s1_stereo_meter_with_hold(
-                    ui,
-                    meter.peak_l,
-                    meter.peak_r,
-                    peak_hold.0,
-                    peak_hold.1,
-                    fader_h,
-                    is_master,
-                );
-            });
-
-            // 7. Numeric dB readout + Channel Tag
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(channel_tag)
-                        .size(9.0)
-                        .color(S1Colors::TEXT_MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let db_text = if track.volume_db <= -59.5 {
-                        "-∞".to_string()
-                    } else {
-                        format!("{:+.1}", track.volume_db)
-                    };
-                    ui.label(
-                        RichText::new(db_text)
-                            .monospace()
-                            .size(10.0)
-                            .color(S1Colors::TEXT_PRIMARY),
-                    );
-                });
-            });
-
-            ui.add_space(3.0);
-
-            // 8. Studio One Signature Bottom Color-Tinted Nameplate (double-click rename, right-click color/delete)
-            draw_nameplate(ui, track, is_master, renaming_track, actions);
-
-            // Visible-clipped drop target on Inserts
-            let visible_insert_rect = inserts_resp.response.rect.intersect(ui.clip_rect());
-            if allow_drop && dragging_plugin.is_some() {
-                if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
-                    if visible_insert_rect.contains(pointer_pos)
-                        && ui.input(|i| i.pointer.any_released())
-                    {
-                        if let Some(plugin) = dragging_plugin.take() {
-                            actions.push(UiAction::InsertPlugin { track_id, plugin });
-                        }
-                    }
-                }
+        let mut rack = rack_ui(ui, ins_rect, ("ins_rack", track_id), drop_hover);
+        rack_header(&mut rack, "Inserts", |ui| {
+            if let Some(plugin) = plugin_pick_menu(ui, cx.plugins) {
+                actions.push(UiAction::InsertPlugin { track_id, plugin });
+                ui.close_menu();
             }
         });
-
-    if allow_drop && dragging_plugin.is_some() {
-        let visible_strip = frame_resp.response.rect.intersect(ui.clip_rect());
-        if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
-            if visible_strip.contains(pointer_pos) && ui.input(|i| i.pointer.any_released()) {
-                if let Some(plugin) = dragging_plugin.take() {
-                    actions.push(UiAction::InsertPlugin { track_id, plugin });
+        egui::ScrollArea::vertical()
+            .id_salt(("ins_scroll", track_id))
+            .auto_shrink([false, false])
+            .show(&mut rack, |ui| {
+                let len = track.inserts.len();
+                for (idx, ins) in track.inserts.iter().enumerate() {
+                    let accent = if ins.plugin.is_syncroom() {
+                        S1Colors::SYNCROOM_GREEN
+                    } else {
+                        S1Colors::ACCENT_BLUE
+                    };
+                    let slot = s1_insert_slot(
+                        ui,
+                        &ins.plugin.name,
+                        ins.enabled,
+                        cx.open_editor_ids.contains(&ins.id),
+                        accent,
+                    );
+                    if slot.power_clicked {
+                        actions.push(UiAction::ToggleInsertBypass {
+                            track_id,
+                            insert_id: ins.id,
+                        });
+                    }
+                    let body = slot.body.on_hover_text(&ins.plugin.name);
+                    if body.clicked() {
+                        actions.push(UiAction::SelectTrack(track_id));
+                        actions.push(UiAction::OpenPluginEditor {
+                            track_id,
+                            insert_id: ins.id,
+                        });
+                    }
+                    insert_context_menu(&body, track_id, ins.id, ins.enabled, idx, len, actions);
                 }
-            }
+            });
+
+        if has_sends {
+            let sends_rect = Rect::from_min_max(
+                Pos2::new(racks.left(), ins_rect.bottom() + 2.0),
+                racks.max,
+            );
+            let mut rack = rack_ui(ui, sends_rect, ("sends_rack", track_id), false);
+            rack_header(&mut rack, "Sends", |ui| {
+                if cx.buses.is_empty() {
+                    ui.label(RichText::new("バスなし").color(S1Colors::TEXT_MUTED));
+                }
+                for (bid, bname, _) in cx.buses {
+                    if ui.button(bname).clicked() {
+                        actions.push(UiAction::AddSend {
+                            track_id,
+                            target_bus_id: *bid,
+                        });
+                        ui.close_menu();
+                    }
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt(("sends_scroll", track_id))
+                .auto_shrink([false, false])
+                .show(&mut rack, |ui| {
+                    for (s_idx, send) in track.sends.iter_mut().enumerate() {
+                        let bname = cx
+                            .buses
+                            .iter()
+                            .find(|(id, _, _)| *id == send.target_bus_id)
+                            .map(|(_, n, _)| n.as_str())
+                            .unwrap_or("Bus");
+                        let r = s1_send_bar(
+                            ui,
+                            bname,
+                            &mut send.level_db,
+                            send.enabled,
+                            send.pre_fader,
+                        );
+                        if r.toggle_enabled {
+                            send.enabled = !send.enabled;
+                        }
+                        if r.toggle_pre {
+                            send.pre_fader = !send.pre_fader;
+                        }
+                        if r.remove {
+                            actions.push(UiAction::RemoveSend {
+                                track_id,
+                                send_index: s_idx,
+                            });
+                        }
+                    }
+                });
         }
     }
-}
 
-fn draw_interactive_io_section(
-    ui: &mut Ui,
-    track: &mut Track,
-    buses: &[(TrackId, String, TrackKind)],
-    actions: &mut Vec<UiAction>,
-) {
-    let track_id = track.id;
-    let is_master = track.kind == TrackKind::Master;
+    // ---- Nameplate (anchored to the bottom edge) ----
+    let name_rect = Rect::from_min_max(
+        Pos2::new(bottom.left(), bottom.bottom() - NAME_H),
+        bottom.max,
+    );
+    draw_nameplate(ui, name_rect, track, selected, renaming_track, actions);
 
-    // Input selector
-    match track.kind {
-        TrackKind::Audio => {
-            ui.menu_button(
-                RichText::new(format!("▾ {}", track.input.label()))
+    // ---- I/O, pan, buttons, fader ----
+    let flow = Rect::from_min_max(bottom.min, Pos2::new(bottom.right(), name_rect.top() - 2.0));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("strip_bottom", track_id))
+            .max_rect(flow)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(flow.expand(1.0).intersect(ui.clip_rect()));
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+    ui.spacing_mut().interact_size.y = 14.0;
+    let w = flow.width();
+
+    draw_io(ui, track, cx.buses, w);
+
+    // Volume (left) and pan (right) readouts
+    ui.horizontal(|ui| {
+        if s1_db_drag(ui, &mut track.volume_db, -60.0, 10.0, 10.0).changed() {
+            actions.push(UiAction::SelectTrack(track_id));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(pan_label(track.pan))
                     .size(9.5)
                     .color(S1Colors::TEXT_SECONDARY),
-                |ui| {
-                    if ui.button("No Input").clicked() {
-                        track.input = AudioInputRoute::None;
-                        ui.close_menu();
-                    }
-                    if ui.button("In 1 (Mono L)").clicked() {
-                        track.input = AudioInputRoute::Mono(0);
-                        ui.close_menu();
-                    }
-                    if ui.button("In 2 (Mono R)").clicked() {
-                        track.input = AudioInputRoute::Mono(1);
-                        ui.close_menu();
-                    }
-                    if ui.button("In 1/2 (Stereo)").clicked() {
-                        track.input = AudioInputRoute::StereoPair(0);
-                        ui.close_menu();
-                    }
-                },
             );
+        });
+    });
+
+    if s1_pan_bar(ui, &mut track.pan, Vec2::new(w, 10.0)).changed() {
+        actions.push(UiAction::SelectTrack(track_id));
+    }
+    ui.add_space(2.0);
+
+    let bw = ((w - 2.0) * 0.5).floor();
+    let b = Vec2::new(bw, BTN_H);
+    ui.horizontal(|ui| {
+        if s1_toggle_button(ui, "M", track.mute, S1Colors::MUTE_RED, b).clicked() {
+            track.mute = !track.mute;
+            actions.push(UiAction::SelectTrack(track_id));
         }
-        TrackKind::Instrument => {
-            let lbl = if track.midi_input_enabled {
-                "▾ MIDI: All"
-            } else {
-                "▾ MIDI: Off"
-            };
-            ui.menu_button(
-                RichText::new(lbl).size(9.5).color(S1Colors::TEXT_SECONDARY),
-                |ui| {
-                    if ui.button("MIDI Input: All").clicked() {
+        if !is_master && s1_toggle_button(ui, "S", track.solo, S1Colors::SOLO_YELLOW, b).clicked() {
+            track.solo = !track.solo;
+            actions.push(UiAction::SelectTrack(track_id));
+        }
+    });
+    ui.horizontal(|ui| {
+        if has_sends {
+            if s1_icon_button(ui, S1Icon::Record, track.arm, S1Colors::ARM_RED, b)
+                .on_hover_text("Record (R)")
+                .clicked()
+            {
+                track.arm = !track.arm;
+                actions.push(UiAction::SelectTrack(track_id));
+            }
+            if s1_icon_button(ui, S1Icon::Monitor, track.monitor, S1Colors::MONITOR_BLUE, b)
+                .on_hover_text("Monitor (U)")
+                .clicked()
+            {
+                track.monitor = !track.monitor;
+                actions.push(UiAction::SelectTrack(track_id));
+            }
+        } else {
+            ui.allocate_space(b);
+        }
+    });
+    ui.add_space(4.0);
+
+    // Fader + meter, centered in the strip
+    let show_scale = !narrow;
+    let meter_w = if is_master { METER_W_WIDE } else { METER_W };
+    let group_w = FADER_W + if show_scale { FADER_SCALE_W } else { 0.0 } + 3.0 + meter_w;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(((w - group_w) * 0.5).max(0.0).floor());
+        let fader = s1_vertical_fader(ui, &mut track.volume_db, fader_h, show_scale);
+        if fader.drag_started() || fader.clicked() {
+            actions.push(UiAction::SelectTrack(track_id));
+        }
+        ui.add_space(3.0);
+        s1_stereo_meter_with_hold(
+            ui,
+            meter.peak_l,
+            meter.peak_r,
+            peak_hold.0,
+            peak_hold.1,
+            fader_h,
+            is_master,
+        );
+    });
+
+    // Channel number (left) and peak-hold readout (right)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(number)
+                .size(9.0)
+                .color(S1Colors::TEXT_MUTED),
+        );
+        let peak = peak_hold.0.max(peak_hold.1);
+        if peak > 1e-3 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{:.1}", 20.0 * peak.log10()))
+                        .size(9.0)
+                        .color(if peak >= 0.98 {
+                            S1Colors::METER_RED
+                        } else {
+                            S1Colors::TEXT_MUTED
+                        }),
+                );
+            });
+        }
+    });
+}
+
+fn rack_ui(ui: &mut Ui, rect: Rect, salt: (&'static str, TrackId), highlight: bool) -> Ui {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(2), S1Colors::BG_DEEP);
+    if highlight {
+        s1_highlight(ui.painter(), rect);
+    }
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(salt)
+            .max_rect(rect.shrink(2.0))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+    child.spacing_mut().interact_size.y = 16.0;
+    child
+}
+
+fn io_menu(ui: &mut Ui, w: f32, label: &str, add_contents: impl FnOnce(&mut Ui)) {
+    egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new(
+            RichText::new(label)
+                .size(9.5)
+                .color(S1Colors::TEXT_PRIMARY),
+        )
+        .fill(S1Colors::BG_LCD)
+        .truncate()
+        .min_size(Vec2::new(w, IO_H)),
+        add_contents,
+    );
+}
+
+/// Input selector on top, output selector below (Studio One channel I/O).
+fn draw_io(ui: &mut Ui, track: &mut Track, buses: &[(TrackId, String, TrackKind)], w: f32) {
+    let track_id = track.id;
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+
+        match track.kind {
+            TrackKind::Audio => {
+                let label = track.input.label();
+                io_menu(ui, w, &label, |ui| {
+                    for route in [
+                        AudioInputRoute::None,
+                        AudioInputRoute::Mono(0),
+                        AudioInputRoute::Mono(1),
+                        AudioInputRoute::StereoPair(0),
+                    ] {
+                        if ui.button(route.label()).clicked() {
+                            track.input = route;
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            TrackKind::Instrument => {
+                let label = if track.midi_input_enabled {
+                    "All Inputs"
+                } else {
+                    "None"
+                };
+                io_menu(ui, w, label, |ui| {
+                    if ui.button("All Inputs").clicked() {
                         track.midi_input_enabled = true;
                         ui.close_menu();
                     }
-                    if ui.button("MIDI Input: Off").clicked() {
+                    if ui.button("None").clicked() {
                         track.midi_input_enabled = false;
                         ui.close_menu();
                     }
-                },
-            );
+                });
+            }
+            _ => {
+                ui.allocate_space(Vec2::new(w, IO_H));
+            }
         }
-        TrackKind::FxBus => {
-            draw_static_io_pill(ui, "FX Bus In", S1Colors::TEXT_MUTED, track_id, actions);
-        }
-        TrackKind::SyncroomBus => {
-            draw_static_io_pill(ui, "SYNC Bus In", S1Colors::SYNCROOM_GREEN, track_id, actions);
-        }
-        TrackKind::Master => {
-            draw_static_io_pill(ui, "Main Mix", S1Colors::TEXT_MUTED, track_id, actions);
-        }
-    }
 
-    // Output selector
-    if is_master {
-        draw_static_io_pill(ui, "Stereo Out", S1Colors::ACCENT_CYAN, track_id, actions);
-    } else {
-        let out_label = match &track.output {
-            TrackOutputRoute::Master => "Main".to_string(),
-            TrackOutputRoute::Bus(bid) => buses
-                .iter()
-                .find(|(id, _, _)| id == bid)
-                .map(|(_, n, _)| n.clone())
-                .unwrap_or_else(|| "Missing Bus".to_string()),
-            TrackOutputRoute::None => "No Out".to_string(),
-        };
-        ui.menu_button(
-            RichText::new(format!("▾ {}", out_label))
-                .size(9.5)
-                .color(S1Colors::ACCENT_CYAN),
-            |ui| {
-                if ui.button("Main (Master)").clicked() {
+        if track.kind == TrackKind::Master {
+            s1_field(ui, "Out 1/2", S1Colors::TEXT_SECONDARY, Vec2::new(w, IO_H));
+        } else {
+            let label = match &track.output {
+                TrackOutputRoute::Master => "Main".to_string(),
+                TrackOutputRoute::Bus(bid) => buses
+                    .iter()
+                    .find(|(id, _, _)| id == bid)
+                    .map(|(_, n, _)| n.clone())
+                    .unwrap_or_else(|| "?".to_string()),
+                TrackOutputRoute::None => "None".to_string(),
+            };
+            io_menu(ui, w, &label, |ui| {
+                if ui.button("Main").clicked() {
                     track.output = TrackOutputRoute::Master;
                     ui.close_menu();
                 }
                 for (bid, bname, _) in buses {
-                    if *bid != track_id && ui.button(format!("Bus: {}", bname)).clicked() {
+                    if *bid != track_id && ui.button(bname).clicked() {
                         track.output = TrackOutputRoute::Bus(*bid);
                         ui.close_menu();
                     }
                 }
-                if ui.button("No Output").clicked() {
+                if ui.button("None").clicked() {
                     track.output = TrackOutputRoute::None;
                     ui.close_menu();
                 }
-            },
-        );
-    }
+            });
+        }
+    });
 }
 
-fn draw_static_io_pill(
-    ui: &mut Ui,
-    label: &str,
-    color: Color32,
-    track_id: TrackId,
-    actions: &mut Vec<UiAction>,
-) {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter().with_clip_rect(rect);
-        p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_LCD);
-        p.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(9.5),
-            color,
-        );
-    }
-    if resp.clicked() {
-        actions.push(UiAction::SelectTrack(track_id));
-    }
-}
-
+/// Channel label filled with the channel color. Double-click renames, right-click for color / delete.
 fn draw_nameplate(
     ui: &mut Ui,
+    rect: Rect,
     track: &mut Track,
-    is_master: bool,
+    selected: bool,
     renaming_track: &mut Option<TrackId>,
     actions: &mut Vec<UiAction>,
 ) {
     let track_id = track.id;
+    let is_master = track.kind == TrackKind::Master;
     let color = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
 
     if *renaming_track == Some(track_id) {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut track.name)
-                .desired_width(ui.available_width())
-                .font(FontId::proportional(11.0)),
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("rename", track_id))
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
         );
-        resp.request_focus();
-        if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let resp = child.add(
+            egui::TextEdit::singleline(&mut track.name)
+                .desired_width(rect.width())
+                .font(FontId::proportional(10.5)),
+        );
+        if resp.lost_focus() {
             *renaming_track = None;
+        } else if !resp.has_focus() {
+            resp.request_focus();
         }
         return;
     }
 
-    let (bar_rect, bar_resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-    if ui.is_rect_visible(bar_rect) {
-        let p = ui.painter().with_clip_rect(bar_rect);
-        let tint = Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 32);
-        p.rect_filled(bar_rect, CornerRadius::same(2), S1Colors::BG_HEADER);
-        p.rect_filled(bar_rect, CornerRadius::same(2), tint);
-        p.rect_filled(
-            Rect::from_min_max(
-                bar_rect.left_top(),
-                Pos2::new(bar_rect.right(), bar_rect.top() + 4.0),
-            ),
-            CornerRadius::ZERO,
-            color,
-        );
-        p.text(
-            Pos2::new(bar_rect.center().x, bar_rect.top() + 15.0),
-            egui::Align2::CENTER_CENTER,
-            &track.name,
-            FontId::proportional(11.0),
-            S1Colors::TEXT_PRIMARY,
-        );
+    let resp = ui.interact(rect, ui.id().with(("nameplate", track_id)), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let fill = if selected {
+            color
+        } else {
+            color.gamma_multiply(0.78)
+        };
+        p.rect_filled(rect, CornerRadius::same(2), fill);
+        if selected {
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::WHITE),
+                StrokeKind::Inside,
+            );
+        }
+        // Centered when it fits, otherwise left-aligned so the start of the name stays readable.
+        let fg = text_on(color);
+        let galley = p.layout_no_wrap(track.name.clone(), FontId::proportional(10.5), fg);
+        let size = galley.size();
+        let x = if size.x > rect.width() - 6.0 {
+            rect.left() + 3.0
+        } else {
+            rect.center().x - size.x * 0.5
+        };
+        p.galley(Pos2::new(x, rect.center().y - size.y * 0.5), galley, fg);
     }
 
-    if bar_resp.double_clicked() && !is_master {
+    if resp.double_clicked() && !is_master {
         *renaming_track = Some(track_id);
         actions.push(UiAction::SelectTrack(track_id));
-    } else if bar_resp.clicked() {
+    } else if resp.clicked() {
         actions.push(UiAction::SelectTrack(track_id));
     }
 
     if !is_master {
-        bar_resp.context_menu(|ui| {
-            if ui.button("名前を変更 (ダブルクリック)").clicked() {
+        resp.context_menu(|ui| {
+            if ui.button("名前を変更").clicked() {
                 *renaming_track = Some(track_id);
                 ui.close_menu();
             }
             ui.separator();
-            ui.label(RichText::new("トラックカラー").size(10.0).color(S1Colors::TEXT_MUTED));
             ui.horizontal_wrapped(|ui| {
-                ui.set_max_width(136.0);
+                ui.set_max_width(126.0);
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for swatch in S1_TRACK_PALETTE {
                     let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+                    let (r, sresp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
                     ui.painter().rect_filled(r, CornerRadius::same(2), c);
-                    if resp.clicked() {
+                    if sresp.clicked() {
                         track.color = swatch;
                         ui.close_menu();
                     }
                 }
             });
             ui.separator();
-            if ui
-                .button(RichText::new("このトラックを削除").color(S1Colors::MUTE_RED))
-                .clicked()
-            {
+            if ui.button("トラックを削除").clicked() {
                 actions.push(UiAction::DeleteTrack(track_id));
                 ui.close_menu();
             }
         });
-    }
-}
-
-fn draw_s1_pan_bar(ui: &mut Ui, pan: &mut f32) {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 15.0), Sense::click_and_drag());
-    if resp.double_clicked() {
-        *pan = 0.0;
-    } else if resp.dragged() {
-        let delta = resp.drag_delta().x / (rect.width() * 0.5).max(1.0);
-        *pan = (*pan + delta).clamp(-1.0, 1.0);
-    }
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect(
-            rect,
-            CornerRadius::same(2),
-            S1Colors::BG_LCD,
-            Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
-            StrokeKind::Inside,
-        );
-        let cx = rect.center().x;
-        let fill_x = cx + (*pan) * (rect.width() * 0.5 - 2.0);
-        let min_x = cx.min(fill_x);
-        let max_x = cx.max(fill_x);
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(min_x, rect.top() + 2.0),
-                Pos2::new(max_x, rect.bottom() - 2.0),
-            ),
-            CornerRadius::ZERO,
-            S1Colors::ACCENT_BLUE,
-        );
-        // White center/position thumb line
-        painter.line_segment(
-            [
-                Pos2::new(fill_x, rect.top() + 1.0),
-                Pos2::new(fill_x, rect.bottom() - 1.0),
-            ],
-            Stroke::new(1.5_f32, Color32::WHITE),
-        );
-        let label = if pan.abs() < 0.03 {
-            "C".to_string()
-        } else if *pan < 0.0 {
-            format!("L{:.0}", -*pan * 100.0)
-        } else {
-            format!("R{:.0}", *pan * 100.0)
-        };
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(9.0),
-            S1Colors::TEXT_PRIMARY,
-        );
     }
 }
