@@ -1,8 +1,9 @@
 use crate::audio::media::AudioPool;
 use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
-    Clip, ClipContent, ClipId, MidiNote, Session, TrackId, TrackKind, BEATS_PER_BAR,
+    Clip, ClipContent, ClipId, InsertId, MidiNote, Session, TrackId, TrackKind, BEATS_PER_BAR,
 };
+use std::collections::HashSet;
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
@@ -27,6 +28,10 @@ pub struct ArrangeState {
     pub selected_clip: Option<ClipId>,
     /// Last pointer press landed in the arrangement (keyboard shortcuts go here)
     pub focused: bool,
+    /// Snap to the grid (N); Shift while dragging still moves freely
+    pub snap: bool,
+    /// Keep the playhead in view while playing (Autoscroll, F)
+    pub follow: bool,
     renaming: Option<TrackId>,
     drag: Option<ClipDrag>,
     loop_drag: Option<LoopDrag>,
@@ -85,6 +90,8 @@ impl Default for ArrangeState {
             scroll_y: 0.0,
             selected_clip: None,
             focused: false,
+            snap: true,
+            follow: true,
             renaming: None,
             drag: None,
             loop_drag: None,
@@ -95,6 +102,14 @@ impl Default for ArrangeState {
 }
 
 impl ArrangeState {
+    /// Zoom so the song (`end` beats) fills the view (Studio One "Zoom Full").
+    pub fn zoom_full(&mut self, end: f64) {
+        if let Some(g) = &self.geom {
+            self.px_per_beat = (g.lanes.width() / end.max(BEATS_PER_BAR) as f32).clamp(1.5, 400.0);
+            self.scroll_beats = 0.0;
+        }
+    }
+
     /// Where a file dropped at \`pos\` should go (beats snapped to the beat).
     pub fn drop_target(&self, pos: Pos2) -> DropTarget {
         let Some(g) = &self.geom else {
@@ -132,6 +147,7 @@ pub struct ArrangeCtx<'a> {
     pub allow_drop: bool,
     /// Song position where the current recording started
     pub recording_from: Option<f64>,
+    pub open_editor_ids: &'a HashSet<InsertId>,
 }
 
 fn track_color(rgb: [u8; 3]) -> Color32 {
@@ -207,7 +223,7 @@ pub fn draw_arrange(
         (session.content_end().max(cx.playhead) + 8.0 * BEATS_PER_BAR).max(64.0 * BEATS_PER_BAR);
 
     // Keep the playhead in view while playing (page-wise like Studio One)
-    if cx.playing && st.drag.is_none() && !st.scrubbing {
+    if cx.playing && st.follow && st.drag.is_none() && !st.scrubbing {
         if cx.playhead > st.scroll_beats + view_beats * 0.95 || cx.playhead < st.scroll_beats {
             st.scroll_beats = (cx.playhead - view_beats * 0.05).max(0.0);
         }
@@ -220,8 +236,9 @@ pub fn draw_arrange(
     let x_of = |b: f64| lanes.left() + ((b - scroll) as f32) * ppb;
     let beat_at = |x: f32| scroll + ((x - lanes.left()) / ppb) as f64;
     let snap_unit = if ppb >= 9.0 { 1.0 } else { BEATS_PER_BAR };
+    let free = modifiers.shift || !st.snap;
     let snap = |b: f64| {
-        if modifiers.shift {
+        if free {
             b
         } else {
             (b / snap_unit).round() * snap_unit
@@ -430,7 +447,7 @@ pub fn draw_arrange(
             st.drag = None;
         } else if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let b = beat_at(p.x);
-            let min_len = if modifiers.shift {
+            let min_len = if free {
                 1.0 / 16.0
             } else {
                 snap_unit.min(1.0)
@@ -761,6 +778,7 @@ pub fn draw_arrange(
             track,
             track.id == cx.selected_track_id,
             &mut st.renaming,
+            cx.open_editor_ids,
             actions,
         );
     }
@@ -785,6 +803,20 @@ pub fn draw_arrange(
     })
     .response
     .on_hover_text("トラックを追加");
+    cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+            .on_hover_text("スナップ    N")
+            .clicked()
+        {
+            st.snap = !st.snap;
+        }
+        if s1_icon_button(ui, S1Icon::Follow, st.follow, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+            .on_hover_text("オートスクロール    F")
+            .clicked()
+        {
+            st.follow = !st.follow;
+        }
+    });
 
     // Horizontal scrollbar
     let sresp = ui.interact(sbar, Id::new("arr_hscroll"), Sense::click_and_drag());
@@ -1044,6 +1076,7 @@ fn draw_track_header(
     track: &mut crate::model::session::Track,
     selected: bool,
     renaming: &mut Option<TrackId>,
+    open_editor_ids: &HashSet<InsertId>,
     actions: &mut Vec<UiAction>,
 ) {
     let resp = ui.interact(
@@ -1165,5 +1198,21 @@ fn draw_track_header(
     .clicked()
     {
         track.monitor = !track.monitor;
+    }
+    // Instrument editor (Studio One's keyboard button); dim without an instrument
+    if track.kind == TrackKind::Instrument {
+        let inst = track.instrument.as_ref().filter(|i| !i.deactivated);
+        let open = inst.is_some_and(|i| open_editor_ids.contains(&i.id));
+        let resp = s1_icon_button(&mut bui, S1Icon::Keyboard, open, S1Colors::INSTRUMENT_VIOLET, b)
+            .on_hover_text("Shift+F11");
+        if resp.clicked() {
+            actions.push(UiAction::SelectTrack(tid));
+            if let Some(i) = inst {
+                actions.push(UiAction::OpenPluginEditor {
+                    track_id: tid,
+                    insert_id: i.id,
+                });
+            }
+        }
     }
 }

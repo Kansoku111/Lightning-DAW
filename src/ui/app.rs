@@ -771,6 +771,18 @@ impl LightningDawApp {
             }
             EditCmd::SelectAll => {}
             EditCmd::DeselectAll => self.arrange.selected_clip = None,
+            EditCmd::Nudge { forward, bar } => {
+                let step = if bar { BEATS_PER_BAR } else { 1.0 };
+                if let Some(c) = selected.and_then(|id| self.session.find_clip_mut(id)) {
+                    c.start = (c.start + if forward { step } else { -step }).max(0.0);
+                }
+            }
+            EditCmd::MoveToCursor => {
+                let pos = self.engine.transport_position();
+                if let Some(c) = selected.and_then(|id| self.session.find_clip_mut(id)) {
+                    c.start = pos.max(0.0);
+                }
+            }
         }
     }
 
@@ -1486,6 +1498,28 @@ impl eframe::App for LightningDawApp {
             if ctrl && key(Key::Q) {
                 quit = true;
             }
+            if none && key(Key::N) {
+                if in_editor {
+                    self.editor.snap = !self.editor.snap;
+                } else {
+                    self.arrange.snap = !self.arrange.snap;
+                }
+            }
+            if none && key(Key::F) {
+                self.arrange.follow = !self.arrange.follow;
+            }
+            if alt && key(Key::Z) {
+                if in_editor {
+                    let part = self.editor.clip.and_then(|id| self.session.find_clip(id));
+                    if let Some((_, c)) = part {
+                        let (start, len) = (c.start, c.length);
+                        self.editor.zoom_full(start, len);
+                    }
+                } else {
+                    let end = self.session.content_end();
+                    self.arrange.zoom_full(end);
+                }
+            }
 
             // ---- Transport ----
             if none && key(Key::Space) {
@@ -1689,6 +1723,19 @@ impl eframe::App for LightningDawApp {
                 }
                 if alt && key(Key::X) {
                     cmds.push(EditCmd::Split);
+                }
+                if ctrl && key(Key::L) {
+                    cmds.push(EditCmd::MoveToCursor);
+                }
+                // Nudge: Alt+Left/Right by grid, Ctrl+Alt+Left/Right by bar
+                let ctrl_alt = m.matches_exact(Modifiers::COMMAND | Modifiers::ALT);
+                for (bar, held) in [(false, alt), (true, ctrl_alt)] {
+                    if held && key(Key::ArrowLeft) {
+                        cmds.push(EditCmd::Nudge { forward: false, bar });
+                    }
+                    if held && key(Key::ArrowRight) {
+                        cmds.push(EditCmd::Nudge { forward: true, bar });
+                    }
                 }
                 if none && (key(Key::Delete) || key(Key::Backspace)) {
                     cmds.push(EditCmd::Delete);
@@ -1895,6 +1942,7 @@ impl eframe::App for LightningDawApp {
                         file_hover,
                         allow_drop,
                         recording_from: self.recorder.as_ref().map(|r| r.start),
+                        open_editor_ids: &open_editor_ids,
                     },
                     &mut actions,
                 );

@@ -1,6 +1,6 @@
 use crate::audio::AudioEngine;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
-use crate::theme::{mix_color, s1_toggle_button, S1Colors};
+use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
 use crate::ui::arrange::paint_ruler_numbers;
 use crate::ui::{EditCmd, UiAction};
 use egui::{
@@ -23,7 +23,11 @@ pub struct EditorState {
     pub scroll_y: f32,
     /// Quantize grid in beats
     pub grid: f64,
+    /// Snap notes to the grid (N); Shift while dragging still moves freely
+    pub snap: bool,
     pub focused: bool,
+    /// Width of the note area last frame (zoom to fit)
+    view_w: f32,
     selected: HashSet<usize>,
     drag: Option<NoteDrag>,
     rubber: Option<Pos2>,
@@ -52,7 +56,9 @@ impl Default for EditorState {
             scroll_beats: 0.0,
             scroll_y: 0.0,
             grid: 0.25,
+            snap: true,
             focused: false,
+            view_w: 0.0,
             selected: HashSet::new(),
             drag: None,
             rubber: None,
@@ -80,6 +86,14 @@ impl EditorState {
             if let Some((tid, pitch)) = self.key_preview.take() {
                 engine.preview_note(tid, pitch, false);
             }
+        }
+    }
+
+    /// Zoom so the part (`start`, `length` in beats) fills the view.
+    pub fn zoom_full(&mut self, start: f64, length: f64) {
+        if self.view_w > 0.0 {
+            self.px_per_beat = (self.view_w / length.max(1.0) as f32).clamp(8.0, 600.0);
+            self.scroll_beats = start;
         }
     }
 
@@ -208,6 +222,13 @@ pub fn draw_piano_roll(
             st.grid = g;
         }
     }
+    tb.add_space(6.0);
+    if s1_icon_button(&mut tb, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+        .on_hover_text("スナップ    N")
+        .clicked()
+    {
+        st.snap = !st.snap;
+    }
 
     let body_top = toolbar.bottom();
     let ruler = Rect::from_min_max(
@@ -259,6 +280,8 @@ pub fn draw_piano_roll(
     let y_of = |pitch: u8| grid.top() + (127 - pitch as i32) as f32 * ROW_H - scroll_y;
     let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / ROW_H).floor() as i32 };
     let grid_len = st.grid;
+    let free = modifiers.shift || !st.snap;
+    st.view_w = grid.width();
     let note_rect = |n: &MidiNote| {
         let x0 = x_of(clip_start + n.start);
         Rect::from_min_max(
@@ -332,12 +355,12 @@ pub fn draw_piano_roll(
             if d.resize {
                 for (j, o) in &d.orig {
                     let end = clip_start + o.start + o.length + db;
-                    let end = if modifiers.shift {
+                    let end = if free {
                         end
                     } else {
                         (end / grid_len).round() * grid_len
                     };
-                    let min = if modifiers.shift {
+                    let min = if free {
                         1.0 / 64.0
                     } else {
                         grid_len
@@ -347,7 +370,7 @@ pub fn draw_piano_roll(
                     }
                 }
             } else {
-                let db = if modifiers.shift {
+                let db = if free {
                     db
                 } else {
                     (db / grid_len).round() * grid_len
@@ -394,7 +417,7 @@ pub fn draw_piano_roll(
                 }
                 None => {
                     let at = beat_at(p.x);
-                    let start_abs = if modifiers.shift {
+                    let start_abs = if free {
                         at
                     } else {
                         (at / grid_len).floor() * grid_len
@@ -484,7 +507,9 @@ pub fn draw_piano_roll(
             if i.modifiers.matches_exact(egui::Modifiers::ALT) && i.key_pressed(egui::Key::Q) {
                 quantize = Some(0.5);
             }
-            let step = if i.modifiers.shift { 12 } else { 1 };
+            // Up / Down and Alt+Up / Down (Studio One nudge up / down): a semitone;
+            // Shift: an octave
+            let step = if i.modifiers.shift && !i.modifiers.alt { 12 } else { 1 };
             let dp = i.key_pressed(egui::Key::ArrowUp) as i32 * step
                 - i.key_pressed(egui::Key::ArrowDown) as i32 * step;
             if dp != 0 {
@@ -552,6 +577,21 @@ pub fn draw_piano_roll(
             EditCmd::Delete => delete_selected = true,
             EditCmd::SelectAll => st.selected = (0..notes.len()).collect(),
             EditCmd::DeselectAll => st.selected.clear(),
+            EditCmd::Nudge { forward, bar } => {
+                let step = if bar { BEATS_PER_BAR } else { grid_len };
+                let step = if forward { step } else { -step };
+                for &j in &sel {
+                    notes[j].start = (notes[j].start + step).max(0.0);
+                }
+            }
+            EditCmd::MoveToCursor => {
+                if let Some(first) = sel.iter().map(|&j| notes[j].start).reduce(f64::min) {
+                    let shift = playhead - clip_start - first;
+                    for &j in &sel {
+                        notes[j].start = (notes[j].start + shift).max(0.0);
+                    }
+                }
+            }
             EditCmd::Split => {}
         }
     }

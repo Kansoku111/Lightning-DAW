@@ -218,6 +218,12 @@ pub enum S1Icon {
     Stop,
     ToStart,
     Loop,
+    /// Snap (Studio One's magnet)
+    Magnet,
+    /// Instrument editor
+    Keyboard,
+    /// Autoscroll (follow the playhead)
+    Follow,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -288,6 +294,57 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 stroke,
             ));
             p.line_segment([Pos2::new(c.x, c.y + 3.0), Pos2::new(c.x + 3.5, c.y - 4.0)], stroke);
+        }
+        S1Icon::Magnet => {
+            let pts: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = (180.0 * i as f32 / 12.0).to_radians();
+                    Pos2::new(c.x - 4.0 * a.cos(), c.y + 1.0 + 4.0 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(2.2_f32, col)));
+            for x in [c.x - 4.0, c.x + 4.0] {
+                p.line_segment(
+                    [Pos2::new(x, c.y - 3.0), Pos2::new(x, c.y + 1.0)],
+                    Stroke::new(2.2_f32, col),
+                );
+                p.rect_filled(
+                    Rect::from_center_size(Pos2::new(x, c.y - 4.5), Vec2::new(2.2, 2.0)),
+                    CornerRadius::ZERO,
+                    col,
+                );
+            }
+        }
+        S1Icon::Keyboard => {
+            let body = Rect::from_center_size(c, Vec2::new(12.0, 9.0));
+            p.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            for dx in [-2.0, 2.0] {
+                p.line_segment(
+                    [Pos2::new(c.x + dx, body.top()), Pos2::new(c.x + dx, body.bottom())],
+                    Stroke::new(1.0_f32, col),
+                );
+                p.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(c.x + dx - 1.2, body.top()),
+                        Vec2::new(2.4, 5.0),
+                    ),
+                    CornerRadius::ZERO,
+                    col,
+                );
+            }
+        }
+        S1Icon::Follow => {
+            p.line_segment([Pos2::new(c.x - 1.5, c.y - 5.5), Pos2::new(c.x - 1.5, c.y + 5.5)], stroke);
+            p.line_segment([Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 5.5, c.y)], stroke);
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x + 6.0, c.y),
+                    Pos2::new(c.x + 2.5, c.y - 3.0),
+                    Pos2::new(c.x + 2.5, c.y + 3.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
         }
         S1Icon::Info => {
             p.circle_filled(Pos2::new(c.x, c.y - 4.5), 1.3, col);

@@ -36,6 +36,10 @@ pub enum EditCmd {
     SelectAll,
     DeselectAll,
     Split,
+    /// Move the selection by one grid step (`bar`: one bar), back or forward
+    Nudge { forward: bool, bar: bool },
+    /// Move the selection to the song cursor
+    MoveToCursor,
 }
 
 /// Track color swatches (shared by the console, arrange and inspector menus).
