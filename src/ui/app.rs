@@ -714,6 +714,7 @@ impl LightningDawApp {
                     start: beat.max(0.0),
                     length,
                     muted: false,
+                    shared: None,
                     content: ClipContent::Audio {
                         path: path.clone(),
                         offset_sec: 0.0,
@@ -757,6 +758,11 @@ impl LightningDawApp {
             EditCmd::Duplicate => {
                 if let Some(id) = selected {
                     self.handle_actions(vec![UiAction::DuplicateClip(id)]);
+                }
+            }
+            EditCmd::DuplicateShared => {
+                if let Some(id) = selected {
+                    self.handle_actions(vec![UiAction::DuplicateClipShared(id)]);
                 }
             }
             EditCmd::Delete => {
@@ -808,6 +814,7 @@ impl LightningDawApp {
             return;
         };
         clip.id = self.session.alloc_clip_id();
+        clip.shared = None;
         clip.start = self.engine.transport_position();
         let new_id = clip.id;
         if let Some(tr) = self.session.find_track_mut(tid) {
@@ -956,6 +963,7 @@ impl LightningDawApp {
                     start: take.start,
                     length: frames as f64 / sr as f64 * bpm / 60.0,
                     muted: false,
+                    shared: None,
                     content: ClipContent::Audio {
                         path,
                         offset_sec: 0.0,
@@ -973,6 +981,7 @@ impl LightningDawApp {
                     start: part.start,
                     length: part.length,
                     muted: false,
+                    shared: None,
                     content: ClipContent::Midi { notes: part.notes },
                 });
                 made += 1;
@@ -1211,6 +1220,7 @@ impl LightningDawApp {
                             start: beat.max(0.0),
                             length: 4.0 * BEATS_PER_BAR,
                             muted: false,
+                            shared: None,
                             content: ClipContent::Midi { notes: Vec::new() },
                         };
                         self.editor.open(&clip);
@@ -1245,9 +1255,15 @@ impl LightningDawApp {
                     if let Some((tid, mut copy)) = found {
                         copy.id = new_id;
                         copy.start = copy.end();
+                        copy.shared = None;
                         if let Some(tr) = self.session.find_track_mut(tid) {
                             tr.clips.push(copy);
                         }
+                        self.arrange.selected_clip = Some(new_id);
+                    }
+                }
+                UiAction::DuplicateClipShared(id) => {
+                    if let Some(new_id) = self.session.duplicate_shared(id) {
                         self.arrange.selected_clip = Some(new_id);
                     }
                 }
@@ -1715,6 +1731,9 @@ impl eframe::App for LightningDawApp {
                 if none && key(Key::D) {
                     cmds.push(EditCmd::Duplicate);
                 }
+                if shift && key(Key::D) {
+                    cmds.push(EditCmd::DuplicateShared);
+                }
                 if ctrl && key(Key::D) {
                     cmds.push(EditCmd::DeselectAll);
                 }
@@ -1891,6 +1910,10 @@ impl eframe::App for LightningDawApp {
                             &mut actions,
                         );
                     });
+                // Edits in a shared part show up in all its copies
+                if let Some(id) = self.editor.clip {
+                    self.session.sync_shared(id);
+                }
             }
             None => {}
         }

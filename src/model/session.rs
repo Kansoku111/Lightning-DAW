@@ -42,6 +42,9 @@ pub struct Clip {
     pub length: f64,
     #[serde(default)]
     pub muted: bool,
+    /// Copies made with Duplicate Shared carry the same id and keep the same notes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<ClipId>,
     pub content: ClipContent,
 }
 
@@ -64,7 +67,9 @@ impl Clip {
         let cut = beat - self.start;
         let mut left = self.clone();
         left.length = cut;
-        let mut right = self.clone();
+        // A cut half is its own part, no longer a shared copy
+        left.shared = None;
+        let mut right = left.clone();
         right.id = right_id;
         right.start = beat;
         right.length = self.length - cut;
@@ -337,6 +342,42 @@ impl Session {
         id
     }
 
+    /// Gives every shared copy of `source` (Duplicate Shared) the notes of `source`.
+    pub fn sync_shared(&mut self, source: ClipId) {
+        let Some((group, notes)) = self.find_clip(source).and_then(|(_, c)| match &c.content {
+            ClipContent::Midi { notes } => c.shared.map(|g| (g, notes.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+        for c in self.tracks.iter_mut().flat_map(|t| t.clips.iter_mut()) {
+            if c.id != source && c.shared == Some(group) {
+                if let ClipContent::Midi { notes: n } = &mut c.content {
+                    if *n != notes {
+                        n.clone_from(&notes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Duplicate Shared: puts a copy of `id` right after it, sharing its notes.
+    pub fn duplicate_shared(&mut self, id: ClipId) -> Option<ClipId> {
+        let new_id = self.alloc_clip_id();
+        let (tid, mut copy) = self.find_clip(id).map(|(t, c)| (t.id, c.clone()))?;
+        let group = copy.shared.unwrap_or(id);
+        if copy.is_midi() {
+            copy.shared = Some(group);
+            if let Some(c) = self.find_clip_mut(id) {
+                c.shared = Some(group);
+            }
+        }
+        copy.id = new_id;
+        copy.start = copy.end();
+        self.find_track_mut(tid)?.clips.push(copy);
+        Some(new_id)
+    }
+
     pub fn alloc_clip_id(&mut self) -> ClipId {
         let max_existing = self
             .tracks
@@ -544,6 +585,7 @@ mod tests {
             start: 4.0,
             length: 8.0,
             muted: false,
+            shared: None,
             content: ClipContent::Audio {
                 path: PathBuf::from("x.wav"),
                 offset_sec: 0.5,
@@ -571,6 +613,7 @@ mod tests {
             start: 0.0,
             length: 8.0,
             muted: false,
+            shared: None,
             content: ClipContent::Midi {
                 notes: vec![note(1.0), note(3.5), note(4.0), note(6.0)],
             },
@@ -612,6 +655,7 @@ mod tests {
             start: 4.0,
             length: 4.0,
             muted: false,
+            shared: None,
             content: ClipContent::Midi {
                 notes: vec![MidiNote {
                     pitch: 60,
@@ -790,4 +834,51 @@ mod tests {
         order.sort();
         assert_eq!(order, vec![out_id, verb_id, other_id]);
     }
+
+    #[test]
+    fn shared_copies_keep_the_same_notes() {
+        let mut session = Session::new_song();
+        let inst = session.create_track("Inst", TrackKind::Instrument);
+        let tid = inst.id;
+        session.tracks.push(inst);
+        let id = session.alloc_clip_id();
+        let note = MidiNote {
+            pitch: 60,
+            start: 0.0,
+            length: 1.0,
+            velocity: 100,
+        };
+        session.find_track_mut(tid).unwrap().clips.push(Clip {
+            id,
+            name: "Part".into(),
+            start: 0.0,
+            length: 4.0,
+            muted: false,
+            shared: None,
+            content: ClipContent::Midi { notes: vec![note] },
+        });
+        let copy = session.duplicate_shared(id).unwrap();
+        let copy2 = session.duplicate_shared(copy).unwrap();
+        assert_eq!(session.find_clip(copy2).unwrap().1.start, 8.0);
+
+        // Edit the second copy: the original and the third follow
+        if let ClipContent::Midi { notes } = &mut session.find_clip_mut(copy).unwrap().content {
+            notes[0].pitch = 64;
+        }
+        session.sync_shared(copy);
+        for c in [id, copy, copy2] {
+            let ClipContent::Midi { notes } = &session.find_clip(c).unwrap().1.content else {
+                panic!()
+            };
+            assert_eq!(notes[0].pitch, 64);
+        }
+
+        // A cut half is no longer shared; old songs load unshared
+        let (l, r) = session.find_clip(id).unwrap().1.split(2.0, 120.0, 99).unwrap();
+        assert!(l.shared.is_none() && r.shared.is_none());
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: Session = serde_json::from_str(&json.replace("\"shared\":", "\"x\":")).unwrap();
+        assert!(restored.find_clip(id).unwrap().1.shared.is_none());
+    }
+
 }

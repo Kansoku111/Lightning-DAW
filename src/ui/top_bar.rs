@@ -113,6 +113,7 @@ pub fn draw_top_bar(
                     ("コピー    Ctrl+C", EditCmd::Copy),
                     ("貼り付け    Ctrl+V", EditCmd::Paste),
                     ("複製    D", EditCmd::Duplicate),
+                    ("共有複製    Shift+D", EditCmd::DuplicateShared),
                     ("カーソル位置で分割    Alt+X", EditCmd::Split),
                     ("カーソル位置へ移動    Ctrl+L", EditCmd::MoveToCursor),
                     ("削除    Del", EditCmd::Delete),

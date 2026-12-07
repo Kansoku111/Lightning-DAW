@@ -38,6 +38,7 @@ pub enum EditCmd {
     Split,
     /// Move the selection by one grid step (`bar`: one bar), back or forward
     Nudge { forward: bool, bar: bool },
+    DuplicateShared,
     /// Move the selection to the song cursor
     MoveToCursor,
 }
@@ -175,6 +176,8 @@ pub enum UiAction {
     OpenClipEditor(ClipId),
     DeleteClip(ClipId),
     DuplicateClip(ClipId),
+    /// Duplicate Shared: the copy keeps the same notes as the original
+    DuplicateClipShared(ClipId),
     ToggleClipMute(ClipId),
     Locate(f64),
     Undo,

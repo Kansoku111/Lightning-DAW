@@ -402,6 +402,10 @@ pub fn draw_arrange(
                     actions.push(UiAction::DuplicateClip(cid));
                     ui.close_menu();
                 }
+                if is_midi && ui.button("共有複製    Shift+D").clicked() {
+                    actions.push(UiAction::DuplicateClipShared(cid));
+                    ui.close_menu();
+                }
                 if ui
                     .add_enabled(can_split, egui::Button::new("カーソル位置で分割    Alt+X"))
                     .clicked()

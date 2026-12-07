@@ -554,7 +554,7 @@ pub fn draw_piano_roll(
                     }
                 }
             }
-            EditCmd::Duplicate => {
+            EditCmd::Duplicate | EditCmd::DuplicateShared => {
                 if !sel.is_empty() {
                     let first = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
                     let last = sel
