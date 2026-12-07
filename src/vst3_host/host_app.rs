@@ -1,7 +1,8 @@
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Arc;
 use vst3::Steinberg::Vst::{
     Event, IComponentHandler, IComponentHandlerTrait, IEventList, IEventListTrait,
     IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait,
@@ -54,6 +55,8 @@ impl IHostApplicationTrait for HostApplication {
 /// Receives parameter edit events from a plugin's GUI (`IEditController`).
 pub struct ComponentHandler {
     pub param_tx: Sender<(ParamID, ParamValue)>,
+    /// Set when the plugin reports a new latency; the host asks for it again.
+    pub latency_changed: Arc<AtomicBool>,
 }
 
 impl Class for ComponentHandler {
@@ -75,7 +78,10 @@ impl IComponentHandlerTrait for ComponentHandler {
         kResultOk
     }
 
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        if flags & vst3::Steinberg::Vst::RestartFlags_::kLatencyChanged as int32 != 0 {
+            self.latency_changed.store(true, Ordering::Release);
+        }
         kResultOk
     }
 }

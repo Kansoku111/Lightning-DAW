@@ -7,8 +7,8 @@ pub mod piano_roll;
 pub mod settings_modal;
 pub mod top_bar;
 
-use crate::model::plugin::PluginDescriptor;
-use crate::model::session::{ClipId, InsertId, TrackId, TrackKind, BEATS_PER_BAR};
+use crate::model::plugin::{PluginCategory, PluginDescriptor};
+use crate::model::session::{ClipId, InsertId, InsertSlot, TrackId, TrackKind, BEATS_PER_BAR};
 use std::path::PathBuf;
 
 /// What the lower zone shows: the console (F3) or the editor (F2), like Studio One.
@@ -186,10 +186,27 @@ pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
     }
 }
 
-/// Searchable plugin list used by the "+" of every insert rack.
-pub fn plugin_pick_menu(ui: &mut Ui, plugins: &[PluginDescriptor]) -> Option<PluginDescriptor> {
+/// Which plugins a picker offers: effects for insert racks, instruments for the instrument slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickKind {
+    Effects,
+    Instruments,
+}
+
+impl PickKind {
+    fn accepts(self, p: &PluginDescriptor) -> bool {
+        (p.category == PluginCategory::Instrument) == (self == PickKind::Instruments)
+    }
+}
+
+/// Searchable plugin list used by the "+" of every insert rack and the instrument slot.
+pub fn plugin_pick_menu(
+    ui: &mut Ui,
+    plugins: &[PluginDescriptor],
+    kind: PickKind,
+) -> Option<PluginDescriptor> {
     ui.set_min_width(210.0);
-    if plugins.is_empty() {
+    if !plugins.iter().any(|p| kind.accepts(p)) {
         ui.label(RichText::new("VST3 なし").color(S1Colors::TEXT_MUTED));
         return None;
     }
@@ -203,7 +220,7 @@ pub fn plugin_pick_menu(ui: &mut Ui, plugins: &[PluginDescriptor]) -> Option<Plu
     let needle = query.trim().to_lowercase();
     let mut picked = None;
     egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-        for p in plugins {
+        for p in plugins.iter().filter(|p| kind.accepts(p)) {
             if !needle.is_empty()
                 && !p.name.to_lowercase().contains(&needle)
                 && !p.vendor.to_lowercase().contains(&needle)
@@ -280,6 +297,119 @@ pub fn insert_context_menu(
             });
             ui.close_menu();
         }
+        ui.separator();
+        if ui.button("削除").clicked() {
+            actions.push(UiAction::RemoveInsert {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
+    });
+}
+
+/// Load and latency of a channel's plugins, in percent of the audio block and milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChannelStats {
+    pub load: f32,
+    pub latency_ms: f32,
+}
+
+/// Small "load  latency" line under an insert rack.
+pub fn rack_footer(ui: &mut Ui, stats: ChannelStats) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::Vec2::new(ui.available_width(), 12.0),
+        egui::Sense::hover(),
+    );
+    let font = egui::FontId::proportional(9.0);
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.text(
+        rect.left_center() + egui::vec2(3.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{:.1}%", stats.load),
+        font.clone(),
+        S1Colors::TEXT_MUTED,
+    );
+    p.text(
+        rect.right_center() - egui::vec2(3.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        format!("{:.1} ms", stats.latency_ms),
+        font,
+        S1Colors::TEXT_MUTED,
+    );
+}
+
+/// Instrument slot of an instrument track: the instrument (click for its editor),
+/// or "+" to pick one.
+pub fn instrument_slot(
+    ui: &mut Ui,
+    track_id: TrackId,
+    instrument: Option<&InsertSlot>,
+    editor_open: bool,
+    plugins: &[PluginDescriptor],
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(ins) = instrument else {
+        egui::menu::menu_custom_button(
+            ui,
+            egui::Button::new(RichText::new("+").size(12.0).color(S1Colors::TEXT_MUTED))
+                .fill(S1Colors::BG_SLOT)
+                .min_size(egui::Vec2::new(ui.available_width(), 18.0)),
+            |ui| {
+                if let Some(plugin) = plugin_pick_menu(ui, plugins, PickKind::Instruments) {
+                    actions.push(UiAction::InsertPlugin { track_id, plugin });
+                    ui.close_menu();
+                }
+            },
+        );
+        return;
+    };
+    let slot = crate::theme::s1_insert_slot(
+        ui,
+        &ins.plugin.name,
+        ins.enabled,
+        editor_open,
+        S1Colors::INSTRUMENT_VIOLET,
+    );
+    if slot.power_clicked {
+        actions.push(UiAction::ToggleInsertBypass {
+            track_id,
+            insert_id: ins.id,
+        });
+    }
+    let body = slot.body.on_hover_text(&ins.plugin.name);
+    if body.clicked() {
+        actions.push(UiAction::SelectTrack(track_id));
+        actions.push(UiAction::OpenPluginEditor {
+            track_id,
+            insert_id: ins.id,
+        });
+    }
+    let (insert_id, enabled) = (ins.id, ins.enabled);
+    body.context_menu(|ui| {
+        if ui.button("エディタを開く").clicked() {
+            actions.push(UiAction::OpenPluginEditor {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
+        if ui
+            .button(if enabled { "バイパス" } else { "有効化" })
+            .clicked()
+        {
+            actions.push(UiAction::ToggleInsertBypass {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
+        ui.menu_button("音源を変更", |ui| {
+            if let Some(plugin) = plugin_pick_menu(ui, plugins, PickKind::Instruments) {
+                actions.push(UiAction::InsertPlugin { track_id, plugin });
+                ui.close_menu();
+            }
+        });
         ui.separator();
         if ui.button("削除").clicked() {
             actions.push(UiAction::RemoveInsert {

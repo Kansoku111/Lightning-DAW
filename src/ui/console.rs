@@ -8,7 +8,10 @@ use crate::theme::{
     s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
     S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
-use crate::ui::{add_track_menu, insert_context_menu, plugin_pick_menu, rack_header, UiAction, track_color_swatches};
+use crate::ui::{
+    add_track_menu, insert_context_menu, instrument_slot, plugin_pick_menu, rack_footer,
+    rack_header, track_color_swatches, ChannelStats, PickKind, UiAction,
+};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2,
@@ -23,6 +26,8 @@ const PAD: f32 = 4.0;
 const NAME_H: f32 = 22.0;
 const IO_H: f32 = 17.0;
 const BTN_H: f32 = 18.0;
+/// Load / latency line at the bottom of the insert rack (plus its spacing).
+const FOOTER_H: f32 = 13.0;
 /// Height of everything in the lower strip section except the fader itself.
 const BOTTOM_FIXED: f32 = 156.0;
 
@@ -30,6 +35,7 @@ pub struct ConsoleState<'a> {
     pub selected_track_id: TrackId,
     pub meters: &'a HashMap<TrackId, MeterLevels>,
     pub peak_holds: &'a HashMap<TrackId, (f32, f32)>,
+    pub stats: &'a HashMap<TrackId, ChannelStats>,
     pub open_editor_ids: &'a HashSet<InsertId>,
     pub available_plugins: &'a [PluginDescriptor],
     pub dragging_plugin: &'a mut Option<PluginDescriptor>,
@@ -42,6 +48,7 @@ struct StripCtx<'a> {
     buses: &'a [(TrackId, String, TrackKind)],
     open_editor_ids: &'a HashSet<InsertId>,
     plugins: &'a [PluginDescriptor],
+    stats: &'a HashMap<TrackId, ChannelStats>,
     allow_drop: bool,
     strip_h: f32,
     narrow: bool,
@@ -67,6 +74,7 @@ pub fn draw_console(
             buses: &buses,
             open_editor_ids: state.open_editor_ids,
             plugins: state.available_plugins,
+            stats: state.stats,
             allow_drop: state.allow_drop,
             strip_h: h,
             narrow: *state.narrow_mode,
@@ -302,14 +310,17 @@ fn draw_channel_strip(
 
         let mut rack = rack_ui(ui, ins_rect, ("ins_rack", track_id), drop_hover);
         rack_header(&mut rack, "Inserts", |ui| {
-            if let Some(plugin) = plugin_pick_menu(ui, cx.plugins) {
+            if let Some(plugin) = plugin_pick_menu(ui, cx.plugins, PickKind::Effects) {
                 actions.push(UiAction::InsertPlugin { track_id, plugin });
                 ui.close_menu();
             }
         });
+        let list_h = (rack.available_height() - FOOTER_H).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt(("ins_scroll", track_id))
             .auto_shrink([false, false])
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
             .show(&mut rack, |ui| {
                 let len = track.inserts.len();
                 for (idx, ins) in track.inserts.iter().enumerate() {
@@ -338,6 +349,8 @@ fn draw_channel_strip(
                     insert_context_menu(&body, track_id, ins.id, ins.enabled, idx, len, actions);
                 }
             });
+        rack.add_space((rack.available_height() - FOOTER_H).max(0.0));
+        rack_footer(&mut rack, cx.stats.get(&track_id).copied().unwrap_or_default());
 
         if has_sends {
             let sends_rect = Rect::from_min_max(
@@ -415,7 +428,7 @@ fn draw_channel_strip(
     ui.spacing_mut().interact_size.y = 14.0;
     let w = flow.width();
 
-    draw_io(ui, track, cx.buses, w);
+    draw_io(ui, track, cx, w, actions);
 
     // Volume (left) and pan (right) readouts
     ui.horizontal(|ui| {
@@ -551,8 +564,10 @@ fn io_menu(ui: &mut Ui, w: f32, label: &str, add_contents: impl FnOnce(&mut Ui))
 }
 
 /// Input selector on top, output selector below (Studio One channel I/O).
-fn draw_io(ui: &mut Ui, track: &mut Track, buses: &[(TrackId, String, TrackKind)], w: f32) {
+/// An instrument channel's input is its instrument.
+fn draw_io(ui: &mut Ui, track: &mut Track, cx: &StripCtx<'_>, w: f32, actions: &mut Vec<UiAction>) {
     let track_id = track.id;
+    let buses = cx.buses;
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
 
@@ -574,20 +589,20 @@ fn draw_io(ui: &mut Ui, track: &mut Track, buses: &[(TrackId, String, TrackKind)
                 });
             }
             TrackKind::Instrument => {
-                let label = if track.midi_input_enabled {
-                    "All Inputs"
-                } else {
-                    "None"
-                };
-                io_menu(ui, w, label, |ui| {
-                    if ui.button("All Inputs").clicked() {
-                        track.midi_input_enabled = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("None").clicked() {
-                        track.midi_input_enabled = false;
-                        ui.close_menu();
-                    }
+                ui.allocate_ui(Vec2::new(w, IO_H), |ui| {
+                    ui.spacing_mut().interact_size.y = IO_H;
+                    let open = track
+                        .instrument
+                        .as_ref()
+                        .is_some_and(|i| cx.open_editor_ids.contains(&i.id));
+                    instrument_slot(
+                        ui,
+                        track_id,
+                        track.instrument.as_ref(),
+                        open,
+                        cx.plugins,
+                        actions,
+                    );
                 });
             }
             _ => {

@@ -6,7 +6,10 @@ use crate::theme::{
     pan_label, s1_db_drag, s1_icon_button, s1_insert_slot, s1_pan_bar, s1_send_bar,
     s1_toggle_button, S1Colors, S1Icon,
 };
-use crate::ui::{insert_context_menu, plugin_pick_menu, rack_header, UiAction, track_color_swatches};
+use crate::ui::{
+    insert_context_menu, instrument_slot, plugin_pick_menu, rack_footer, rack_header,
+    track_color_swatches, ChannelStats, PickKind, UiAction,
+};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Ui, Vec2,
 };
@@ -47,6 +50,7 @@ pub fn draw_inspector(
     selected_track_id: TrackId,
     open_editor_ids: &HashSet<InsertId>,
     plugins: &[PluginDescriptor],
+    stats: ChannelStats,
     actions: &mut Vec<UiAction>,
 ) {
     let buses = session.buses();
@@ -208,10 +212,27 @@ pub fn draw_inspector(
 
             ui.add_space(4.0);
 
+            // Instrument
+            if track.kind == TrackKind::Instrument {
+                rack(ui, |ui| {
+                    instrument_slot(
+                        ui,
+                        track_id,
+                        track.instrument.as_ref(),
+                        track
+                            .instrument
+                            .as_ref()
+                            .is_some_and(|i| open_editor_ids.contains(&i.id)),
+                        plugins,
+                        actions,
+                    );
+                });
+            }
+
             // Inserts
             rack(ui, |ui| {
                 rack_header(ui, "Inserts", |ui| {
-                    if let Some(plugin) = plugin_pick_menu(ui, plugins) {
+                    if let Some(plugin) = plugin_pick_menu(ui, plugins, PickKind::Effects) {
                         actions.push(UiAction::InsertPlugin { track_id, plugin });
                         ui.close_menu();
                     }
@@ -240,6 +261,7 @@ pub fn draw_inspector(
                     }
                     insert_context_menu(&slot.body, track_id, ins.id, ins.enabled, idx, len, actions);
                 }
+                rack_footer(ui, stats);
             });
 
             // Sends

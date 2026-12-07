@@ -18,7 +18,7 @@ use crate::ui::inspector::draw_inspector;
 use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
-use crate::ui::{BrowserState, BrowserTab, UiAction};
+use crate::ui::{BrowserState, BrowserTab, ChannelStats, UiAction};
 use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
@@ -74,6 +74,8 @@ pub struct LightningDawApp {
     /// Session plugins wait for retired instances to be released first
     instantiate_pending: bool,
     peak_holds: HashMap<TrackId, PeakHoldEntry>,
+    /// Latency (samples) of each live plugin and the flag it raises when that changes
+    plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
 }
 
 impl LightningDawApp {
@@ -147,6 +149,7 @@ impl LightningDawApp {
             pending_drops: Vec::new(),
             instantiate_pending: false,
             peak_holds: HashMap::new(),
+            plugin_latency: HashMap::new(),
         };
 
         // A session file given on the command line (e.g. opened from Explorer)
@@ -233,7 +236,7 @@ impl LightningDawApp {
             .tracks
             .iter()
             .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.inserts.iter().map(|i| i.id))
+            .flat_map(|t| t.plugin_slots().map(|i| i.id))
             .collect();
         self.engine.sync_session(&self.session);
         let stale: Vec<InsertId> = self
@@ -298,6 +301,7 @@ impl LightningDawApp {
             let mut reg = self.engine.plugins.lock();
             for id in ids {
                 self.open_editors.remove(id);
+                self.plugin_latency.remove(id);
                 if let Some(arc) = reg.remove(id) {
                     removed.push(arc);
                 }
@@ -354,7 +358,7 @@ impl LightningDawApp {
             .tracks
             .iter()
             .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.inserts.clone())
+            .flat_map(|t| t.plugin_slots().cloned().collect::<Vec<_>>())
             .collect();
 
         for ins in all_inserts {
@@ -365,12 +369,9 @@ impl LightningDawApp {
                 Ok(mut inst) => {
                     if let Some(ref hex) = ins.state_hex {
                         inst.load_state_hex(hex);
+                        inst.refresh_latency();
                     }
-                    self.engine
-                        .plugins
-                        .lock()
-                        .insert(ins.id, Arc::new(Mutex::new(inst)));
-                    self.engine.notify_plugins_changed();
+                    self.register_plugin(ins.id, inst);
                 }
                 Err(e) => {
                     self.status_message = format!("VST3ロード失敗 ({}): {}", ins.plugin.name, e);
@@ -389,7 +390,7 @@ impl LightningDawApp {
             .iter_mut()
             .chain(std::iter::once(&mut self.session.master))
         {
-            for ins in &mut tr.inserts {
+            for ins in tr.plugin_slots_mut() {
                 if let Some(inst_arc) = registry.get(&ins.id) {
                     let inst = inst_arc.lock();
                     ins.state_hex = inst.save_state_hex();
@@ -405,8 +406,7 @@ impl LightningDawApp {
             .session
             .find_track(track_id)
             .and_then(|tr| {
-                tr.inserts
-                    .iter()
+                tr.plugin_slots()
                     .find(|i| i.id == insert_id)
                     .map(|i| format!("{} — {} | Lightning DAW", i.plugin.name, tr.name))
             })
@@ -428,12 +428,69 @@ impl LightningDawApp {
         }
     }
 
+    fn register_plugin(&mut self, id: InsertId, inst: Vst3Instance) {
+        self.plugin_latency
+            .insert(id, (inst.latency_samples(), inst.latency_changed_flag()));
+        self.engine
+            .plugins
+            .lock()
+            .insert(id, Arc::new(Mutex::new(inst)));
+        self.engine.notify_plugins_changed();
+    }
+
+    /// Plugins that reported a new latency are asked for it again.
+    fn refresh_changed_latencies(&mut self) {
+        let changed: Vec<InsertId> = self
+            .plugin_latency
+            .iter()
+            .filter(|(_, (_, flag))| flag.load(Ordering::Acquire))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in changed {
+            let inst = self.engine.plugins.lock().get(&id).cloned();
+            if let Some(inst) = inst {
+                let mut inst = inst.lock();
+                inst.refresh_latency();
+                if let Some(entry) = self.plugin_latency.get_mut(&id) {
+                    entry.0 = inst.latency_samples();
+                }
+            }
+        }
+    }
+
+    /// Load and latency of every channel's active plugins (latency starts at 0 ms:
+    /// the audio device's own latency is not part of it).
+    fn channel_stats(&self) -> HashMap<TrackId, ChannelStats> {
+        let loads = self.engine.read_insert_loads();
+        let ms_per_sample = 1000.0 / self.engine.actual_sample_rate.max(1) as f32;
+        self.session
+            .tracks
+            .iter()
+            .chain(std::iter::once(&self.session.master))
+            .map(|t| {
+                let mut st = ChannelStats::default();
+                for ins in t.plugin_slots().filter(|i| i.enabled) {
+                    st.load += loads.get(&ins.id).copied().unwrap_or(0.0);
+                    st.latency_ms += self
+                        .plugin_latency
+                        .get(&ins.id)
+                        .map(|(n, _)| *n as f32 * ms_per_sample)
+                        .unwrap_or(0.0);
+                }
+                (t.id, st)
+            })
+            .collect()
+    }
+
+    /// Effects go to the end of the insert chain. An instrument goes to the instrument
+    /// slot of an instrument track (replacing the one there); dropped anywhere else it
+    /// gets an instrument track of its own.
     fn insert_plugin_on_track(
         &mut self,
         track_id: TrackId,
         plugin: PluginDescriptor,
     ) -> Option<InsertId> {
-        self.session.find_track(track_id)?;
+        let kind = self.session.find_track(track_id)?.kind;
         if plugin.is_syncroom() && !self.wait_retired_released() {
             // SYNCROOM runs once per process: never load it next to one still alive
             self.status_message = "前の SYNCROOM を終了中です。もう一度追加してください".to_string();
@@ -444,19 +501,37 @@ impl LightningDawApp {
         match Vst3Instance::load(plugin.clone(), sr, bs) {
             Ok(inst) => {
                 let ins_id = self.session.alloc_insert_id();
-                self.engine
-                    .plugins
-                    .lock()
-                    .insert(ins_id, Arc::new(Mutex::new(inst)));
-                self.engine.notify_plugins_changed();
-                if let Some(tr) = self.session.find_track_mut(track_id) {
-                    tr.inserts.push(InsertSlot {
-                        id: ins_id,
-                        plugin: plugin.clone(),
-                        enabled: true,
-                        state_hex: None,
-                    });
+                self.register_plugin(ins_id, inst);
+                let is_instrument = plugin.category == PluginCategory::Instrument;
+                let target = if is_instrument && kind != TrackKind::Instrument {
+                    let tr = self
+                        .session
+                        .create_track(plugin.name.clone(), TrackKind::Instrument);
+                    let id = tr.id;
+                    self.session.tracks.push(tr);
+                    self.selected_track_id = id;
+                    id
+                } else {
+                    track_id
+                };
+                let slot = InsertSlot {
+                    id: ins_id,
+                    plugin: plugin.clone(),
+                    enabled: true,
+                    state_hex: None,
+                };
+                let mut replaced = None;
+                if let Some(tr) = self.session.find_track_mut(target) {
+                    if is_instrument {
+                        replaced = tr.instrument.replace(slot).map(|old| old.id);
+                    } else {
+                        tr.inserts.push(slot);
+                    }
                     self.status_message = format!("{} を {} に挿入しました", plugin.name, tr.name);
+                }
+                if let Some(old) = replaced {
+                    self.engine.sync_session(&self.session);
+                    self.retire_plugins(&[old]);
                 }
                 Some(ins_id)
             }
@@ -878,7 +953,7 @@ impl LightningDawApp {
                         }
                         self.engine.sync_session(&self.session);
                         let retired_ids: Vec<InsertId> =
-                            removed.inserts.iter().map(|i| i.id).collect();
+                            removed.plugin_slots().map(|i| i.id).collect();
                         self.retire_plugins(&retired_ids);
 
                         if self.selected_track_id == id {
@@ -907,7 +982,7 @@ impl LightningDawApp {
                     insert_id,
                 } => {
                     if let Some(tr) = self.session.find_track_mut(track_id) {
-                        if let Some(ins) = tr.inserts.iter_mut().find(|i| i.id == insert_id) {
+                        if let Some(ins) = tr.plugin_slots_mut().find(|i| i.id == insert_id) {
                             ins.enabled = !ins.enabled;
                         }
                     }
@@ -918,6 +993,9 @@ impl LightningDawApp {
                 } => {
                     if let Some(tr) = self.session.find_track_mut(track_id) {
                         tr.inserts.retain(|i| i.id != insert_id);
+                        if tr.instrument.as_ref().is_some_and(|i| i.id == insert_id) {
+                            tr.instrument = None;
+                        }
                     }
                     self.engine.sync_session(&self.session);
                     self.retire_plugins(&[insert_id]);
@@ -1132,8 +1210,12 @@ impl LightningDawApp {
                             if new_sr != prev_sr {
                                 let bs = self.engine.actual_buffer_size as usize;
                                 let reg = self.engine.plugins.lock().clone();
-                                for inst_arc in reg.values() {
-                                    inst_arc.lock().reconfigure(new_sr, bs);
+                                for (id, inst_arc) in &reg {
+                                    let mut inst = inst_arc.lock();
+                                    inst.reconfigure(new_sr, bs);
+                                    if let Some(entry) = self.plugin_latency.get_mut(id) {
+                                        entry.0 = inst.latency_samples();
+                                    }
                                 }
                             }
                             let midi_info = match midi_res {
@@ -1210,6 +1292,7 @@ impl eframe::App for LightningDawApp {
         if self.instantiate_pending {
             self.instantiate_all_session_plugins();
         }
+        self.refresh_changed_latencies();
 
         if let Some(off_at) = self.test_note_off_at {
             if Instant::now() >= off_at {
@@ -1438,6 +1521,7 @@ impl eframe::App for LightningDawApp {
             });
 
         let open_editor_ids: HashSet<InsertId> = self.open_editors.keys().copied().collect();
+        let channel_stats = self.channel_stats();
 
         // Right Plugin Browser Panel (F5)
         if self.show_browser {
@@ -1487,6 +1571,7 @@ impl eframe::App for LightningDawApp {
                             selected_track_id: self.selected_track_id,
                             meters: &meters,
                             peak_holds: &holds,
+                            stats: &channel_stats,
                             open_editor_ids: &open_editor_ids,
                             available_plugins: &self.plugin_cache.plugins,
                             dragging_plugin: &mut self.dragging_plugin,
@@ -1542,6 +1627,10 @@ impl eframe::App for LightningDawApp {
                         self.selected_track_id,
                         &open_editor_ids,
                         &self.plugin_cache.plugins,
+                        channel_stats
+                            .get(&self.selected_track_id)
+                            .copied()
+                            .unwrap_or_default(),
                         &mut actions,
                     );
                 });

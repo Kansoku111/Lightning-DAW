@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Event, Event__type0,
@@ -161,6 +161,8 @@ pub struct Vst3Instance {
     scratch_out_l: Vec<f32>,
     scratch_out_r: Vec<f32>,
     editor: Option<OpenEditor>,
+    latency_samples: u32,
+    latency_changed: Arc<AtomicBool>,
     // Dropped LAST after all COM pointers are released!
     _module: Arc<Vst3Module>,
 }
@@ -217,7 +219,11 @@ impl Vst3Instance {
             };
 
             let (param_tx, param_rx) = unbounded();
-            let handler = ComWrapper::new(ComponentHandler { param_tx });
+            let latency_changed = Arc::new(AtomicBool::new(false));
+            let handler = ComWrapper::new(ComponentHandler {
+                param_tx,
+                latency_changed: Arc::clone(&latency_changed),
+            });
 
             // Try single-component IEditController first; otherwise instantiate separate controller
             let mut separate_controller = false;
@@ -349,6 +355,7 @@ impl Vst3Instance {
             let _ = processor.setupProcessing(&mut setup);
             let _ = component.setActive(1);
             let _ = processor.setProcessing(1);
+            let latency_samples = processor.getLatencySamples();
 
             if separate_controller {
                 if let Some(ref ctrl) = controller {
@@ -386,6 +393,8 @@ impl Vst3Instance {
                 scratch_out_l: vec![0.0; block_cap],
                 scratch_out_r: vec![0.0; block_cap],
                 editor: None,
+                latency_samples,
+                latency_changed,
                 _module: module,
             })
         }
@@ -415,7 +424,26 @@ impl Vst3Instance {
                 let _ = proc_.setupProcessing(&mut setup);
                 let _ = comp.setActive(1);
                 let _ = proc_.setProcessing(1);
+                self.latency_samples = proc_.getLatencySamples();
             }
+        }
+    }
+
+    /// Processing delay the plugin adds, in samples.
+    pub fn latency_samples(&self) -> u32 {
+        self.latency_samples
+    }
+
+    /// The flag a plugin raises when its latency changes (checked lock-free by the UI).
+    pub fn latency_changed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.latency_changed)
+    }
+
+    /// Reads the latency again after the plugin reported a change (UI thread).
+    pub fn refresh_latency(&mut self) {
+        self.latency_changed.store(false, Ordering::Release);
+        if let Some(ref proc_) = self.processor {
+            self.latency_samples = unsafe { proc_.getLatencySamples() };
         }
     }
 

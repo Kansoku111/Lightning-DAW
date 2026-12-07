@@ -1,4 +1,4 @@
-use crate::model::plugin::PluginDescriptor;
+use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -165,6 +165,9 @@ pub struct Track {
     pub solo: bool,
     pub monitor: bool,
     pub arm: bool,
+    /// The instrument an instrument track plays (kept apart from the effect inserts).
+    #[serde(default)]
+    pub instrument: Option<InsertSlot>,
     pub inserts: Vec<InsertSlot>,
     pub sends: Vec<SendSlot>,
     #[serde(default)]
@@ -175,6 +178,29 @@ impl Track {
     /// Tracks that live on the arrangement (buses and Main are console-only).
     pub fn has_timeline(&self) -> bool {
         matches!(self.kind, TrackKind::Audio | TrackKind::Instrument)
+    }
+
+    /// Every plugin of the channel in processing order: the instrument, then the inserts.
+    pub fn plugin_slots(&self) -> impl Iterator<Item = &InsertSlot> {
+        self.instrument.iter().chain(self.inserts.iter())
+    }
+
+    pub fn plugin_slots_mut(&mut self) -> impl Iterator<Item = &mut InsertSlot> {
+        self.instrument.iter_mut().chain(self.inserts.iter_mut())
+    }
+
+    /// Songs saved before the instrument slot existed kept the instrument as an insert.
+    fn adopt_instrument_insert(&mut self) {
+        if self.kind != TrackKind::Instrument || self.instrument.is_some() {
+            return;
+        }
+        if let Some(pos) = self
+            .inserts
+            .iter()
+            .position(|i| i.plugin.category == PluginCategory::Instrument)
+        {
+            self.instrument = Some(self.inserts.remove(pos));
+        }
     }
 
     pub fn new(id: TrackId, name: impl Into<String>, kind: TrackKind) -> Self {
@@ -206,6 +232,7 @@ impl Track {
             // instrument tracks play what you play.
             monitor: is_inst,
             arm: is_inst,
+            instrument: None,
             inserts: Vec::new(),
             sends: Vec::new(),
             clips: Vec::new(),
@@ -431,7 +458,14 @@ impl Session {
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let mut session: Session = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         session.file_path = Some(path);
+        session.adopt_instrument_inserts();
         Ok(session)
+    }
+
+    pub fn adopt_instrument_inserts(&mut self) {
+        for t in &mut self.tracks {
+            t.adopt_instrument_insert();
+        }
     }
 }
 
@@ -563,6 +597,53 @@ mod tests {
         let restored: Session = serde_json::from_str(&json).expect("old session loads");
         assert_eq!(restored.tracks[0].kind, TrackKind::FxBus);
         assert_eq!(restored.buses().len(), 1);
+    }
+
+    fn slot(id: InsertId, category: PluginCategory) -> InsertSlot {
+        InsertSlot {
+            id,
+            plugin: PluginDescriptor {
+                name: format!("P{}", id),
+                vendor: String::new(),
+                category,
+                subcategories: String::new(),
+                cid_hex: String::new(),
+                path: PathBuf::new(),
+                binary_path: PathBuf::new(),
+            },
+            enabled: true,
+            state_hex: None,
+        }
+    }
+
+    #[test]
+    fn old_instrument_inserts_move_to_the_instrument_slot() {
+        let mut session = Session::new_song();
+        let mut inst = session.create_track("Inst", TrackKind::Instrument);
+        inst.inserts = vec![
+            slot(1, PluginCategory::Instrument),
+            slot(2, PluginCategory::Effect),
+        ];
+        session.tracks.push(inst);
+        let mut audio = session.create_track("Audio", TrackKind::Audio);
+        audio.inserts = vec![slot(3, PluginCategory::Instrument)];
+        session.tracks.push(audio);
+
+        // Saved before the slot existed: no "instrument" key
+        let json = serde_json::to_string(&session)
+            .unwrap()
+            .replace("\"instrument\":null,", "");
+        assert!(!json.contains("\"instrument\""));
+        let mut restored: Session = serde_json::from_str(&json).expect("old session loads");
+        restored.adopt_instrument_inserts();
+
+        let inst = &restored.tracks[0];
+        assert_eq!(inst.instrument.as_ref().map(|i| i.id), Some(1));
+        assert_eq!(inst.inserts.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(inst.plugin_slots().map(|i| i.id).collect::<Vec<_>>(), vec![1, 2]);
+        // Only instrument tracks own an instrument slot
+        assert!(restored.tracks[1].instrument.is_none());
+        assert_eq!(restored.tracks[1].inserts.len(), 1);
     }
 
     #[test]
