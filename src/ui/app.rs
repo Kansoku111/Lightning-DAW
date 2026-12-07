@@ -47,6 +47,8 @@ pub struct LightningDawApp {
     show_browser: bool,
     show_settings: bool,
     console_narrow: bool,
+    console_channel_list: bool,
+    console_instruments: bool,
     renaming_track: Option<TrackId>,
     browser: BrowserState,
     arrange: ArrangeState,
@@ -125,6 +127,8 @@ impl LightningDawApp {
             show_browser: true,
             show_settings: false,
             console_narrow: false,
+            console_channel_list: true,
+            console_instruments: true,
             renaming_track: None,
             browser: BrowserState::default(),
             arrange: ArrangeState::default(),
@@ -175,7 +179,7 @@ impl LightningDawApp {
                     app.lower = Some(LowerView::Editor);
                 }
             }
-            // Optional start-up view flags for layout checks, e.g. "narrow,vendor,instruments"
+            // Optional start-up view flags for layout checks, e.g. "narrow,vendor,effects"
             app.console_narrow = flags.contains("narrow");
             if flags.contains("vendor") {
                 app.browser.sort = crate::ui::BrowserSort::Vendor;
@@ -183,8 +187,8 @@ impl LightningDawApp {
             if flags.contains("type") {
                 app.browser.sort = crate::ui::BrowserSort::Type;
             }
-            if flags.contains("instruments") {
-                app.browser.tab = BrowserTab::Instruments;
+            if flags.contains("effects") {
+                app.browser.tab = BrowserTab::Effects;
             }
         } else {
             app.instantiate_all_session_plugins();
@@ -1562,6 +1566,8 @@ impl eframe::App for LightningDawApp {
                     &mut self.show_inspector,
                     &mut self.show_browser,
                     &mut self.console_narrow,
+                    &mut self.console_channel_list,
+                    &mut self.console_instruments,
                     &mut self.show_settings,
                     &mut self.lower,
                     !self.undo_stack.is_empty() || self.history_dirty,
@@ -1653,6 +1659,8 @@ impl eframe::App for LightningDawApp {
                             dragging_plugin: &mut self.dragging_plugin,
                             renaming_track: &mut self.renaming_track,
                             narrow_mode: &mut self.console_narrow,
+                            show_channel_list: &mut self.console_channel_list,
+                            show_instruments: &mut self.console_instruments,
                             allow_drop,
                         };
                         draw_console(ui, &mut self.session, &mut cstate, &mut actions);

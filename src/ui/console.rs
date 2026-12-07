@@ -26,6 +26,9 @@ const PAD: f32 = 4.0;
 const NAME_H: f32 = 22.0;
 const IO_H: f32 = 17.0;
 const BTN_H: f32 = 18.0;
+const LIST_W: f32 = 130.0;
+const LIST_ROW_H: f32 = 18.0;
+const INSTRUMENTS_W: f32 = 150.0;
 /// Height of everything in the lower strip section except the fader itself.
 const BOTTOM_FIXED: f32 = 156.0;
 
@@ -38,6 +41,9 @@ pub struct ConsoleState<'a> {
     pub dragging_plugin: &'a mut Option<PluginDescriptor>,
     pub renaming_track: &'a mut Option<TrackId>,
     pub narrow_mode: &'a mut bool,
+    /// Studio One's channel list and instrument panel, left of the strips
+    pub show_channel_list: &'a mut bool,
+    pub show_instruments: &'a mut bool,
     pub allow_drop: bool,
 }
 
@@ -64,7 +70,29 @@ pub fn draw_console(
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
 
-        draw_nav_column(ui, h, state.narrow_mode, any_muted, any_soloed, actions);
+        draw_nav_column(
+            ui,
+            h,
+            state.narrow_mode,
+            state.show_channel_list,
+            state.show_instruments,
+            any_muted,
+            any_soloed,
+            actions,
+        );
+        if *state.show_channel_list {
+            draw_channel_list(ui, h, session, state.selected_track_id, actions);
+        }
+        if *state.show_instruments {
+            draw_instrument_panel(
+                ui,
+                h,
+                session,
+                state.open_editor_ids,
+                state.available_plugins,
+                actions,
+            );
+        }
 
         let cx = StripCtx {
             buses: &buses,
@@ -129,10 +157,13 @@ pub fn draw_console(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_nav_column(
     ui: &mut Ui,
     h: f32,
     narrow_mode: &mut bool,
+    show_channel_list: &mut bool,
+    show_instruments: &mut bool,
     any_muted: bool,
     any_soloed: bool,
     actions: &mut Vec<UiAction>,
@@ -166,6 +197,18 @@ fn draw_nav_column(
     {
         *narrow_mode = !*narrow_mode;
     }
+    if s1_toggle_button(ui, "≡", *show_channel_list, S1Colors::ACCENT_BLUE, b)
+        .on_hover_text("チャンネル一覧")
+        .clicked()
+    {
+        *show_channel_list = !*show_channel_list;
+    }
+    if s1_toggle_button(ui, "♪", *show_instruments, S1Colors::ACCENT_BLUE, b)
+        .on_hover_text("インストゥルメント")
+        .clicked()
+    {
+        *show_instruments = !*show_instruments;
+    }
 
     ui.add_space(6.0);
 
@@ -181,6 +224,136 @@ fn draw_nav_column(
     {
         actions.push(UiAction::ClearAllSolos);
     }
+}
+
+/// Fixed-width panel beside the strips with a title row.
+fn side_panel(ui: &mut Ui, h: f32, w: f32, salt: &str) -> (Ui, Rect) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_PANEL);
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(salt)
+            .max_rect(rect.shrink2(Vec2::new(4.0, 4.0)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+    (child, rect)
+}
+
+fn panel_title(ui: &mut Ui, title: &str) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(title)
+            .size(10.0)
+            .color(S1Colors::TEXT_SECONDARY),
+    );
+    ui.add_space(2.0);
+}
+
+/// Studio One's channel list: number, color and name of every channel; click selects.
+fn draw_channel_list(
+    ui: &mut Ui,
+    h: f32,
+    session: &Session,
+    selected: TrackId,
+    actions: &mut Vec<UiAction>,
+) {
+    let (mut panel, _) = side_panel(ui, h, LIST_W, "console_channel_list");
+    let ui = &mut panel;
+    panel_title(ui, "Channels");
+    egui::ScrollArea::vertical()
+        .id_salt("console_channel_list_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let rows = session
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (format!("{}", i + 1), t))
+                .chain(std::iter::once((String::new(), &session.master)));
+            for (number, t) in rows {
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), LIST_ROW_H),
+                    Sense::click(),
+                );
+                if resp.clicked() {
+                    actions.push(UiAction::SelectTrack(t.id));
+                }
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
+                let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+                if t.id == selected {
+                    p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_STRIP_SELECTED);
+                } else if resp.hovered() {
+                    p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
+                }
+                p.text(
+                    Pos2::new(r.left() + 18.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    number,
+                    FontId::proportional(9.5),
+                    S1Colors::TEXT_MUTED,
+                );
+                let color = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+                p.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(r.left() + 23.0, r.top() + 3.0),
+                        Vec2::new(3.0, r.height() - 6.0),
+                    ),
+                    CornerRadius::ZERO,
+                    color,
+                );
+                p.text(
+                    Pos2::new(r.left() + 31.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &t.name,
+                    FontId::proportional(10.5),
+                    S1Colors::TEXT_PRIMARY,
+                );
+            }
+        });
+}
+
+/// Studio One's instrument panel: every instrument in the song (power = activate,
+/// click = editor, right-click = menu); "+" adds an instrument on a new track.
+fn draw_instrument_panel(
+    ui: &mut Ui,
+    h: f32,
+    session: &Session,
+    open_editor_ids: &HashSet<InsertId>,
+    plugins: &[PluginDescriptor],
+    actions: &mut Vec<UiAction>,
+) {
+    let (mut panel, _) = side_panel(ui, h, INSTRUMENTS_W, "console_instruments");
+    let ui = &mut panel;
+    rack_header(ui, "Instruments", |ui| {
+        if let Some(plugin) = plugin_pick_menu(ui, plugins, PickKind::Instruments) {
+            actions.push(UiAction::InsertPluginOnNewTrack(plugin));
+            ui.close_menu();
+        }
+    });
+    ui.add_space(2.0);
+    egui::ScrollArea::vertical()
+        .id_salt("console_instruments_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+            for t in &session.tracks {
+                if let Some(ins) = &t.instrument {
+                    instrument_slot(
+                        ui,
+                        t.id,
+                        Some(ins),
+                        open_editor_ids.contains(&ins.id),
+                        plugins,
+                        actions,
+                    );
+                }
+            }
+        });
 }
 
 fn pointer_in(ui: &Ui, rect: Rect) -> bool {

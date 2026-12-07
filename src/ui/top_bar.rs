@@ -23,6 +23,8 @@ pub fn draw_top_bar(
     show_inspector: &mut bool,
     show_browser: &mut bool,
     console_narrow: &mut bool,
+    console_channel_list: &mut bool,
+    console_instruments: &mut bool,
     show_settings: &mut bool,
     lower: &mut Option<LowerView>,
     can_undo: bool,
@@ -166,6 +168,14 @@ pub fn draw_top_bar(
                 ui.separator();
                 if ui.button(check(*console_narrow, "Narrow コンソール")).clicked() {
                     *console_narrow = !*console_narrow;
+                    ui.close_menu();
+                }
+                if ui.button(check(*console_channel_list, "チャンネル一覧")).clicked() {
+                    *console_channel_list = !*console_channel_list;
+                    ui.close_menu();
+                }
+                if ui.button(check(*console_instruments, "インストゥルメント")).clicked() {
+                    *console_instruments = !*console_instruments;
                     ui.close_menu();
                 }
             });

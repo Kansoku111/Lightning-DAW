@@ -97,7 +97,7 @@ pub struct BrowserState {
 impl Default for BrowserState {
     fn default() -> Self {
         Self {
-            tab: BrowserTab::Effects,
+            tab: BrowserTab::Instruments,
             sort: BrowserSort::Flat,
             search: String::new(),
         }
