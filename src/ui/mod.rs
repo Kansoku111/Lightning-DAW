@@ -3,6 +3,7 @@ pub mod arrange;
 pub mod browser;
 pub mod console;
 pub mod inspector;
+pub mod keys;
 pub mod piano_roll;
 pub mod settings_modal;
 pub mod top_bar;
@@ -33,6 +34,7 @@ pub enum EditCmd {
     Duplicate,
     Delete,
     SelectAll,
+    DeselectAll,
     Split,
 }
 

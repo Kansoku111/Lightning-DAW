@@ -187,7 +187,15 @@ pub fn draw_piano_roll(
             .layout(Layout::right_to_left(Align::Center)),
     );
     tb.spacing_mut().item_spacing.x = 2.0;
-    for (label, g) in [("1/32", 0.125), ("1/16", 0.25), ("1/8", 0.5), ("1/4", 1.0)] {
+    // Right to left; keys 1-6 pick 1/1 .. 1/32
+    for (label, g) in [
+        ("1/32", 0.125),
+        ("1/16", 0.25),
+        ("1/8", 0.5),
+        ("1/4", 1.0),
+        ("1/2", 2.0),
+        ("1/1", 4.0),
+    ] {
         if s1_toggle_button(
             &mut tb,
             label,
@@ -429,7 +437,8 @@ pub fn draw_piano_roll(
         }
     }
     let mut delete_selected = false;
-    let mut quantize = false;
+    // Quantize strength (1.0 = fully onto the grid)
+    let mut quantize: Option<f64> = None;
     gresp.context_menu(|ui| {
         let has_sel = !st.selected.is_empty();
         for (label, cmd, enabled) in [
@@ -440,7 +449,7 @@ pub fn draw_piano_roll(
                 EditCmd::Paste,
                 !st.clipboard.is_empty(),
             ),
-            ("複製    Ctrl+D", EditCmd::Duplicate, has_sel),
+            ("複製    D", EditCmd::Duplicate, has_sel),
         ] {
             if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                 st.pending_cmd = Some(cmd);
@@ -455,8 +464,12 @@ pub fn draw_piano_roll(
             delete_selected = true;
             ui.close_menu();
         }
-        if ui.button("クオンタイズ    Q").clicked() {
-            quantize = true;
+        if ui.button("クオンタイズ").clicked() {
+            quantize = Some(1.0);
+            ui.close_menu();
+        }
+        if ui.button("クオンタイズ 50%    Alt+Q").clicked() {
+            quantize = Some(0.5);
             ui.close_menu();
         }
         if ui.button("すべて選択    Ctrl+A").clicked() {
@@ -468,8 +481,8 @@ pub fn draw_piano_roll(
     // Keyboard shortcuts
     if st.focused && !ui.ctx().wants_keyboard_input() {
         ui.input(|i| {
-            if i.modifiers.is_none() && i.key_pressed(egui::Key::Q) {
-                quantize = true;
+            if i.modifiers.matches_exact(egui::Modifiers::ALT) && i.key_pressed(egui::Key::Q) {
+                quantize = Some(0.5);
             }
             let step = if i.modifiers.shift { 12 } else { 1 };
             let dp = i.key_pressed(egui::Key::ArrowUp) as i32 * step
@@ -538,6 +551,7 @@ pub fn draw_piano_roll(
             }
             EditCmd::Delete => delete_selected = true,
             EditCmd::SelectAll => st.selected = (0..notes.len()).collect(),
+            EditCmd::DeselectAll => st.selected.clear(),
             EditCmd::Split => {}
         }
     }
@@ -548,7 +562,7 @@ pub fn draw_piano_roll(
             notes.remove(i);
         }
     }
-    if quantize {
+    if let Some(strength) = quantize {
         let targets: Vec<usize> = if st.selected.is_empty() {
             (0..notes.len()).collect()
         } else {
@@ -556,7 +570,8 @@ pub fn draw_piano_roll(
         };
         for j in targets {
             let abs = clip_start + notes[j].start;
-            notes[j].start = ((abs / grid_len).round() * grid_len - clip_start).max(0.0);
+            let target = (abs / grid_len).round() * grid_len;
+            notes[j].start = (abs + (target - abs) * strength - clip_start).max(0.0);
         }
     }
 

@@ -63,11 +63,11 @@ pub fn draw_top_bar(
             flat_widgets(ui);
 
             ui.menu_button("File", |ui| {
-                if ui.button("新規").clicked() {
+                if ui.button("新規    Ctrl+N").clicked() {
                     actions.push(UiAction::NewSong);
                     ui.close_menu();
                 }
-                if ui.button("開く…").clicked() {
+                if ui.button("開く…    Ctrl+O").clicked() {
                     actions.push(UiAction::OpenSession);
                     ui.close_menu();
                 }
@@ -81,12 +81,12 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("オーディオファイルを読み込み…").clicked() {
+                if ui.button("オーディオファイルを読み込み…    Ctrl+Shift+O").clicked() {
                     actions.push(UiAction::ImportAudioDialog);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("オプション…").clicked() {
+                if ui.button("オプション…    Ctrl+,").clicked() {
                     *show_settings = true;
                     ui.close_menu();
                 }
@@ -101,7 +101,7 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(can_redo, egui::Button::new("やり直す    Ctrl+Y"))
+                    .add_enabled(can_redo, egui::Button::new("やり直す    Ctrl+Shift+Z"))
                     .clicked()
                 {
                     actions.push(UiAction::Redo);
@@ -112,10 +112,11 @@ pub fn draw_top_bar(
                     ("切り取り    Ctrl+X", EditCmd::Cut),
                     ("コピー    Ctrl+C", EditCmd::Copy),
                     ("貼り付け    Ctrl+V", EditCmd::Paste),
-                    ("複製    Ctrl+D", EditCmd::Duplicate),
+                    ("複製    D", EditCmd::Duplicate),
                     ("カーソル位置で分割    Alt+X", EditCmd::Split),
                     ("削除    Del", EditCmd::Delete),
                     ("すべて選択    Ctrl+A", EditCmd::SelectAll),
+                    ("選択を解除    Ctrl+D", EditCmd::DeselectAll),
                 ] {
                     // Events have no multi-selection; notes cannot be split
                     let works = match (edit_area, cmd) {
@@ -134,7 +135,7 @@ pub fn draw_top_bar(
                 add_track_menu(ui, actions);
                 ui.separator();
                 if ui
-                    .add_enabled(selected_track_id != 0, egui::Button::new("トラックを削除"))
+                    .add_enabled(selected_track_id != 0, egui::Button::new("トラックを削除    Shift+T"))
                     .clicked()
                 {
                     actions.push(UiAction::DeleteTrack(selected_track_id));
@@ -166,7 +167,7 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(check(*console_narrow, "Narrow コンソール")).clicked() {
+                if ui.button(check(*console_narrow, "Narrow コンソール    Shift+F3")).clicked() {
                     *console_narrow = !*console_narrow;
                     ui.close_menu();
                 }
@@ -343,6 +344,7 @@ pub fn draw_bottom_transport(
             engine.transport_toggle();
         }
         if s1_icon_button(ui, S1Icon::Record, engine.transport_recording(), S1Colors::ARM_RED, b)
+            .on_hover_text("R")
             .clicked()
         {
             actions.push(UiAction::ToggleRecord);
@@ -398,7 +400,7 @@ pub fn draw_bottom_transport(
             S1Colors::ACCENT_BLUE,
             b,
         )
-        .on_hover_text("Metronome")
+        .on_hover_text("Metronome    C")
         .clicked()
         {
             session.metronome_enabled = !session.metronome_enabled;

@@ -381,7 +381,7 @@ pub fn draw_arrange(
                         ui.close_menu();
                     }
                 }
-                if ui.button("複製    Ctrl+D").clicked() {
+                if ui.button("複製    D").clicked() {
                     actions.push(UiAction::DuplicateClip(cid));
                     ui.close_menu();
                 }

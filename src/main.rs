@@ -74,6 +74,11 @@ fn main() -> eframe::Result<()> {
             .with_title("Lightning DAW")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([1024.0, 620.0]),
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(crate::ui::keys::msg_hook);
+        })),
         ..Default::default()
     };
 

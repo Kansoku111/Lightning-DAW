@@ -192,7 +192,7 @@ fn draw_nav_column(
     .on_hover_text("トラックを追加");
 
     if s1_toggle_button(ui, "↔", !*narrow_mode, S1Colors::BG_BUTTON_HOVER, b)
-        .on_hover_text("Narrow / Normal")
+        .on_hover_text("Narrow / Normal    Shift+F3")
         .clicked()
     {
         *narrow_mode = !*narrow_mode;
@@ -213,13 +213,13 @@ fn draw_nav_column(
     ui.add_space(6.0);
 
     if s1_toggle_button(ui, "M", any_muted, S1Colors::MUTE_RED, b)
-        .on_hover_text("全 Mute 解除")
+        .on_hover_text("全 Mute 解除    Ctrl+Shift+M")
         .clicked()
     {
         actions.push(UiAction::ClearAllMutes);
     }
     if s1_toggle_button(ui, "S", any_soloed, S1Colors::SOLO_YELLOW, b)
-        .on_hover_text("全 Solo 解除")
+        .on_hover_text("全 Solo 解除    Ctrl+Shift+S")
         .clicked()
     {
         actions.push(UiAction::ClearAllSolos);
@@ -636,7 +636,7 @@ fn draw_channel_strip(
     ui.horizontal(|ui| {
         if has_sends {
             if s1_icon_button(ui, S1Icon::Record, track.arm, S1Colors::ARM_RED, b)
-                .on_hover_text("Record (R)")
+                .on_hover_text("Record")
                 .clicked()
             {
                 track.arm = !track.arm;
