@@ -3,7 +3,7 @@ use crate::model::session::{Session, TrackId};
 use crate::theme::{
     flat_widgets, s1_icon_button, s1_tab_button, s1_toggle_button, S1Colors, S1Icon,
 };
-use crate::ui::{add_track_menu, format_bbt, LowerView, UiAction};
+use crate::ui::{add_track_menu, format_bbt, EditCmd, LowerView, UiAction};
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
 };
@@ -24,6 +24,8 @@ pub fn draw_top_bar(
     console_narrow: &mut bool,
     show_settings: &mut bool,
     lower: &mut Option<LowerView>,
+    can_undo: bool,
+    can_redo: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
@@ -83,6 +85,38 @@ pub fn draw_top_bar(
                 if ui.button("オプション…").clicked() {
                     *show_settings = true;
                     ui.close_menu();
+                }
+            });
+
+            ui.menu_button("Edit", |ui| {
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("元に戻す    Ctrl+Z"))
+                    .clicked()
+                {
+                    actions.push(UiAction::Undo);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("やり直す    Ctrl+Y"))
+                    .clicked()
+                {
+                    actions.push(UiAction::Redo);
+                    ui.close_menu();
+                }
+                ui.separator();
+                for (label, cmd) in [
+                    ("切り取り    Ctrl+X", EditCmd::Cut),
+                    ("コピー    Ctrl+C", EditCmd::Copy),
+                    ("貼り付け    Ctrl+V", EditCmd::Paste),
+                    ("複製    Ctrl+D", EditCmd::Duplicate),
+                    ("カーソル位置で分割    Alt+X", EditCmd::Split),
+                    ("削除    Del", EditCmd::Delete),
+                    ("すべて選択    Ctrl+A", EditCmd::SelectAll),
+                ] {
+                    if ui.button(label).clicked() {
+                        actions.push(UiAction::Edit(cmd, None));
+                        ui.close_menu();
+                    }
                 }
             });
 
@@ -297,6 +331,11 @@ pub fn draw_bottom_transport(
             .clicked()
         {
             engine.transport_toggle();
+        }
+        if s1_icon_button(ui, S1Icon::Record, engine.transport_recording(), S1Colors::ARM_RED, b)
+            .clicked()
+        {
+            actions.push(UiAction::ToggleRecord);
         }
         if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT_BLUE, b)
             .on_hover_text("/")

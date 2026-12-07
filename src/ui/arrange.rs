@@ -1,12 +1,12 @@
 use crate::audio::media::AudioPool;
 use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
-    Clip, ClipContent, ClipId, Session, TrackId, TrackKind, BEATS_PER_BAR,
+    Clip, ClipContent, ClipId, MidiNote, Session, TrackId, TrackKind, BEATS_PER_BAR,
 };
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
-use crate::ui::{add_track_menu, UiAction};
+use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -27,6 +27,7 @@ pub struct ArrangeState {
     pub selected_clip: Option<ClipId>,
     /// Last pointer press landed in the arrangement (keyboard shortcuts go here)
     pub focused: bool,
+    renaming: Option<TrackId>,
     drag: Option<ClipDrag>,
     loop_drag: Option<LoopDrag>,
     scrubbing: bool,
@@ -35,11 +36,24 @@ pub struct ArrangeState {
 
 struct ClipDrag {
     clip: ClipId,
-    resize: bool,
+    mode: DragMode,
     grab_beat: f64,
     orig_start: f64,
     orig_len: f64,
+    /// Audio: longest length the file allows from the current offset
     max_len: f64,
+    /// Audio: seconds already trimmed from the file start
+    orig_offset: f64,
+    orig_notes: Vec<MidiNote>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Move,
+    /// Left edge: trims the start, the content stays where it is
+    Start,
+    /// Right edge: length
+    End,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +85,7 @@ impl Default for ArrangeState {
             scroll_y: 0.0,
             selected_clip: None,
             focused: false,
+            renaming: None,
             drag: None,
             loop_drag: None,
             scrubbing: false,
@@ -115,6 +130,8 @@ pub struct ArrangeCtx<'a> {
     pub dragging_plugin: &'a mut Option<PluginDescriptor>,
     pub file_hover: bool,
     pub allow_drop: bool,
+    /// Song position where the current recording started
+    pub recording_from: Option<f64>,
 }
 
 fn track_color(rgb: [u8; 3]) -> Color32 {
@@ -298,7 +315,7 @@ pub fn draw_arrange(
             }
             let resp = ui.interact(vis, Id::new(("clip", c.id)), Sense::click_and_drag());
             if let Some(h) = resp.hover_pos() {
-                if h.x > r.right() - EDGE_GRAB {
+                if h.x > r.right() - EDGE_GRAB || h.x < r.left() + EDGE_GRAB {
                     cursor = Some(CursorIcon::ResizeHorizontal);
                 }
             }
@@ -314,18 +331,31 @@ pub fn draw_arrange(
                         .unwrap_or(c.length),
                     ClipContent::Midi { .. } => f64::MAX,
                 };
+                let (orig_offset, orig_notes) = match &c.content {
+                    ClipContent::Audio { offset_sec, .. } => (*offset_sec, Vec::new()),
+                    ClipContent::Midi { notes } => (0.0, notes.clone()),
+                };
+                let mode = if origin.x > r.right() - EDGE_GRAB {
+                    DragMode::End
+                } else if origin.x < r.left() + EDGE_GRAB {
+                    DragMode::Start
+                } else {
+                    DragMode::Move
+                };
                 st.drag = Some(ClipDrag {
                     clip: c.id,
-                    resize: origin.x > r.right() - EDGE_GRAB,
+                    mode,
                     grab_beat: beat_at(origin.x),
                     orig_start: c.start,
                     orig_len: c.length,
                     max_len,
+                    orig_offset,
+                    orig_notes,
                 });
                 st.selected_clip = Some(c.id);
                 actions.push(UiAction::SelectTrack(t.id));
             }
-            if resp.clicked() {
+            if resp.clicked() || resp.secondary_clicked() {
                 st.selected_clip = Some(c.id);
                 actions.push(UiAction::SelectTrack(t.id));
             }
@@ -336,13 +366,30 @@ pub fn draw_arrange(
                 st.drag = None;
             }
             let (cid, is_midi, muted) = (c.id, c.is_midi(), c.muted);
+            let can_split = cx.playhead > c.start && cx.playhead < c.end();
             resp.context_menu(|ui| {
                 if is_midi && ui.button("エディタで開く").clicked() {
                     actions.push(UiAction::OpenClipEditor(cid));
                     ui.close_menu();
                 }
+                for (label, cmd) in [
+                    ("切り取り    Ctrl+X", EditCmd::Cut),
+                    ("コピー    Ctrl+C", EditCmd::Copy),
+                ] {
+                    if ui.button(label).clicked() {
+                        actions.push(UiAction::Edit(cmd, Some(EditArea::Arrange)));
+                        ui.close_menu();
+                    }
+                }
                 if ui.button("複製    Ctrl+D").clicked() {
                     actions.push(UiAction::DuplicateClip(cid));
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(can_split, egui::Button::new("カーソル位置で分割    Alt+X"))
+                    .clicked()
+                {
+                    actions.push(UiAction::Edit(EditCmd::Split, Some(EditArea::Arrange)));
                     ui.close_menu();
                 }
                 if ui
@@ -364,7 +411,12 @@ pub fn draw_arrange(
             });
         }
     }
-    if st.drag.is_some() && st.drag.as_ref().map(|d| d.resize).unwrap_or(false) {
+    if st
+        .drag
+        .as_ref()
+        .map(|d| d.mode != DragMode::Move)
+        .unwrap_or(false)
+    {
         cursor = Some(CursorIcon::ResizeHorizontal);
     }
     if let Some(c) = cursor {
@@ -383,11 +435,40 @@ pub fn draw_arrange(
             } else {
                 snap_unit.min(1.0)
             };
-            if d.resize {
+            let beat_sec = 60.0 / session.bpm.max(1.0) as f64;
+            if d.mode == DragMode::End {
                 let len = (snap(d.orig_start + d.orig_len + (b - d.grab_beat)) - d.orig_start)
                     .clamp(min_len.min(d.max_len), d.max_len);
                 if let Some(c) = session.find_clip_mut(d.clip) {
                     c.length = len;
+                }
+            } else if d.mode == DragMode::Start {
+                let end = d.orig_start + d.orig_len;
+                let earliest = if d.max_len != f64::MAX {
+                    // Audio cannot start before the beginning of its file
+                    d.orig_start - d.orig_offset / beat_sec
+                } else {
+                    0.0
+                };
+                let start = snap(d.orig_start + (b - d.grab_beat))
+                    .max(earliest)
+                    .max(0.0)
+                    .min(end - min_len);
+                let shift = start - d.orig_start;
+                if let Some(c) = session.find_clip_mut(d.clip) {
+                    c.start = start;
+                    c.length = end - start;
+                    match &mut c.content {
+                        ClipContent::Audio { offset_sec, .. } => {
+                            *offset_sec = (d.orig_offset + shift * beat_sec).max(0.0);
+                        }
+                        ClipContent::Midi { notes } => {
+                            // Notes keep their song position
+                            for (n, o) in notes.iter_mut().zip(&d.orig_notes) {
+                                n.start = o.start - shift;
+                            }
+                        }
+                    }
                 }
             } else {
                 let start = snap(d.orig_start + (b - d.grab_beat)).max(0.0);
@@ -435,25 +516,6 @@ pub fn draw_arrange(
                     }),
                     None => actions.push(UiAction::InsertPluginOnNewTrack(plugin)),
                 }
-            }
-        }
-    }
-
-    // Keyboard
-    let typing = ui.ctx().wants_keyboard_input();
-    if st.focused && !typing {
-        if let Some(sel) = st.selected_clip {
-            let (del, dup) = ui.input(|i| {
-                (
-                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                    i.modifiers.command && i.key_pressed(egui::Key::D),
-                )
-            });
-            if del {
-                actions.push(UiAction::DeleteClip(sel));
-            }
-            if dup {
-                actions.push(UiAction::DuplicateClip(sel));
             }
         }
     }
@@ -575,6 +637,31 @@ pub fn draw_arrange(
         }
     }
 
+    // Recording in progress on armed tracks
+    if let Some(from) = cx.recording_from {
+        for (ri, &ti) in rows.iter().enumerate() {
+            if !session.tracks[ti].arm {
+                continue;
+            }
+            let y0 = row_top(ri);
+            let r = Rect::from_min_max(
+                Pos2::new(x_of(from), y0 + 2.0),
+                Pos2::new(x_of(cx.playhead).max(x_of(from) + 2.0), y0 + ROW_H - 2.0),
+            );
+            lp.rect_filled(
+                r,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(226, 52, 52, 60),
+            );
+            lp.rect_stroke(
+                r,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, S1Colors::ARM_RED),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
     // Plugin drag target highlight
     if cx.allow_drop && cx.dragging_plugin.is_some() {
         if let Some(p) = ui
@@ -673,6 +760,7 @@ pub fn draw_arrange(
             ri + 1,
             track,
             track.id == cx.selected_track_id,
+            &mut st.renaming,
             actions,
         );
     }
@@ -955,6 +1043,7 @@ fn draw_track_header(
     number: usize,
     track: &mut crate::model::session::Track,
     selected: bool,
+    renaming: &mut Option<TrackId>,
     actions: &mut Vec<UiAction>,
 ) {
     let resp = ui.interact(
@@ -962,11 +1051,24 @@ fn draw_track_header(
         Id::new(("arr_head", track.id)),
         Sense::click(),
     );
-    if resp.clicked() {
-        actions.push(UiAction::SelectTrack(track.id));
-    }
     let tid = track.id;
+    // Same as the console name label: double-click renames, right-click for name / color / delete
+    if resp.double_clicked() {
+        *renaming = Some(tid);
+        actions.push(UiAction::SelectTrack(tid));
+    } else if resp.clicked() || resp.secondary_clicked() {
+        actions.push(UiAction::SelectTrack(tid));
+    }
     resp.context_menu(|ui| {
+        if ui.button("名前を変更").clicked() {
+            *renaming = Some(tid);
+            ui.close_menu();
+        }
+        ui.separator();
+        if track_color_swatches(ui, &mut track.color) {
+            ui.close_menu();
+        }
+        ui.separator();
         if ui.button("トラックを削除").clicked() {
             actions.push(UiAction::DeleteTrack(tid));
             ui.close_menu();
@@ -996,16 +1098,40 @@ fn draw_track_header(
         FontId::proportional(9.5),
         S1Colors::TEXT_MUTED,
     );
-    p.with_clip_rect(
-        Rect::from_min_max(r.min, Pos2::new(r.right() - 6.0, r.bottom())).intersect(clip),
-    )
-    .text(
-        Pos2::new(r.left() + 28.0, r.top() + 13.0),
-        Align2::LEFT_CENTER,
-        &track.name,
-        FontId::proportional(11.5),
-        S1Colors::TEXT_PRIMARY,
-    );
+    if *renaming == Some(tid) {
+        let name_rect = Rect::from_min_size(
+            Pos2::new(r.left() + 24.0, r.top() + 3.0),
+            Vec2::new(r.width() - 32.0, 20.0),
+        );
+        let mut nui = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("arr_rename", tid))
+                .max_rect(name_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        nui.set_clip_rect(clip);
+        let te = nui.add(
+            egui::TextEdit::singleline(&mut track.name)
+                .desired_width(name_rect.width())
+                .font(FontId::proportional(11.5)),
+        );
+        if te.lost_focus() {
+            *renaming = None;
+        } else if !te.has_focus() {
+            te.request_focus();
+        }
+    } else {
+        p.with_clip_rect(
+            Rect::from_min_max(r.min, Pos2::new(r.right() - 6.0, r.bottom())).intersect(clip),
+        )
+        .text(
+            Pos2::new(r.left() + 28.0, r.top() + 13.0),
+            Align2::LEFT_CENTER,
+            &track.name,
+            FontId::proportional(11.5),
+            S1Colors::TEXT_PRIMARY,
+        );
+    }
 
     let btn_row = Rect::from_min_size(
         Pos2::new(r.left() + 28.0, r.top() + 25.0),

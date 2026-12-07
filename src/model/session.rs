@@ -52,6 +52,36 @@ impl Clip {
     pub fn is_midi(&self) -> bool {
         matches!(self.content, ClipContent::Midi { .. })
     }
+
+    /// Cuts the event at song position `beat`; the right half gets `right_id`.
+    /// Audio keeps playing the same material (offset moves on), notes go to the
+    /// half they start in.
+    pub fn split(&self, beat: f64, bpm: f32, right_id: ClipId) -> Option<(Clip, Clip)> {
+        if beat <= self.start || beat >= self.end() {
+            return None;
+        }
+        let cut = beat - self.start;
+        let mut left = self.clone();
+        left.length = cut;
+        let mut right = self.clone();
+        right.id = right_id;
+        right.start = beat;
+        right.length = self.length - cut;
+        match (&mut left.content, &mut right.content) {
+            (ClipContent::Audio { .. }, ClipContent::Audio { offset_sec, .. }) => {
+                *offset_sec += cut * 60.0 / bpm.max(1.0) as f64;
+            }
+            (ClipContent::Midi { notes: l }, ClipContent::Midi { notes: r }) => {
+                l.retain(|n| n.start < cut);
+                r.retain(|n| n.start >= cut);
+                for n in r.iter_mut() {
+                    n.start -= cut;
+                }
+            }
+            _ => {}
+        }
+        Some((left, right))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +435,54 @@ pub fn db_to_linear(db: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_audio_and_parts() {
+        let audio = Clip {
+            id: 1,
+            name: "a".into(),
+            start: 4.0,
+            length: 8.0,
+            muted: false,
+            content: ClipContent::Audio {
+                path: PathBuf::from("x.wav"),
+                offset_sec: 0.5,
+            },
+        };
+        assert!(audio.split(4.0, 120.0, 2).is_none());
+        assert!(audio.split(12.0, 120.0, 2).is_none());
+        let (l, r) = audio.split(6.0, 120.0, 2).unwrap();
+        assert_eq!((l.start, l.length, r.id, r.start, r.length), (4.0, 2.0, 2, 6.0, 6.0));
+        match r.content {
+            // 2 beats at 120 BPM = 1 s further into the file
+            ClipContent::Audio { offset_sec, .. } => assert!((offset_sec - 1.5).abs() < 1e-9),
+            _ => panic!(),
+        }
+
+        let note = |start: f64| MidiNote {
+            pitch: 60,
+            start,
+            length: 0.5,
+            velocity: 100,
+        };
+        let part = Clip {
+            id: 3,
+            name: "p".into(),
+            start: 0.0,
+            length: 8.0,
+            muted: false,
+            content: ClipContent::Midi {
+                notes: vec![note(1.0), note(3.5), note(4.0), note(6.0)],
+            },
+        };
+        let (l, r) = part.split(4.0, 120.0, 4).unwrap();
+        let starts = |c: &Clip| match &c.content {
+            ClipContent::Midi { notes } => notes.iter().map(|n| n.start).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        assert_eq!(starts(&l), vec![1.0, 3.5]);
+        assert_eq!(starts(&r), vec![0.0, 2.0]);
+    }
 
     #[test]
     fn db_to_linear_bounds() {

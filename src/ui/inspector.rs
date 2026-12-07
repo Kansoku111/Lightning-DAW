@@ -4,9 +4,9 @@ use crate::model::session::{
 };
 use crate::theme::{
     pan_label, s1_db_drag, s1_icon_button, s1_insert_slot, s1_pan_bar, s1_send_bar,
-    s1_toggle_button, S1Colors, S1Icon, S1_TRACK_PALETTE,
+    s1_toggle_button, S1Colors, S1Icon,
 };
-use crate::ui::{insert_context_menu, plugin_pick_menu, rack_header, UiAction};
+use crate::ui::{insert_context_menu, plugin_pick_menu, rack_header, UiAction, track_color_swatches};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Ui, Vec2,
 };
@@ -73,20 +73,9 @@ pub fn draw_inspector(
                         .fill(color)
                         .min_size(Vec2::new(14.0, 20.0)),
                     |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_max_width(126.0);
-                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                            for swatch in S1_TRACK_PALETTE {
-                                let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
-                                let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
-                                ui.painter().rect_filled(r, CornerRadius::same(2), c);
-                                if resp.clicked() {
-                                    track.color = swatch;
-                                    ui.close_menu();
-                                }
-                            }
-                        });
+                        if track_color_swatches(ui, &mut track.color) {
+                            ui.close_menu();
+                        }
                     },
                 );
                 ui.add_enabled(

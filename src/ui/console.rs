@@ -6,9 +6,9 @@ use crate::model::session::{
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_insert_slot, s1_pan_bar,
     s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
-    S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE, S1_TRACK_PALETTE,
+    S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
-use crate::ui::{add_track_menu, insert_context_menu, plugin_pick_menu, rack_header, UiAction};
+use crate::ui::{add_track_menu, insert_context_menu, plugin_pick_menu, rack_header, UiAction, track_color_swatches};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2,
@@ -707,19 +707,9 @@ fn draw_nameplate(
                 ui.close_menu();
             }
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.set_max_width(126.0);
-                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                for swatch in S1_TRACK_PALETTE {
-                    let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
-                    let (r, sresp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
-                    ui.painter().rect_filled(r, CornerRadius::same(2), c);
-                    if sresp.clicked() {
-                        track.color = swatch;
-                        ui.close_menu();
-                    }
-                }
-            });
+            if track_color_swatches(ui, &mut track.color) {
+                ui.close_menu();
+            }
             ui.separator();
             if ui.button("トラックを削除").clicked() {
                 actions.push(UiAction::DeleteTrack(track_id));

@@ -2,7 +2,7 @@ use crate::audio::AudioEngine;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_toggle_button, S1Colors};
 use crate::ui::arrange::paint_ruler_numbers;
-use crate::ui::UiAction;
+use crate::ui::{EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -32,6 +32,9 @@ pub struct EditorState {
     center_pitch: Option<u8>,
     key_preview: Option<(TrackId, u8)>,
     note_preview: Option<(TrackId, u8, Instant)>,
+    /// Set by the app for Cut / Copy / Paste / ... while the editor has focus
+    pub pending_cmd: Option<EditCmd>,
+    clipboard: Vec<MidiNote>,
 }
 
 struct NoteDrag {
@@ -58,6 +61,8 @@ impl Default for EditorState {
             center_pitch: Some(60),
             key_preview: None,
             note_preview: None,
+            pending_cmd: None,
+            clipboard: Vec::new(),
         }
     }
 }
@@ -418,8 +423,25 @@ pub fn draw_piano_roll(
     let mut delete_selected = false;
     let mut quantize = false;
     gresp.context_menu(|ui| {
+        let has_sel = !st.selected.is_empty();
+        for (label, cmd, enabled) in [
+            ("切り取り    Ctrl+X", EditCmd::Cut, has_sel),
+            ("コピー    Ctrl+C", EditCmd::Copy, has_sel),
+            (
+                "貼り付け    Ctrl+V",
+                EditCmd::Paste,
+                !st.clipboard.is_empty(),
+            ),
+            ("複製    Ctrl+D", EditCmd::Duplicate, has_sel),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                st.pending_cmd = Some(cmd);
+                ui.close_menu();
+            }
+        }
+        ui.separator();
         if ui
-            .add_enabled(!st.selected.is_empty(), egui::Button::new("削除    Del"))
+            .add_enabled(has_sel, egui::Button::new("削除    Del"))
             .clicked()
         {
             delete_selected = true;
@@ -438,12 +460,6 @@ pub fn draw_piano_roll(
     // Keyboard shortcuts
     if st.focused && !ui.ctx().wants_keyboard_input() {
         ui.input(|i| {
-            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-                delete_selected = true;
-            }
-            if i.modifiers.command && i.key_pressed(egui::Key::A) {
-                st.selected = (0..notes.len()).collect();
-            }
             if i.modifiers.is_none() && i.key_pressed(egui::Key::Q) {
                 quantize = true;
             }
@@ -456,6 +472,66 @@ pub fn draw_piano_roll(
                 }
             }
         });
+    }
+    // Edit commands (keyboard / Edit menu, routed here by the app)
+    if let Some(cmd) = st.pending_cmd.take() {
+        let mut sel: Vec<usize> = st.selected.iter().copied().collect();
+        sel.sort_unstable();
+        match cmd {
+            EditCmd::Copy | EditCmd::Cut => {
+                if !sel.is_empty() {
+                    let base = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
+                    st.clipboard = sel
+                        .iter()
+                        .map(|&j| MidiNote {
+                            start: notes[j].start - base,
+                            ..notes[j]
+                        })
+                        .collect();
+                    ui.ctx().copy_text(format!("{} notes", st.clipboard.len()));
+                    if cmd == EditCmd::Cut {
+                        delete_selected = true;
+                    }
+                }
+            }
+            EditCmd::Paste => {
+                if !st.clipboard.is_empty() {
+                    // At the song cursor, like Studio One
+                    let at = (((playhead - clip_start) / grid_len).round() * grid_len).max(0.0);
+                    st.selected.clear();
+                    for n in st.clipboard.clone() {
+                        notes.push(MidiNote {
+                            start: n.start + at,
+                            ..n
+                        });
+                        st.selected.insert(notes.len() - 1);
+                    }
+                }
+            }
+            EditCmd::Duplicate => {
+                if !sel.is_empty() {
+                    let first = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
+                    let last = sel
+                        .iter()
+                        .map(|&j| notes[j].start + notes[j].length)
+                        .fold(f64::MIN, f64::max);
+                    // Shift by the selection span rounded up to the grid
+                    let span = ((last - first) / grid_len).ceil().max(1.0) * grid_len;
+                    st.selected.clear();
+                    for j in sel {
+                        let n = notes[j];
+                        notes.push(MidiNote {
+                            start: n.start + span,
+                            ..n
+                        });
+                        st.selected.insert(notes.len() - 1);
+                    }
+                }
+            }
+            EditCmd::Delete => delete_selected = true,
+            EditCmd::SelectAll => st.selected = (0..notes.len()).collect(),
+            EditCmd::Split => {}
+        }
     }
     if delete_selected && !st.selected.is_empty() {
         let mut idx: Vec<usize> = st.selected.drain().collect();

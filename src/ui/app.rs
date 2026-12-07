@@ -2,13 +2,14 @@ use crate::audio::media::is_audio_file;
 use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
 use crate::model::session::{
-    Clip, ClipContent, InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute,
+    Clip, ClipContent, ClipId, InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute,
     BEATS_PER_BAR,
 };
 use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::{draw_piano_roll, EditorState};
 use crate::ui::top_bar::toggle_lower;
-use crate::ui::LowerView;
+use crate::audio::recorder::Recorder;
+use crate::ui::{EditArea, EditCmd, LowerView};
 use std::path::PathBuf;
 use crate::theme::{apply_studio_one_theme, S1Colors};
 use crate::ui::browser::draw_browser;
@@ -51,6 +52,18 @@ pub struct LightningDawApp {
     arrange: ArrangeState,
     editor: EditorState,
     lower: Option<LowerView>,
+    ui_only: bool,
+    /// Undo history: whole-session snapshots, one per finished gesture
+    undo_stack: Vec<Session>,
+    redo_stack: Vec<Session>,
+    committed: Session,
+    committed_json: String,
+    history_dirty: bool,
+    last_area: EditArea,
+    clip_clipboard: Option<Clip>,
+    /// Text put on the OS clipboard after a copy, so Ctrl+V reaches us as a paste
+    pending_copy_text: Option<String>,
+    recorder: Option<Recorder>,
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
     status_message: String,
@@ -118,6 +131,16 @@ impl LightningDawApp {
             arrange: ArrangeState::default(),
             editor: EditorState::default(),
             lower: Some(LowerView::Console),
+            ui_only,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            committed: Session::new_syncroom_template(None),
+            committed_json: String::new(),
+            history_dirty: false,
+            last_area: EditArea::Arrange,
+            clip_clipboard: None,
+            pending_copy_text: None,
+            recorder: None,
             dragging_plugin: None,
             new_scan_path_input: String::new(),
             status_message: status,
@@ -171,7 +194,88 @@ impl LightningDawApp {
             app.start_background_scan();
         }
 
+        app.reset_history();
         app
+    }
+
+    fn reset_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.committed = self.session.clone();
+        self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
+        self.history_dirty = false;
+    }
+
+    /// Records the finished change (if any) as one undo step.
+    fn commit_history(&mut self) {
+        let json = serde_json::to_string(&self.session).unwrap_or_default();
+        if json != self.committed_json {
+            let prev = std::mem::replace(&mut self.committed, self.session.clone());
+            self.undo_stack.push(prev);
+            if self.undo_stack.len() > 100 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+            self.committed_json = json;
+        }
+        self.history_dirty = false;
+    }
+
+    /// Puts a snapshot back, keeping the file path and device settings, and
+    /// brings the plugin instances in line with it.
+    fn restore_snapshot(&mut self, mut snap: Session) {
+        snap.file_path = self.session.file_path.clone();
+        snap.audio_config = self.session.audio_config.clone();
+        self.session = snap;
+        self.committed = self.session.clone();
+        self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
+
+        let wanted: HashSet<InsertId> = self
+            .session
+            .tracks
+            .iter()
+            .chain(std::iter::once(&self.session.master))
+            .flat_map(|t| t.inserts.iter().map(|i| i.id))
+            .collect();
+        self.engine.sync_session(&self.session);
+        let stale: Vec<InsertId> = self
+            .engine
+            .plugins
+            .lock()
+            .keys()
+            .copied()
+            .filter(|id| !wanted.contains(id))
+            .collect();
+        self.retire_plugins(&stale);
+        if !self.ui_only {
+            self.instantiate_all_session_plugins();
+        }
+        if self.session.find_track(self.selected_track_id).is_none() {
+            self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+        }
+        if let Some(id) = self.arrange.selected_clip {
+            if self.session.find_clip(id).is_none() {
+                self.arrange.selected_clip = None;
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        self.commit_history();
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.session.clone());
+            self.restore_snapshot(prev);
+            self.status_message = "元に戻しました".to_string();
+        }
+    }
+
+    fn redo(&mut self) {
+        self.commit_history();
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.session.clone());
+            self.restore_snapshot(next);
+            self.status_message = "やり直しました".to_string();
+        }
     }
 
     fn start_background_scan(&mut self) {
@@ -254,6 +358,8 @@ impl LightningDawApp {
     }
 
     fn capture_all_plugin_states(&mut self) {
+        // Finish the pending undo step first; the plugin state itself is not an edit
+        self.commit_history();
         let registry = self.engine.plugins.lock().clone();
         for tr in self
             .session
@@ -268,6 +374,8 @@ impl LightningDawApp {
                 }
             }
         }
+        self.committed = self.session.clone();
+        self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
     }
 
     fn open_plugin_editor(&mut self, track_id: TrackId, insert_id: InsertId) {
@@ -364,6 +472,7 @@ impl LightningDawApp {
                 if instantiate {
                     self.instantiate_all_session_plugins();
                 }
+                self.reset_history();
                 self.status_message = format!("セッションを読み込みました: {}", self.session.name);
             }
             Err(e) => self.status_message = format!("読込エラー: {}", e),
@@ -434,6 +543,218 @@ impl LightningDawApp {
                 imported,
                 failed.join(", ")
             ),
+        };
+    }
+
+    fn apply_edit(&mut self, cmd: EditCmd, area: EditArea) {
+        if area == EditArea::Editor {
+            if self.lower == Some(LowerView::Editor) && self.editor.clip.is_some() {
+                self.editor.pending_cmd = Some(cmd);
+            }
+            return;
+        }
+        let selected = self.arrange.selected_clip;
+        match cmd {
+            EditCmd::Copy | EditCmd::Cut => {
+                if let Some((_, c)) = selected.and_then(|id| self.session.find_clip(id)) {
+                    self.clip_clipboard = Some(c.clone());
+                    self.pending_copy_text = Some(c.name.clone());
+                    if cmd == EditCmd::Cut {
+                        self.handle_actions(vec![UiAction::DeleteClip(c.id)]);
+                    }
+                }
+            }
+            EditCmd::Paste => self.paste_clip(),
+            EditCmd::Duplicate => {
+                if let Some(id) = selected {
+                    self.handle_actions(vec![UiAction::DuplicateClip(id)]);
+                }
+            }
+            EditCmd::Delete => {
+                if let Some(id) = selected {
+                    self.handle_actions(vec![UiAction::DeleteClip(id)]);
+                }
+            }
+            EditCmd::Split => {
+                if let Some(id) = selected {
+                    self.split_clip(id, self.engine.transport_position());
+                }
+            }
+            EditCmd::SelectAll => {}
+        }
+    }
+
+    /// Pastes the copied event at the song cursor on the selected track
+    /// (or the first track that can hold it).
+    fn paste_clip(&mut self) {
+        let Some(mut clip) = self.clip_clipboard.clone() else {
+            return;
+        };
+        let kind = if clip.is_midi() {
+            TrackKind::Instrument
+        } else {
+            TrackKind::Audio
+        };
+        let target = self
+            .session
+            .find_track(self.selected_track_id)
+            .filter(|t| t.kind == kind)
+            .or_else(|| self.session.tracks.iter().find(|t| t.kind == kind))
+            .map(|t| t.id);
+        let Some(tid) = target else {
+            self.status_message = "貼り付け先のトラックがありません".to_string();
+            return;
+        };
+        clip.id = self.session.alloc_clip_id();
+        clip.start = self.engine.transport_position();
+        let new_id = clip.id;
+        if let Some(tr) = self.session.find_track_mut(tid) {
+            tr.clips.push(clip);
+        }
+        self.selected_track_id = tid;
+        self.arrange.selected_clip = Some(new_id);
+    }
+
+    /// Splits an event in two at `beat` (Studio One: Alt+X at the song cursor).
+    fn split_clip(&mut self, id: ClipId, beat: f64) {
+        let new_id = self.session.alloc_clip_id();
+        let Some((tid, clip)) = self.session.find_clip(id).map(|(t, c)| (t.id, c.clone())) else {
+            return;
+        };
+        if beat <= clip.start || beat >= clip.end() {
+            self.status_message = "カーソルがイベントの中にありません".to_string();
+            return;
+        }
+        let Some((left, right)) = clip.split(beat, self.session.bpm, new_id) else {
+            return;
+        };
+        if let Some(tr) = self.session.find_track_mut(tid) {
+            if let Some(slot) = tr.clips.iter_mut().find(|c| c.id == id) {
+                *slot = left;
+            }
+            tr.clips.push(right);
+        }
+        self.arrange.selected_clip = Some(new_id);
+    }
+
+    fn toggle_record(&mut self) {
+        if self.engine.transport_recording() {
+            self.engine.set_recording(false);
+            return;
+        }
+        if !self.engine.is_running() {
+            self.status_message = "Audio Engine が停止中です".to_string();
+            return;
+        }
+        let armed = self
+            .session
+            .tracks
+            .iter()
+            .any(|t| t.arm && matches!(t.kind, TrackKind::Audio | TrackKind::Instrument));
+        if !armed {
+            self.status_message = "録音待機（●）のトラックがありません".to_string();
+            return;
+        }
+        let _ = self.engine.drain_recorded();
+        self.recorder = Some(Recorder::new(self.engine.transport_position()));
+        self.engine.set_recording(true);
+        self.engine.transport_play();
+    }
+
+    /// Recordings go next to the song file, or to Documents when the song is unsaved.
+    fn recordings_dir(&self) -> PathBuf {
+        if let Some(dir) = self.session.file_path.as_ref().and_then(|p| p.parent()) {
+            return dir.join("Recordings");
+        }
+        directories::UserDirs::new()
+            .and_then(|u| u.document_dir().map(|d| d.to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Lightning DAW")
+            .join("Recordings")
+    }
+
+    fn poll_recording(&mut self) {
+        let msgs = self.engine.drain_recorded();
+        let Some(rec) = self.recorder.as_mut() else {
+            return;
+        };
+        for m in msgs {
+            rec.feed(m);
+        }
+        if self.engine.transport_recording() && self.engine.transport_playing() {
+            return;
+        }
+        let rec = self.recorder.take().expect("checked");
+        let stop = self.engine.transport_position();
+        let (audio, parts) = rec.finish(stop);
+        let bpm = self.session.bpm.max(1.0) as f64;
+        let sr = self.engine.actual_sample_rate.max(1);
+        let dir = self.recordings_dir();
+        let mut made = 0;
+        let mut errors = Vec::new();
+        for take in audio {
+            let Some(name) = self.session.find_track(take.track).map(|t| t.name.clone()) else {
+                continue;
+            };
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let mut n = 1;
+            let path = loop {
+                let p = dir.join(format!("{} {}.wav", safe.trim(), n));
+                if !p.exists() {
+                    break p;
+                }
+                n += 1;
+            };
+            if let Err(e) = crate::audio::media::write_wav_f32(&path, sr, &take.left, &take.right) {
+                errors.push(format!("{}: {}", name, e));
+                continue;
+            }
+            let frames = take.left.len();
+            self.engine.audio_pool.insert(
+                path.clone(),
+                crate::audio::media::AudioData::from_channels(sr, take.left, take.right),
+            );
+            let clip_id = self.session.alloc_clip_id();
+            if let Some(tr) = self.session.find_track_mut(take.track) {
+                tr.clips.push(Clip {
+                    id: clip_id,
+                    name: format!("{} {}", name, n),
+                    start: take.start,
+                    length: frames as f64 / sr as f64 * bpm / 60.0,
+                    muted: false,
+                    content: ClipContent::Audio {
+                        path,
+                        offset_sec: 0.0,
+                    },
+                });
+                made += 1;
+            }
+        }
+        for part in parts {
+            let clip_id = self.session.alloc_clip_id();
+            if let Some(tr) = self.session.find_track_mut(part.track) {
+                tr.clips.push(Clip {
+                    id: clip_id,
+                    name: tr.name.clone(),
+                    start: part.start,
+                    length: part.length,
+                    muted: false,
+                    content: ClipContent::Midi { notes: part.notes },
+                });
+                made += 1;
+            }
+        }
+        self.history_dirty = true;
+        self.engine.sync_session(&self.session);
+        self.status_message = if !errors.is_empty() {
+            format!("録音の保存に失敗: {}", errors.join(", "))
+        } else if made == 0 {
+            "録音された内容がありません".to_string()
+        } else {
+            format!("{} 件録音しました", made)
         };
     }
 
@@ -646,6 +967,11 @@ impl LightningDawApp {
                     self.selected_track_id =
                         self.session.tracks.first().map(|t| t.id).unwrap_or(0);
                     self.instantiate_all_session_plugins();
+                    self.editor.clip = None;
+                    self.arrange.selected_clip = None;
+                    self.engine.transport_stop();
+                    self.engine.transport_locate(0.0);
+                    self.reset_history();
                     self.status_message = "SYNCROOM テンプレートを作成しました".to_string();
                 }
                 UiAction::SaveSession => {
@@ -746,6 +1072,14 @@ impl LightningDawApp {
                 UiAction::Locate(beat) => {
                     self.engine.transport_locate(beat);
                 }
+                UiAction::Undo => self.undo(),
+                UiAction::Redo => self.redo(),
+                UiAction::Edit(cmd, area) => {
+                    let area = area.unwrap_or(self.last_area);
+                    self.last_area = area;
+                    self.apply_edit(cmd, area);
+                }
+                UiAction::ToggleRecord => self.toggle_record(),
                 UiAction::RescanPlugins => {
                     self.start_background_scan();
                 }
@@ -961,7 +1295,79 @@ impl eframe::App for LightningDawApp {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::S) {
                 actions.push(UiAction::SaveSession);
             }
+            if !typing {
+                // Undo / Redo (Studio One: Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z)
+                if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                    actions.push(if i.modifiers.shift {
+                        UiAction::Redo
+                    } else {
+                        UiAction::Undo
+                    });
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                    actions.push(UiAction::Redo);
+                }
+                // E / W: zoom in / out where the user is working
+                let zoom = if i.modifiers.is_none() && i.key_pressed(egui::Key::E) {
+                    1.25
+                } else if i.modifiers.is_none() && i.key_pressed(egui::Key::W) {
+                    0.8
+                } else {
+                    1.0
+                };
+                if zoom != 1.0 {
+                    if self.editor.focused && self.lower == Some(LowerView::Editor) {
+                        self.editor.px_per_beat = (self.editor.px_per_beat * zoom).clamp(8.0, 600.0);
+                    } else {
+                        self.arrange.px_per_beat = (self.arrange.px_per_beat * zoom).clamp(1.5, 400.0);
+                    }
+                }
+                // Edit commands go to the area that was clicked last (arrange or editor)
+                let area = if self.editor.focused && self.lower == Some(LowerView::Editor) {
+                    Some(EditArea::Editor)
+                } else if self.arrange.focused {
+                    Some(EditArea::Arrange)
+                } else {
+                    None
+                };
+                if let Some(area) = area {
+                    let mut cmds = Vec::new();
+                    for ev in &i.events {
+                        match ev {
+                            egui::Event::Copy => cmds.push(EditCmd::Copy),
+                            egui::Event::Cut => cmds.push(EditCmd::Cut),
+                            egui::Event::Paste(_) => cmds.push(EditCmd::Paste),
+                            _ => {}
+                        }
+                    }
+                    if i.modifiers.command && i.key_pressed(egui::Key::V) && !cmds.contains(&EditCmd::Paste) {
+                        cmds.push(EditCmd::Paste);
+                    }
+                    if i.modifiers.command && i.key_pressed(egui::Key::D) {
+                        cmds.push(EditCmd::Duplicate);
+                    }
+                    if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                        cmds.push(EditCmd::SelectAll);
+                    }
+                    if i.modifiers.alt && i.key_pressed(egui::Key::X) {
+                        cmds.push(EditCmd::Split);
+                    }
+                    if i.modifiers.is_none()
+                        && (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+                    {
+                        cmds.push(EditCmd::Delete);
+                    }
+                    for cmd in cmds {
+                        actions.push(UiAction::Edit(cmd, Some(area)));
+                    }
+                }
+            }
         });
+        if self.editor.focused {
+            self.last_area = EditArea::Editor;
+        } else if self.arrange.focused {
+            self.last_area = EditArea::Arrange;
+        }
 
         let was_settings_open = self.show_settings;
 
@@ -983,6 +1389,8 @@ impl eframe::App for LightningDawApp {
                     &mut self.console_narrow,
                     &mut self.show_settings,
                     &mut self.lower,
+                    !self.undo_stack.is_empty() || self.history_dirty,
+                    !self.redo_stack.is_empty(),
                     &mut actions,
                 );
             });
@@ -1143,6 +1551,7 @@ impl eframe::App for LightningDawApp {
                         dragging_plugin: &mut self.dragging_plugin,
                         file_hover,
                         allow_drop,
+                        recording_from: self.recorder.as_ref().map(|r| r.start),
                     },
                     &mut actions,
                 );
@@ -1218,10 +1627,31 @@ impl eframe::App for LightningDawApp {
 
         let had_actions = !actions.is_empty();
         self.handle_actions(actions);
+        self.poll_recording();
+        if let Some(text) = self.pending_copy_text.take() {
+            ctx.copy_text(text);
+        }
         let ui_active = had_actions
             || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || !i.events.is_empty());
         if ui_active {
             self.engine.sync_session(&self.session);
+        }
+        let may_have_edited = had_actions
+            || ctx.input(|i| {
+                i.pointer.any_released()
+                    || i.events.iter().any(|e| {
+                        !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_))
+                    })
+            });
+        if may_have_edited {
+            self.history_dirty = true;
+        }
+        // One undo step per finished gesture (not while dragging or typing)
+        if self.history_dirty
+            && !ctx.input(|i| i.pointer.any_down())
+            && !ctx.wants_keyboard_input()
+        {
+            self.commit_history();
         }
 
         // Lock-free poll for closed VST3 editor windows

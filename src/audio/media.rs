@@ -165,6 +165,39 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioData, String> {
     Ok(AudioData::from_channels(sample_rate, left, right))
 }
 
+/// Writes 32-bit float stereo WAV.
+pub fn write_wav_f32(
+    path: &Path,
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let frames = left.len().min(right.len()) as u32;
+    let data_len = frames * 8;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 8).to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames as usize {
+        out.extend_from_slice(&left[i].to_le_bytes());
+        out.extend_from_slice(&right[i].to_le_bytes());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::File::create(path)?.write_all(&out)
+}
+
 /// Decoded files shared by the arrangement view and the audio engine.
 #[derive(Default)]
 pub struct AudioPool {
@@ -177,6 +210,13 @@ impl AudioPool {
             .entry(path.to_path_buf())
             .or_insert_with(|| decode_audio_file(path).map(Arc::new))
             .clone()
+    }
+
+    /// Registers audio that is already in memory (a fresh recording).
+    pub fn insert(&mut self, path: PathBuf, data: AudioData) -> Arc<AudioData> {
+        let data = Arc::new(data);
+        self.entries.insert(path, Ok(Arc::clone(&data)));
+        data
     }
 
     pub fn get(&self, path: &Path) -> Option<Arc<AudioData>> {
@@ -223,6 +263,18 @@ mod tests {
         assert_eq!(data.frames(), frames as usize);
         assert!((data.left[10] - 3000.0 / 32768.0).abs() < 1e-4);
         assert!((data.right[10] + 3000.0 / 32768.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn float_wav_roundtrip() {
+        let path = std::env::temp_dir().join(format!("ldaw_rec_{}.wav", std::process::id()));
+        write_wav_f32(&path, 48_000, &[0.25, -0.5, 0.75], &[0.1, 0.2, 0.3]).unwrap();
+        let data = decode_audio_file(&path);
+        let _ = std::fs::remove_file(&path);
+        let data = data.expect("decode");
+        assert_eq!(data.sample_rate, 48_000);
+        assert_eq!(data.left, vec![0.25, -0.5, 0.75]);
+        assert_eq!(data.right, vec![0.1, 0.2, 0.3]);
     }
 
     #[test]

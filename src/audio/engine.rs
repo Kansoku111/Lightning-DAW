@@ -348,9 +348,25 @@ impl Metro {
     }
 }
 
+/// Material captured while recording; `beat` is the song position of the block start.
+pub enum RecMsg {
+    Midi {
+        track: TrackId,
+        beat: f64,
+        event: MidiEvent,
+    },
+    Audio {
+        track: TrackId,
+        beat: f64,
+        /// Interleaved stereo
+        samples: Vec<f32>,
+    },
+}
+
 /// Play state shared between the UI and the audio thread. Positions are in beats.
 struct TransportShared {
     playing: AtomicBool,
+    recording: AtomicBool,
     pos_bits: AtomicU64,
     locate_bits: AtomicU64,
 }
@@ -387,6 +403,8 @@ pub struct AudioEngine {
     transport: Arc<TransportShared>,
     preview_tx: Sender<(TrackId, MidiEvent)>,
     preview_rx: Receiver<(TrackId, MidiEvent)>,
+    rec_tx: Sender<RecMsg>,
+    rec_rx: Receiver<RecMsg>,
     snapshot_version: Arc<AtomicU64>,
     pub plugins: PluginRegistry,
     plugins_version: Arc<AtomicU64>,
@@ -406,6 +424,7 @@ impl AudioEngine {
         let (midi_tx, midi_rx) = bounded(512);
         let (retired_tx, retired_rx) = bounded(16);
         let (preview_tx, preview_rx) = bounded(64);
+        let (rec_tx, rec_rx) = bounded(8192);
         let mut audio_pool = AudioPool::default();
         let first = MixerSnapshot::from_session(initial_session, &mut audio_pool);
         Self {
@@ -417,11 +436,14 @@ impl AudioEngine {
             audio_pool,
             transport: Arc::new(TransportShared {
                 playing: AtomicBool::new(false),
+                recording: AtomicBool::new(false),
                 pos_bits: AtomicU64::new(0.0_f64.to_bits()),
                 locate_bits: AtomicU64::new(NO_LOCATE),
             }),
             preview_tx,
             preview_rx,
+            rec_tx,
+            rec_rx,
             snapshot_version: Arc::new(AtomicU64::new(1)),
             plugins: Arc::new(Mutex::new(HashMap::new())),
             plugins_version: Arc::new(AtomicU64::new(1)),
@@ -474,6 +496,7 @@ impl AudioEngine {
 
     /// Stop; a second stop returns to the start of the song.
     pub fn transport_stop(&self) {
+        self.transport.recording.store(false, Ordering::Release);
         if !self.transport.playing.swap(false, Ordering::AcqRel) {
             self.transport_locate(0.0);
         }
@@ -481,10 +504,24 @@ impl AudioEngine {
 
     pub fn transport_toggle(&self) {
         if self.transport_playing() {
+            self.transport.recording.store(false, Ordering::Release);
             self.transport.playing.store(false, Ordering::Release);
         } else {
             self.transport_play();
         }
+    }
+
+    pub fn transport_recording(&self) -> bool {
+        self.transport.recording.load(Ordering::Relaxed)
+    }
+
+    pub fn set_recording(&self, on: bool) {
+        self.transport.recording.store(on, Ordering::Release);
+    }
+
+    /// Input captured since the last call (armed tracks while recording).
+    pub fn drain_recorded(&self) -> Vec<RecMsg> {
+        self.rec_rx.try_iter().collect()
     }
 
     pub fn transport_locate(&self, beats: f64) {
@@ -639,6 +676,7 @@ impl AudioEngine {
         let preview_rx = self.preview_rx.clone();
         let transport = Arc::clone(&self.transport);
         let retired_tx = self.retired_tx.clone();
+        let rec_tx = self.rec_tx.clone();
 
         // Version-gated cached snapshot & plugin map: ZERO lock/clone overhead on steady-state blocks
         let mut cached_snap: Arc<MixerSnapshot> = snapshot_ref.lock().clone();
@@ -719,13 +757,16 @@ impl AudioEngine {
                 flush_notes = true;
             }
             let playing = transport.playing.load(Ordering::Acquire);
+            let recording = playing && transport.recording.load(Ordering::Acquire);
             if was_playing && !playing {
                 flush_notes = true;
             }
             was_playing = playing;
             let block_pos = f64::from_bits(transport.pos_bits.load(Ordering::Acquire));
             let (seg_count, next_pos) = if playing {
-                plan_segments(block_pos, frames, samples_per_beat, snap.loop_range, &mut segs)
+                // Recording runs straight through (no loop takes)
+                let loop_range = if recording { None } else { snap.loop_range };
+                plan_segments(block_pos, frames, samples_per_beat, loop_range, &mut segs)
             } else {
                 (0, block_pos)
             };
@@ -767,25 +808,44 @@ impl AudioEngine {
                 work_l.fill(0.0);
                 work_r.fill(0.0);
 
-                if tr.kind == TrackKind::Audio && tr.monitor {
+                let record_input = recording && tr.arm && tr.kind == TrackKind::Audio;
+                if tr.kind == TrackKind::Audio && (tr.monitor || record_input) {
                     let avail_frames = input_carry.len() / 2;
                     let n = frames.min(avail_frames);
                     match tr.input {
                         AudioInputRoute::StereoPair(_) => {
                             for i in 0..n {
-                                work_l[i] = input_carry[i * 2] * tr.input_gain;
-                                work_r[i] = input_carry[i * 2 + 1] * tr.input_gain;
+                                work_l[i] = input_carry[i * 2];
+                                work_r[i] = input_carry[i * 2 + 1];
                             }
                         }
                         AudioInputRoute::Mono(ch) => {
                             let ch_off = ch % 2;
                             for i in 0..n {
-                                let s = input_carry[i * 2 + ch_off] * tr.input_gain;
+                                let s = input_carry[i * 2 + ch_off];
                                 work_l[i] = s;
                                 work_r[i] = s;
                             }
                         }
                         AudioInputRoute::None => {}
+                    }
+                    if record_input {
+                        // Raw input (before the channel gain), like a recorder
+                        let mut take = Vec::with_capacity(frames * 2);
+                        for i in 0..frames {
+                            take.push(work_l[i]);
+                            take.push(work_r[i]);
+                        }
+                        let _ = rec_tx.try_send(RecMsg::Audio {
+                            track: tr.id,
+                            beat: block_pos,
+                            samples: take,
+                        });
+                    }
+                    let g = if tr.monitor { tr.input_gain } else { 0.0 };
+                    for i in 0..frames {
+                        work_l[i] *= g;
+                        work_r[i] *= g;
                     }
                 }
 
@@ -815,9 +875,17 @@ impl AudioEngine {
                     }
                 }
                 if send_midi {
+                    let record_midi = recording && tr.arm;
                     for &ev in &midi_batch {
                         if tr.midi_channel.map(|ch| ch == ev.channel()).unwrap_or(true) {
                             filtered_midi.push((0, ev));
+                            if record_midi {
+                                let _ = rec_tx.try_send(RecMsg::Midi {
+                                    track: tr.id,
+                                    beat: block_pos,
+                                    event: ev,
+                                });
+                            }
                         }
                     }
                 }

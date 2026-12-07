@@ -18,6 +18,52 @@ pub enum LowerView {
     Editor,
 }
 
+/// Where Cut / Copy / Paste / Delete go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditArea {
+    Arrange,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditCmd {
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
+    SelectAll,
+    Split,
+}
+
+/// Track color swatches (shared by the console, arrange and inspector menus).
+/// Returns true when a color was picked.
+pub fn track_color_swatches(ui: &mut Ui, color: &mut [u8; 3]) -> bool {
+    let mut picked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.set_max_width(126.0);
+        ui.spacing_mut().item_spacing = egui::Vec2::new(3.0, 3.0);
+        for swatch in crate::theme::S1_TRACK_PALETTE {
+            let c = egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+            let (r, resp) = ui.allocate_exact_size(egui::Vec2::new(18.0, 18.0), egui::Sense::click());
+            ui.painter().rect_filled(r, egui::CornerRadius::same(2), c);
+            if *color == swatch {
+                ui.painter().rect_stroke(
+                    r,
+                    egui::CornerRadius::same(2),
+                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if resp.clicked() {
+                *color = swatch;
+                picked = true;
+            }
+        }
+    });
+    picked
+}
+
 /// Song position as bars.beats.16ths (1-based).
 pub fn format_bbt(beats: f64) -> String {
     let b = beats.max(0.0);
@@ -121,6 +167,11 @@ pub enum UiAction {
     DuplicateClip(ClipId),
     ToggleClipMute(ClipId),
     Locate(f64),
+    Undo,
+    Redo,
+    /// None = the area that was used last
+    Edit(EditCmd, Option<EditArea>),
+    ToggleRecord,
 }
 
 pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
