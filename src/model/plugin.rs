@@ -4,8 +4,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginCategory {
     Instrument,
+    /// Older plugin caches had a SYNCROOM category; it is an effect.
+    #[serde(alias = "Syncroom")]
     Effect,
-    Syncroom,
     Unknown,
 }
 
@@ -25,9 +26,9 @@ pub struct PluginDescriptor {
 }
 
 impl PluginDescriptor {
+    /// SYNCROOM can only run once per process, so it is loaded with care.
     pub fn is_syncroom(&self) -> bool {
-        self.category == PluginCategory::Syncroom
-            || self.name.to_ascii_lowercase().contains("syncroom")
+        self.name.to_ascii_lowercase().contains("syncroom")
             || self
                 .path
                 .to_string_lossy()

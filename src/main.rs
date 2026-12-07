@@ -71,7 +71,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Lightning DAW — Studio One Inspired Lightweight SYNCROOM Host")
+            .with_title("Lightning DAW")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([1024.0, 620.0]),
         ..Default::default()

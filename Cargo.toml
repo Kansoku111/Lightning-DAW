@@ -2,7 +2,7 @@
 name = "lightning_daw"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-lightweight Rust DAW tailored for SYNCROOM & VST3 live sessions with Studio One inspired UX"
+description = "Lightweight Rust VST3 DAW with a Studio One inspired UX"
 
 [dependencies]
 eframe = "0.31"

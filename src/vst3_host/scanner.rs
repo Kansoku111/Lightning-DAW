@@ -31,10 +31,9 @@ pub fn scan_vst3_paths(roots: &[PathBuf]) -> Vec<PluginDescriptor> {
         }
     }
 
-    // Sort: SYNCROOM first, then Instruments, then Effects, alphabetically within each
+    // Sort: Instruments, then Effects, alphabetically within each
     results.sort_by(|a, b| {
         let rank = |c: PluginCategory| match c {
-            PluginCategory::Syncroom => 0,
             PluginCategory::Instrument => 1,
             PluginCategory::Effect => 2,
             PluginCategory::Unknown => 3,
@@ -107,12 +106,7 @@ fn cstr_from_i8_array(buf: &[i8]) -> String {
     }
 }
 
-fn classify_plugin(name: &str, path: &Path, subcats: &str) -> PluginCategory {
-    let lower_name = name.to_ascii_lowercase();
-    let lower_path = path.to_string_lossy().to_ascii_lowercase();
-    if lower_name.contains("syncroom") || lower_path.contains("syncroom") {
-        return PluginCategory::Syncroom;
-    }
+fn classify_plugin(subcats: &str) -> PluginCategory {
     let lower_sub = subcats.to_ascii_lowercase();
     if lower_sub.contains("instrument") || lower_sub.contains("synth") || lower_sub.contains("sampler") {
         PluginCategory::Instrument
@@ -160,7 +154,7 @@ fn inspect_vst3_binary(bundle: &Path, binary: &Path) -> Result<Vec<PluginDescrip
                                 } else {
                                     item_vendor
                                 };
-                                let category = classify_plugin(&name, bundle, &subcats);
+                                let category = classify_plugin(&subcats);
                                 descs.push(PluginDescriptor {
                                     name,
                                     vendor: final_vendor,
@@ -180,7 +174,7 @@ fn inspect_vst3_binary(bundle: &Path, binary: &Path) -> Result<Vec<PluginDescrip
                         let cat_str = cstr_from_i8_array(&info.category);
                         if cat_str == "Audio Module Class" {
                             let name = cstr_from_i8_array(&info.name);
-                            let category = classify_plugin(&name, bundle, "");
+                            let category = classify_plugin("");
                             descs.push(PluginDescriptor {
                                 name,
                                 vendor: vendor.clone(),

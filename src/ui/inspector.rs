@@ -218,11 +218,7 @@ pub fn draw_inspector(
                 });
                 let len = track.inserts.len();
                 for (idx, ins) in track.inserts.iter().enumerate() {
-                    let accent = if ins.plugin.is_syncroom() {
-                        S1Colors::SYNCROOM_GREEN
-                    } else {
-                        S1Colors::ACCENT_BLUE
-                    };
+                    let accent = S1Colors::ACCENT_BLUE;
                     let slot = s1_insert_slot(
                         ui,
                         &ins.plugin.name,

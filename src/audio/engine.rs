@@ -38,6 +38,8 @@ struct TrackRuntime {
     pan: f32,
     mute: bool,
     solo: bool,
+    /// FX channel reached by a soloed track: stays audible during solo
+    solo_fed: bool,
     monitor: bool,
     arm: bool,
     inserts: Vec<(InsertId, bool)>,
@@ -70,6 +72,8 @@ struct MixerSnapshot {
     any_solo: bool,
     loop_range: Option<(f64, f64)>,
     tracks: Vec<TrackRuntime>,
+    /// Indices into `tracks` of the FX channels, sources before targets
+    bus_order: Vec<usize>,
     master: TrackRuntime,
 }
 
@@ -116,6 +120,12 @@ fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<R
 impl MixerSnapshot {
     fn from_session(s: &Session, pool: &mut AudioPool) -> Self {
         let any_solo = s.tracks.iter().any(|t| t.solo);
+        let solo_fed = s.solo_fed_buses();
+        let bus_order = s
+            .bus_mix_order()
+            .iter()
+            .filter_map(|id| s.tracks.iter().position(|t| t.id == *id))
+            .collect();
         let mut map_track = |t: &crate::model::session::Track| {
             let (audio_clips, notes) = timeline_of(t, pool);
             TrackRuntime {
@@ -130,6 +140,7 @@ impl MixerSnapshot {
                 pan: t.pan,
                 mute: t.mute,
                 solo: t.solo,
+                solo_fed: solo_fed.contains(&t.id),
                 monitor: t.monitor,
                 arm: t.arm,
                 inserts: t.inserts.iter().map(|i| (i.id, i.enabled)).collect(),
@@ -158,6 +169,7 @@ impl MixerSnapshot {
             loop_range: (s.loop_enabled && s.loop_end - s.loop_start >= 0.25)
                 .then_some((s.loop_start.max(0.0), s.loop_end)),
             tracks: s.tracks.iter().map(&mut map_track).collect(),
+            bus_order,
             master: map_track(&s.master),
         }
     }
@@ -992,7 +1004,7 @@ impl AudioEngine {
             frame_meters.clear();
 
             for tr in &snap.tracks {
-                if matches!(tr.kind, TrackKind::FxBus | TrackKind::SyncroomBus) {
+                if tr.kind == TrackKind::FxBus {
                     let entry = bus_bufs
                         .entry(tr.id)
                         .or_insert_with(|| (vec![0.0; frames], vec![0.0; frames]));
@@ -1005,10 +1017,7 @@ impl AudioEngine {
 
             // Pass 1: Audio & Instrument tracks
             for tr in &snap.tracks {
-                if matches!(
-                    tr.kind,
-                    TrackKind::FxBus | TrackKind::SyncroomBus | TrackKind::Master
-                ) {
+                if matches!(tr.kind, TrackKind::FxBus | TrackKind::Master) {
                     continue;
                 }
                 work_l.fill(0.0);
@@ -1221,13 +1230,9 @@ impl AudioEngine {
                 input_carry.drain(0..consumed);
             }
 
-            // Pass 2A (FxBus) then Pass 2B (SyncroomBus) so FX Reverb can route into SYNCROOM Bus!
-            // SyncroomBus is Solo-Safe so soloing your own track never mutes remote session partners.
-            for bus_stage in [TrackKind::FxBus, TrackKind::SyncroomBus] {
-                for tr in &snap.tracks {
-                    if tr.kind != bus_stage {
-                        continue;
-                    }
+            // Pass 2: FX channels, each after the channels that feed it
+            {
+                for tr in snap.bus_order.iter().map(|&i| &snap.tracks[i]) {
                     if let Some((bl, br)) = bus_bufs.get(&tr.id) {
                         work_l[..frames].copy_from_slice(&bl[..frames]);
                         work_r[..frames].copy_from_slice(&br[..frames]);
@@ -1254,8 +1259,7 @@ impl AudioEngine {
                         }
                     }
 
-                    let solo_safe = tr.kind == TrackKind::SyncroomBus;
-                    let audible = !tr.mute && (solo_safe || !snap.any_solo || tr.solo);
+                    let audible = !tr.mute && (!snap.any_solo || tr.solo || tr.solo_fed);
                     let (pl, pr) = pan_gains(tr.pan);
                     let gain_l = if audible { tr.volume * pl } else { 0.0 };
                     let gain_r = if audible { tr.volume * pr } else { 0.0 };

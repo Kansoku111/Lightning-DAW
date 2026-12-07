@@ -81,13 +81,8 @@ impl LightningDawApp {
         apply_studio_one_theme(&cc.egui_ctx);
 
         let plugin_cache = PluginCache::load_from_disk();
-        let syncroom_plugin = plugin_cache
-            .plugins
-            .iter()
-            .find(|p| p.is_syncroom())
-            .cloned();
 
-        let mut session = Session::new_syncroom_template(syncroom_plugin);
+        let mut session = Session::new_song();
         let mut engine = AudioEngine::new(&session);
         let devices = AudioEngine::list_devices();
         let midi_ports = MidiManager::list_input_ports();
@@ -136,7 +131,7 @@ impl LightningDawApp {
             ui_only,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            committed: Session::new_syncroom_template(None),
+            committed: Session::new_song(),
             committed_json: String::new(),
             history_dirty: false,
             last_area: EditArea::Arrange,
@@ -476,7 +471,7 @@ impl LightningDawApp {
         self.capture_all_plugin_states();
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Lightning Session", &["ldaw"])
-            .set_file_name("session.ldaw")
+            .set_file_name(format!("{}.ldaw", self.session.display_name()))
             .save_file()
         {
             match self.session.save_to_file(path) {
@@ -855,16 +850,11 @@ impl LightningDawApp {
                         TrackKind::Audio => "Audio",
                         TrackKind::Instrument => "Inst",
                         TrackKind::FxBus => "FX Bus",
-                        TrackKind::SyncroomBus => "SYNCROOM",
                         TrackKind::Master => "Main",
                     };
                     let mut n = 1usize;
                     let default_name = loop {
-                        let cand = if kind == TrackKind::SyncroomBus && n == 1 {
-                            prefix.to_string()
-                        } else {
-                            format!("{} {}", prefix, n)
-                        };
+                        let cand = format!("{} {}", prefix, n);
                         if !self.session.tracks.iter().any(|t| t.name == cand) {
                             break cand;
                         }
@@ -901,9 +891,7 @@ impl LightningDawApp {
                     let _ = self.insert_plugin_on_track(track_id, plugin);
                 }
                 UiAction::InsertPluginOnNewTrack(plugin) => {
-                    let kind = if plugin.is_syncroom() {
-                        TrackKind::SyncroomBus
-                    } else if plugin.category == PluginCategory::Instrument {
+                    let kind = if plugin.category == PluginCategory::Instrument {
                         TrackKind::Instrument
                     } else {
                         TrackKind::FxBus
@@ -978,66 +966,12 @@ impl LightningDawApp {
                         }
                     }
                 }
-                UiAction::QuickSyncroomBridge => {
-                    let existing = self
-                        .session
-                        .tracks
-                        .iter()
-                        .chain(std::iter::once(&self.session.master))
-                        .find_map(|tr| {
-                            tr.inserts
-                                .iter()
-                                .find(|i| i.plugin.is_syncroom())
-                                .map(|i| (tr.id, i.id))
-                        });
-
-                    if let Some((tid, iid)) = existing {
-                        self.selected_track_id = tid;
-                        self.open_plugin_editor(tid, iid);
-                    } else if let Some(sr_desc) = self
-                        .plugin_cache
-                        .plugins
-                        .iter()
-                        .find(|p| p.is_syncroom())
-                        .cloned()
-                    {
-                        let sr_bus_id = if let Some(tr) = self
-                            .session
-                            .tracks
-                            .iter()
-                            .find(|t| t.kind == TrackKind::SyncroomBus)
-                        {
-                            tr.id
-                        } else {
-                            let tr = self
-                                .session
-                                .create_track("SYNCROOM", TrackKind::SyncroomBus);
-                            let id = tr.id;
-                            self.session.tracks.push(tr);
-                            id
-                        };
-                        self.selected_track_id = sr_bus_id;
-                        if let Some(iid) = self.insert_plugin_on_track(sr_bus_id, sr_desc) {
-                            self.open_plugin_editor(sr_bus_id, iid);
-                        }
-                    } else {
-                        self.status_message =
-                            "SYNCROOM VST3 が未検出です。「VST3 スキャン」を実行してください。"
-                                .to_string();
-                    }
-                }
-                UiAction::NewSyncroomTemplate => {
+                UiAction::NewSong => {
                     if self.song_switch_blocked() {
                         continue;
                     }
                     let keep_audio_cfg = self.session.audio_config.clone();
-                    let sr = self
-                        .plugin_cache
-                        .plugins
-                        .iter()
-                        .find(|p| p.is_syncroom())
-                        .cloned();
-                    self.session = Session::new_syncroom_template(sr);
+                    self.session = Session::new_song();
                     self.session.audio_config = keep_audio_cfg;
                     self.engine.sync_session(&self.session);
                     self.retire_all_plugins();
@@ -1050,7 +984,7 @@ impl LightningDawApp {
                     self.engine.transport_stop();
                     self.engine.transport_locate(0.0);
                     self.reset_history();
-                    self.status_message = "SYNCROOM テンプレートを作成しました".to_string();
+                    self.status_message = "新規ソング".to_string();
                 }
                 UiAction::SaveSession => {
                     self.capture_all_plugin_states();
@@ -1292,15 +1226,10 @@ impl eframe::App for LightningDawApp {
             match rx.try_recv() {
                 Ok(found) => {
                     let count = found.len();
-                    let has_sr = found.iter().any(|p| p.is_syncroom());
                     self.plugin_cache.plugins = found;
                     self.plugin_cache.save_to_disk();
                     self.scan_rx = None;
-                    self.status_message = if has_sr {
-                        format!("VST3 スキャン完了: {} 個検出 (SYNCROOM 検出済み!)", count)
-                    } else {
-                        format!("VST3 スキャン完了: {} 個検出", count)
-                    };
+                    self.status_message = format!("VST3 スキャン完了: {} 個検出", count);
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.scan_rx = None;

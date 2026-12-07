@@ -1,5 +1,6 @@
 use crate::model::plugin::PluginDescriptor;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub type TrackId = u64;
@@ -88,8 +89,9 @@ impl Clip {
 pub enum TrackKind {
     Audio,
     Instrument,
+    /// Older sessions had a dedicated SYNCROOM bus; it loads as an FX channel.
+    #[serde(alias = "SyncroomBus")]
     FxBus,
-    SyncroomBus,
     Master,
 }
 
@@ -99,7 +101,6 @@ impl TrackKind {
             TrackKind::Audio => [61, 174, 233],      // Studio One blue
             TrackKind::Instrument => [155, 114, 224], // Purple
             TrackKind::FxBus => [56, 200, 214],      // Cyan
-            TrackKind::SyncroomBus => [46, 204, 134], // SYNCROOM green
             TrackKind::Master => [235, 190, 52],     // Gold/Master
         }
     }
@@ -201,7 +202,9 @@ impl Track {
             pan: 0.0,
             mute: false,
             solo: false,
-            monitor: is_audio || is_inst,
+            // Like Studio One: audio inputs are not monitored until asked,
+            // instrument tracks play what you play.
+            monitor: is_inst,
             arm: is_inst,
             inserts: Vec::new(),
             sends: Vec::new(),
@@ -255,9 +258,10 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new_syncroom_template(syncroom_plugin: Option<PluginDescriptor>) -> Self {
-        let mut session = Self {
-            name: "SYNCROOM Session".to_string(),
+    /// Empty song, like Studio One's "Empty Song".
+    pub fn new_song() -> Self {
+        Self {
+            name: "Untitled".to_string(),
             bpm: 120.0,
             metronome_enabled: false,
             metronome_volume_db: -12.0,
@@ -271,53 +275,16 @@ impl Session {
             loop_start: 0.0,
             loop_end: default_loop_end(),
             file_path: None,
-        };
-
-        // 4. SYNCROOM Bridge Bus (created first so Audio/Inst tracks can send to it by default)
-        let mut sr_tr = session.create_track("SYNCROOM", TrackKind::SyncroomBus);
-        let sr_id = sr_tr.id;
-        if let Some(sr_plugin) = syncroom_plugin {
-            let ins_id = session.alloc_insert_id();
-            sr_tr.inserts.push(InsertSlot {
-                id: ins_id,
-                plugin: sr_plugin,
-                enabled: true,
-                state_hex: None,
-            });
         }
+    }
 
-        // 1. Guitar / Audio In track (pre-routed send to SYNCROOM)
-        let mut audio_tr = session.create_track("Guitar / Mic", TrackKind::Audio);
-        audio_tr.input = AudioInputRoute::Mono(0);
-        audio_tr.monitor = true;
-        audio_tr.sends.push(SendSlot {
-            target_bus_id: sr_id,
-            level_db: 0.0,
-            enabled: true,
-            pre_fader: false,
-        });
-        session.tracks.push(audio_tr);
-
-        // 2. Instrument track (Keys / Synth, pre-routed send to SYNCROOM)
-        let mut inst_tr = session.create_track("Keys / VSTi", TrackKind::Instrument);
-        inst_tr.midi_input_enabled = true;
-        inst_tr.arm = true;
-        inst_tr.monitor = true;
-        inst_tr.sends.push(SendSlot {
-            target_bus_id: sr_id,
-            level_db: 0.0,
-            enabled: true,
-            pre_fader: false,
-        });
-        session.tracks.push(inst_tr);
-
-        // 3. Reverb FX Bus
-        let fx_tr = session.create_track("FX Reverb", TrackKind::FxBus);
-        session.tracks.push(fx_tr);
-
-        session.tracks.push(sr_tr);
-
-        session
+    /// Title shown for the song: the file name once saved.
+    pub fn display_name(&self) -> String {
+        self.file_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.name.clone())
     }
 
     pub fn create_track(&mut self, name: impl Into<String>, kind: TrackKind) -> Track {
@@ -393,16 +360,64 @@ impl Session {
     pub fn buses(&self) -> Vec<(TrackId, String, TrackKind)> {
         self.tracks
             .iter()
-            .filter(|t| matches!(t.kind, TrackKind::FxBus | TrackKind::SyncroomBus))
+            .filter(|t| t.kind == TrackKind::FxBus)
             .map(|t| (t.id, t.name.clone(), t.kind))
             .collect()
     }
 
-    pub fn has_syncroom_loaded(&self) -> bool {
-        self.tracks
+    /// FX channels in mixing order: each one after the FX channels that feed it.
+    pub fn bus_mix_order(&self) -> Vec<TrackId> {
+        let buses: Vec<&Track> = self
+            .tracks
             .iter()
-            .chain(std::iter::once(&self.master))
-            .any(|t| t.inserts.iter().any(|ins| ins.plugin.is_syncroom()))
+            .filter(|t| t.kind == TrackKind::FxBus)
+            .collect();
+        let feeds = |from: &Track, to: TrackId| {
+            from.id != to && from.output == TrackOutputRoute::Bus(to)
+        };
+        let mut order: Vec<TrackId> = Vec::with_capacity(buses.len());
+        while order.len() < buses.len() {
+            let ready = buses.iter().find(|b| {
+                !order.contains(&b.id)
+                    && !buses
+                        .iter()
+                        .any(|src| !order.contains(&src.id) && feeds(src, b.id))
+            });
+            match ready {
+                Some(b) => order.push(b.id),
+                // Routing loop: keep the remaining channels in console order
+                None => order.extend(
+                    buses
+                        .iter()
+                        .map(|b| b.id)
+                        .filter(|id| !order.contains(id))
+                        .collect::<Vec<_>>(),
+                ),
+            }
+        }
+        order
+    }
+
+    /// FX channels that stay audible while tracks are soloed, because a
+    /// soloed track reaches them (send or output), like Studio One.
+    pub fn solo_fed_buses(&self) -> HashSet<TrackId> {
+        let mut fed = HashSet::new();
+        let mut stack: Vec<TrackId> = Vec::new();
+        for t in self.tracks.iter().filter(|t| t.solo) {
+            stack.extend(t.sends.iter().filter(|s| s.enabled).map(|s| s.target_bus_id));
+            if let TrackOutputRoute::Bus(b) = t.output {
+                stack.push(b);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if !fed.insert(id) {
+                continue;
+            }
+            if let Some(TrackOutputRoute::Bus(b)) = self.find_track(id).map(|t| t.output.clone()) {
+                stack.push(b);
+            }
+        }
+        fed
     }
 
     pub fn save_to_file(&mut self, path: PathBuf) -> Result<(), String> {
@@ -492,30 +507,19 @@ mod tests {
     }
 
     #[test]
-    fn syncroom_template_routes_tracks_to_syncroom_bus() {
-        let session = Session::new_syncroom_template(None);
-        let sr_bus = session
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::SyncroomBus)
-            .expect("SYNCROOM bus exists");
-        let audio = session
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::Audio)
-            .expect("Audio track exists");
-        let inst = session
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::Instrument)
-            .expect("Instrument track exists");
+    fn new_song_is_empty_and_roundtrips() {
+        let mut session = Session::new_song();
+        assert!(session.tracks.is_empty());
+        assert_eq!(session.display_name(), "Untitled");
 
-        assert!(audio.sends.iter().any(|s| s.target_bus_id == sr_bus.id));
-        assert!(inst.sends.iter().any(|s| s.target_bus_id == sr_bus.id));
+        let inst = session.create_track("Inst 1", TrackKind::Instrument);
+        let inst_id = inst.id;
+        session.tracks.push(inst);
+        let audio = session.create_track("Audio 1", TrackKind::Audio);
+        assert!(!audio.monitor);
+        session.tracks.push(audio);
 
         // JSON roundtrip check (with a part on the instrument track)
-        let inst_id = inst.id;
-        let mut session = session;
         let clip_id = session.alloc_clip_id();
         session.find_track_mut(inst_id).unwrap().clips.push(Clip {
             id: clip_id,
@@ -542,5 +546,58 @@ mod tests {
         // Sessions saved before clips existed still load
         let old = json.replace(",\"clips\":[]", "");
         assert!(serde_json::from_str::<Session>(&old).is_ok());
+
+        session.file_path = Some(PathBuf::from(r"C:\songs\My Song.ldaw"));
+        assert_eq!(session.display_name(), "My Song");
+    }
+
+    #[test]
+    fn old_syncroom_bus_loads_as_fx_channel() {
+        let mut session = Session::new_song();
+        let bus = session.create_track("SYNCROOM", TrackKind::FxBus);
+        session.tracks.push(bus);
+        let json = serde_json::to_string(&session)
+            .unwrap()
+            .replace("\"FxBus\"", "\"SyncroomBus\"");
+        assert!(json.contains("SyncroomBus"));
+        let restored: Session = serde_json::from_str(&json).expect("old session loads");
+        assert_eq!(restored.tracks[0].kind, TrackKind::FxBus);
+        assert_eq!(restored.buses().len(), 1);
+    }
+
+    #[test]
+    fn fx_channels_mix_after_their_sources_and_follow_solo() {
+        let mut session = Session::new_song();
+        // "Out" is listed first but is fed by "Verb": it must be mixed last
+        let out = session.create_track("Out", TrackKind::FxBus);
+        let out_id = out.id;
+        session.tracks.push(out);
+        let mut verb = session.create_track("Verb", TrackKind::FxBus);
+        verb.output = TrackOutputRoute::Bus(out_id);
+        let verb_id = verb.id;
+        session.tracks.push(verb);
+        let other = session.create_track("Other", TrackKind::FxBus);
+        let other_id = other.id;
+        session.tracks.push(other);
+        let mut vox = session.create_track("Vox", TrackKind::Audio);
+        vox.sends.push(SendSlot {
+            target_bus_id: verb_id,
+            level_db: 0.0,
+            enabled: true,
+            pre_fader: false,
+        });
+        vox.solo = true;
+        session.tracks.push(vox);
+
+        assert_eq!(session.bus_mix_order(), vec![verb_id, out_id, other_id]);
+        let fed = session.solo_fed_buses();
+        assert!(fed.contains(&verb_id) && fed.contains(&out_id));
+        assert!(!fed.contains(&other_id));
+
+        // A routing loop still mixes every channel once
+        session.find_track_mut(out_id).unwrap().output = TrackOutputRoute::Bus(verb_id);
+        let mut order = session.bus_mix_order();
+        order.sort();
+        assert_eq!(order, vec![out_id, verb_id, other_id]);
     }
 }

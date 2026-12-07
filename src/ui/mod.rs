@@ -142,8 +142,7 @@ pub enum UiAction {
         track_id: TrackId,
         send_index: usize,
     },
-    QuickSyncroomBridge,
-    NewSyncroomTemplate,
+    NewSong,
     SaveSession,
     SaveSessionAs,
     OpenSession,
@@ -179,7 +178,6 @@ pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
         ("Audio トラック", TrackKind::Audio),
         ("Instrument トラック", TrackKind::Instrument),
         ("FX チャンネル", TrackKind::FxBus),
-        ("SYNCROOM バス", TrackKind::SyncroomBus),
     ] {
         if ui.button(label).clicked() {
             actions.push(UiAction::AddTrack(kind));

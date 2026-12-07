@@ -92,8 +92,7 @@ pub fn draw_browser(
                 || p.vendor.to_lowercase().contains(&needle)
         })
         .collect();
-    // SYNCROOM first, then alphabetical
-    list.sort_by_cached_key(|p| (!p.is_syncroom(), p.name.to_lowercase()));
+    list.sort_by_cached_key(|p| p.name.to_lowercase());
 
     let mut row = |ui: &mut Ui, plugin: &PluginDescriptor, show_vendor: bool| {
         plugin_row(
@@ -182,9 +181,7 @@ fn plugin_row(
         if resp.hovered() || resp.dragged() {
             p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
         }
-        let accent = if plugin.is_syncroom() {
-            S1Colors::SYNCROOM_GREEN
-        } else if plugin.category == PluginCategory::Instrument {
+        let accent = if plugin.category == PluginCategory::Instrument {
             S1Colors::INSTRUMENT_VIOLET
         } else {
             S1Colors::ACCENT_BLUE

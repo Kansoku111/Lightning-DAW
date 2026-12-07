@@ -1,7 +1,7 @@
 use crate::audio::AudioEngine;
 use crate::model::session::{Session, TrackId};
 use crate::theme::{
-    flat_widgets, s1_icon_button, s1_tab_button, s1_toggle_button, S1Colors, S1Icon,
+    flat_widgets, s1_icon_button, s1_tab_button, S1Colors, S1Icon,
 };
 use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, UiAction};
 use egui::{
@@ -35,7 +35,7 @@ pub fn draw_top_bar(
     ui.painter().text(
         bar.center(),
         Align2::CENTER_CENTER,
-        &session.name,
+        session.display_name(),
         FontId::proportional(12.0),
         S1Colors::TEXT_SECONDARY,
     );
@@ -61,7 +61,7 @@ pub fn draw_top_bar(
 
             ui.menu_button("File", |ui| {
                 if ui.button("新規").clicked() {
-                    actions.push(UiAction::NewSyncroomTemplate);
+                    actions.push(UiAction::NewSong);
                     ui.close_menu();
                 }
                 if ui.button("開く…").clicked() {
@@ -169,21 +169,6 @@ pub fn draw_top_bar(
                 }
             });
         });
-
-        ui.add_space(8.0);
-
-        let sr_active = session.has_syncroom_loaded();
-        if s1_toggle_button(
-            ui,
-            "SYNCROOM",
-            sr_active,
-            S1Colors::SYNCROOM_GREEN,
-            Vec2::new(78.0, 20.0),
-        )
-        .clicked()
-        {
-            actions.push(UiAction::QuickSyncroomBridge);
-        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             flat_widgets(ui);
@@ -333,7 +318,7 @@ pub fn draw_bottom_transport(
         if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT_BLUE, b).clicked() {
             engine.transport_stop();
         }
-        if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::SYNCROOM_GREEN, b)
+        if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::PLAY_GREEN, b)
             .on_hover_text("Space")
             .clicked()
         {
@@ -411,13 +396,6 @@ pub fn draw_bottom_transport(
                     .suffix(" dB"),
             );
         });
-
-        if s1_toggle_button(ui, "C4", false, S1Colors::ACCENT_BLUE, b)
-            .on_hover_text("テストノート")
-            .clicked()
-        {
-            actions.push(UiAction::SendTestMidiNote);
-        }
     }
     let measured = c.min_rect().width();
     ui.data_mut(|d| d.insert_temp(width_id, measured));

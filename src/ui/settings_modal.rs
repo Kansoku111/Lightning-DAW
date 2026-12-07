@@ -99,6 +99,9 @@ pub fn draw_settings_modal(
                             );
                         }
                     });
+                if ui.button("テスト (C4)").clicked() {
+                    actions.push(UiAction::SendTestMidiNote);
+                }
             });
 
             ui.add_space(8.0);

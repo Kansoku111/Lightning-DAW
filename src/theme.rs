@@ -32,7 +32,7 @@ impl S1Colors {
     pub const SOLO_YELLOW: Color32 = Color32::from_rgb(238, 196, 54);
     pub const MONITOR_BLUE: Color32 = Color32::from_rgb(72, 160, 228);
     pub const ARM_RED: Color32 = Color32::from_rgb(226, 52, 52);
-    pub const SYNCROOM_GREEN: Color32 = Color32::from_rgb(42, 190, 124);
+    pub const PLAY_GREEN: Color32 = Color32::from_rgb(42, 190, 124);
     pub const INSTRUMENT_VIOLET: Color32 = Color32::from_rgb(150, 112, 220);
 
     pub const METER_BLUE: Color32 = Color32::from_rgb(84, 172, 236);
