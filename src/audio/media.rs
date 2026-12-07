@@ -1,0 +1,237 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Frames summarised by one waveform peak entry.
+pub const PEAK_BLOCK: usize = 256;
+
+/// A fully decoded audio file (stereo, f32) plus a peak summary for drawing.
+pub struct AudioData {
+    pub sample_rate: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    /// (min, max) of the mono mix per PEAK_BLOCK frames
+    pub peaks: Vec<(f32, f32)>,
+}
+
+impl AudioData {
+    pub fn from_channels(sample_rate: u32, left: Vec<f32>, right: Vec<f32>) -> Self {
+        let peaks = left
+            .chunks(PEAK_BLOCK)
+            .zip(right.chunks(PEAK_BLOCK))
+            .map(|(l, r)| {
+                l.iter()
+                    .zip(r)
+                    .fold((0.0_f32, 0.0_f32), |(lo, hi), (a, b)| {
+                        let m = (a + b) * 0.5;
+                        (lo.min(m), hi.max(m))
+                    })
+            })
+            .collect();
+        Self {
+            sample_rate: sample_rate.max(1),
+            left,
+            right,
+            peaks,
+        }
+    }
+
+    pub fn frames(&self) -> usize {
+        self.left.len()
+    }
+
+    pub fn duration_sec(&self) -> f64 {
+        self.frames() as f64 / self.sample_rate as f64
+    }
+
+    /// Linear-interpolated stereo sample at a fractional frame position.
+    #[inline]
+    pub fn sample_at(&self, pos: f64) -> (f32, f32) {
+        if pos < 0.0 {
+            return (0.0, 0.0);
+        }
+        let i = pos as usize;
+        let n = self.left.len();
+        if i + 1 < n {
+            let t = (pos - i as f64) as f32;
+            (
+                self.left[i] + (self.left[i + 1] - self.left[i]) * t,
+                self.right[i] + (self.right[i + 1] - self.right[i]) * t,
+            )
+        } else if i < n {
+            (self.left[i], self.right[i])
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Min / max of the mono mix between two frame positions.
+    pub fn peak_range(&self, f0: f64, f1: f64) -> (f32, f32) {
+        let b0 = (f0.max(0.0) as usize) / PEAK_BLOCK;
+        let b1 = ((f1.max(0.0) as usize) / PEAK_BLOCK + 1).min(self.peaks.len());
+        if b0 >= b1 {
+            return (0.0, 0.0);
+        }
+        self.peaks[b0..b1]
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |(lo, hi), &(a, b)| {
+                (lo.min(a), hi.max(b))
+            })
+    }
+}
+
+pub const AUDIO_FILE_EXTENSIONS: [&str; 7] = ["wav", "mp3", "flac", "ogg", "m4a", "aac", "mp4"];
+
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_FILE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn decode_audio_file(path: &Path) -> Result<AudioData, String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::errors::Error as SymError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("未対応の形式: {}", e))?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| "音声トラックがありません".to_string())?;
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("未対応のコーデック: {}", e))?;
+
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut buf: Option<(u64, SampleBuffer<f32>)> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymError::ResetRequired) => break,
+            Err(e) => return Err(e.to_string()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                sample_rate = spec.rate;
+                let ch = spec.channels.count().max(1);
+                let cap = decoded.capacity() as u64;
+                if buf.as_ref().map(|(c, _)| *c < cap).unwrap_or(true) {
+                    buf = Some((cap, SampleBuffer::new(cap, spec)));
+                }
+                let (_, sb) = buf.as_mut().expect("sample buffer");
+                sb.copy_interleaved_ref(decoded);
+                for frame in sb.samples().chunks_exact(ch) {
+                    left.push(frame[0]);
+                    right.push(if ch > 1 { frame[1] } else { frame[0] });
+                }
+            }
+            Err(SymError::DecodeError(_)) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    if left.is_empty() || sample_rate == 0 {
+        return Err("音声データが空です".to_string());
+    }
+    Ok(AudioData::from_channels(sample_rate, left, right))
+}
+
+/// Decoded files shared by the arrangement view and the audio engine.
+#[derive(Default)]
+pub struct AudioPool {
+    entries: HashMap<PathBuf, Result<Arc<AudioData>, String>>,
+}
+
+impl AudioPool {
+    pub fn load(&mut self, path: &Path) -> Result<Arc<AudioData>, String> {
+        self.entries
+            .entry(path.to_path_buf())
+            .or_insert_with(|| decode_audio_file(path).map(Arc::new))
+            .clone()
+    }
+
+    pub fn get(&self, path: &Path) -> Option<Arc<AudioData>> {
+        self.entries
+            .get(path)
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_pcm_wav() {
+        // 16-bit stereo, 22050 Hz, 100 frames of a ramp
+        let frames = 100u32;
+        let mut bytes = Vec::new();
+        let data_len = frames * 4;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&22050u32.to_le_bytes());
+        bytes.extend_from_slice(&(22050u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let v = (i as i16) * 300;
+            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&(-v).to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("ldaw_test_{}.wav", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let data = decode_audio_file(&path);
+        let _ = std::fs::remove_file(&path);
+        let data = data.expect("decode");
+        assert_eq!(data.sample_rate, 22050);
+        assert_eq!(data.frames(), frames as usize);
+        assert!((data.left[10] - 3000.0 / 32768.0).abs() < 1e-4);
+        assert!((data.right[10] + 3000.0 / 32768.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn interpolation_and_peaks() {
+        let data = AudioData::from_channels(48_000, vec![0.0, 1.0, 0.0], vec![0.0, -1.0, 0.0]);
+        assert_eq!(data.sample_at(0.5), (0.5, -0.5));
+        assert_eq!(data.sample_at(5.0), (0.0, 0.0));
+        assert_eq!(data.peaks.len(), 1);
+        let (lo, hi) = data.peak_range(0.0, 3.0);
+        assert!(lo <= 0.0 && hi >= 0.0);
+    }
+}

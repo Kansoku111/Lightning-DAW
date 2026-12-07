@@ -1,12 +1,31 @@
 pub mod app;
+pub mod arrange;
 pub mod browser;
 pub mod console;
 pub mod inspector;
+pub mod piano_roll;
 pub mod settings_modal;
 pub mod top_bar;
 
 use crate::model::plugin::PluginDescriptor;
-use crate::model::session::{InsertId, TrackId, TrackKind};
+use crate::model::session::{ClipId, InsertId, TrackId, TrackKind, BEATS_PER_BAR};
+use std::path::PathBuf;
+
+/// What the lower zone shows: the console (F3) or the editor (F2), like Studio One.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LowerView {
+    Console,
+    Editor,
+}
+
+/// Song position as bars.beats.16ths (1-based).
+pub fn format_bbt(beats: f64) -> String {
+    let b = beats.max(0.0);
+    let bar = (b / BEATS_PER_BAR).floor() as i64 + 1;
+    let beat = (b % BEATS_PER_BAR).floor() as i64 + 1;
+    let six = ((b.fract()) * 4.0).floor() as i64 + 1;
+    format!("{}.{}.{}", bar, beat, six)
+}
 use crate::theme::{flat_widgets, S1Colors};
 use egui::{RichText, Ui};
 
@@ -86,6 +105,22 @@ pub enum UiAction {
     ToggleAudioEngine,
     ApplyAudioMidiSettings,
     SendTestMidiNote,
+    /// File dialog, then audio events on the selected audio track (or new tracks)
+    ImportAudioDialog,
+    ImportAudioFiles {
+        paths: Vec<PathBuf>,
+        track_id: Option<TrackId>,
+        beat: f64,
+    },
+    CreateMidiClip {
+        track_id: TrackId,
+        beat: f64,
+    },
+    OpenClipEditor(ClipId),
+    DeleteClip(ClipId),
+    DuplicateClip(ClipId),
+    ToggleClipMute(ClipId),
+    Locate(f64),
 }
 
 pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {

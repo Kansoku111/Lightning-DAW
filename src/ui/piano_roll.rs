@@ -1,0 +1,736 @@
+use crate::audio::AudioEngine;
+use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
+use crate::theme::{mix_color, s1_toggle_button, S1Colors};
+use crate::ui::arrange::paint_ruler_numbers;
+use crate::ui::UiAction;
+use egui::{
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+const TOOLBAR_H: f32 = 26.0;
+const RULER_H: f32 = 18.0;
+const KEYS_W: f32 = 46.0;
+const VEL_H: f32 = 58.0;
+const ROW_H: f32 = 12.0;
+
+pub struct EditorState {
+    pub clip: Option<ClipId>,
+    pub px_per_beat: f32,
+    pub scroll_beats: f64,
+    pub scroll_y: f32,
+    /// Quantize grid in beats
+    pub grid: f64,
+    pub focused: bool,
+    selected: HashSet<usize>,
+    drag: Option<NoteDrag>,
+    rubber: Option<Pos2>,
+    vel_drag: Option<usize>,
+    last_len: f64,
+    center_pitch: Option<u8>,
+    key_preview: Option<(TrackId, u8)>,
+    note_preview: Option<(TrackId, u8, Instant)>,
+}
+
+struct NoteDrag {
+    resize: bool,
+    grab_beat: f64,
+    grab_pitch: i32,
+    orig: Vec<(usize, MidiNote)>,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            px_per_beat: 64.0,
+            scroll_beats: 0.0,
+            scroll_y: 0.0,
+            grid: 0.25,
+            focused: false,
+            selected: HashSet::new(),
+            drag: None,
+            rubber: None,
+            vel_drag: None,
+            last_len: 0.25,
+            center_pitch: Some(60),
+            key_preview: None,
+            note_preview: None,
+        }
+    }
+}
+
+impl EditorState {
+    pub fn open(&mut self, clip: &Clip) {
+        self.clip = Some(clip.id);
+        self.selected.clear();
+        self.drag = None;
+        self.rubber = None;
+        self.scroll_beats = (clip.start - 0.5).max(0.0);
+        let center = match &clip.content {
+            ClipContent::Midi { notes } if !notes.is_empty() => {
+                (notes.iter().map(|n| n.pitch as u32).sum::<u32>() / notes.len() as u32) as u8
+            }
+            _ => 60,
+        };
+        self.center_pitch = Some(center);
+    }
+}
+
+/// Studio One numbering: middle C (60) is C3.
+fn note_name(pitch: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    format!("{}{}", NAMES[(pitch % 12) as usize], pitch as i32 / 12 - 2)
+}
+
+fn is_black(pitch: u8) -> bool {
+    matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+pub fn draw_piano_roll(
+    ui: &mut Ui,
+    session: &mut Session,
+    st: &mut EditorState,
+    engine: &AudioEngine,
+    playhead: f64,
+    actions: &mut Vec<UiAction>,
+) {
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    let (pressed, ptr_pos, modifiers) = ui.input(|i| {
+        (
+            i.pointer.any_pressed(),
+            i.pointer.interact_pos(),
+            i.modifiers,
+        )
+    });
+    if pressed {
+        st.focused = ptr_pos.map(|p| full.contains(p)).unwrap_or(false);
+    }
+
+    // Release previews
+    if let Some((tid, pitch, until)) = st.note_preview {
+        if Instant::now() >= until {
+            engine.preview_note(tid, pitch, false);
+            st.note_preview = None;
+        }
+    }
+
+    let painter = ui.painter_at(full);
+    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP);
+    let toolbar = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_H));
+    painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER);
+
+    let found = st.clip.and_then(|id| {
+        session.tracks.iter().enumerate().find_map(|(ti, t)| {
+            t.clips
+                .iter()
+                .position(|c| c.id == id && c.is_midi())
+                .map(|ci| (ti, ci))
+        })
+    });
+    let Some((ti, ci)) = found else {
+        st.clip = None;
+        return;
+    };
+
+    let track_id = session.tracks[ti].id;
+    let rgb = session.tracks[ti].color;
+    let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let track_name = session.tracks[ti].name.clone();
+    let Clip {
+        start: clip_start,
+        length: clip_len,
+        name: clip_name,
+        content,
+        ..
+    } = &mut session.tracks[ti].clips[ci];
+    let (clip_start, clip_len) = (*clip_start, *clip_len);
+    let ClipContent::Midi { notes } = content else {
+        return;
+    };
+    st.selected.retain(|&i| i < notes.len());
+
+    // Toolbar: part name left, quantize grid right
+    painter.rect_filled(
+        Rect::from_min_size(toolbar.min + Vec2::new(8.0, 7.0), Vec2::new(12.0, 12.0)),
+        CornerRadius::same(2),
+        color,
+    );
+    painter.text(
+        toolbar.min + Vec2::new(26.0, TOOLBAR_H / 2.0),
+        Align2::LEFT_CENTER,
+        format!("{}  ·  {}", track_name, clip_name),
+        FontId::proportional(11.5),
+        S1Colors::TEXT_PRIMARY,
+    );
+    let mut tb = ui.new_child(
+        UiBuilder::new()
+            .max_rect(toolbar.shrink2(Vec2::new(8.0, 4.0)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    tb.spacing_mut().item_spacing.x = 2.0;
+    for (label, g) in [("1/32", 0.125), ("1/16", 0.25), ("1/8", 0.5), ("1/4", 1.0)] {
+        if s1_toggle_button(
+            &mut tb,
+            label,
+            (st.grid - g).abs() < 1e-9,
+            S1Colors::ACCENT_BLUE,
+            Vec2::new(34.0, 18.0),
+        )
+        .clicked()
+        {
+            st.grid = g;
+        }
+    }
+
+    let body_top = toolbar.bottom();
+    let ruler = Rect::from_min_max(
+        Pos2::new(full.left() + KEYS_W, body_top),
+        Pos2::new(full.right(), body_top + RULER_H),
+    );
+    let vel = Rect::from_min_max(
+        Pos2::new(full.left() + KEYS_W, full.bottom() - VEL_H),
+        full.right_bottom(),
+    );
+    let grid = Rect::from_min_max(
+        Pos2::new(full.left() + KEYS_W, ruler.bottom()),
+        Pos2::new(full.right(), vel.top() - 1.0),
+    );
+    let keys = Rect::from_min_max(
+        Pos2::new(full.left(), grid.top()),
+        Pos2::new(grid.left() - 1.0, grid.bottom()),
+    );
+
+    // Wheel: vertical scroll, Shift = horizontal, Ctrl = zoom
+    if let Some(hover) = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|p| full.contains(*p) && p.y > toolbar.bottom())
+    {
+        let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+        if zoom != 1.0 {
+            let anchor = st.scroll_beats + ((hover.x - grid.left()) / st.px_per_beat) as f64;
+            st.px_per_beat = (st.px_per_beat * zoom).clamp(8.0, 600.0);
+            st.scroll_beats = anchor - ((hover.x - grid.left()) / st.px_per_beat) as f64;
+        } else {
+            st.scroll_y -= delta.y;
+            st.scroll_beats -= (delta.x / st.px_per_beat) as f64;
+        }
+    }
+    if let Some(p) = st.center_pitch.take() {
+        st.scroll_y = (127 - p as i32) as f32 * ROW_H - grid.height() / 2.0;
+    }
+    st.scroll_y = st
+        .scroll_y
+        .clamp(0.0, (128.0 * ROW_H - grid.height()).max(0.0));
+    st.scroll_beats = st.scroll_beats.max(0.0);
+
+    let ppb = st.px_per_beat;
+    let scroll = st.scroll_beats;
+    let scroll_y = st.scroll_y;
+    let view_beats = (grid.width() / ppb) as f64;
+    let x_of = |b: f64| grid.left() + ((b - scroll) as f32) * ppb;
+    let beat_at = |x: f32| scroll + ((x - grid.left()) / ppb) as f64;
+    let y_of = |pitch: u8| grid.top() + (127 - pitch as i32) as f32 * ROW_H - scroll_y;
+    let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / ROW_H).floor() as i32 };
+    let grid_len = st.grid;
+    let note_rect = |n: &MidiNote| {
+        let x0 = x_of(clip_start + n.start);
+        Rect::from_min_max(
+            Pos2::new(x0, y_of(n.pitch) + 1.0),
+            Pos2::new(
+                (x0 + n.length as f32 * ppb).max(x0 + 3.0),
+                y_of(n.pitch) + ROW_H - 1.0,
+            ),
+        )
+    };
+    let hit = |notes: &Vec<MidiNote>, pos: Pos2| -> Option<(usize, bool)> {
+        notes.iter().enumerate().rev().find_map(|(i, n)| {
+            let r = note_rect(n);
+            r.contains(pos)
+                .then(|| (i, pos.x > r.right() - 5.0 && r.width() > 10.0))
+        })
+    };
+
+    // ---------- Keyboard (preview) ----------
+    let kresp = ui.interact(keys, Id::new("pr_keys"), Sense::click_and_drag());
+    if kresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos {
+            let pitch = pitch_at(p.y).clamp(0, 127) as u8;
+            if st.key_preview != Some((track_id, pitch)) {
+                if let Some((t, old)) = st.key_preview.take() {
+                    engine.preview_note(t, old, false);
+                }
+                engine.preview_note(track_id, pitch, true);
+                st.key_preview = Some((track_id, pitch));
+            }
+        }
+    } else if let Some((t, old)) = st.key_preview.take() {
+        engine.preview_note(t, old, false);
+    }
+
+    // ---------- Note grid ----------
+    let gresp = ui.interact(grid, Id::new("pr_grid"), Sense::click_and_drag());
+    if let Some(h) = gresp.hover_pos() {
+        match hit(notes, h) {
+            Some((_, true)) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+            Some((_, false)) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
+            None => {}
+        }
+    }
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+    if gresp.drag_started() {
+        let origin = press_origin.unwrap_or_default();
+        if let Some((i, edge)) = hit(notes, origin) {
+            if !st.selected.contains(&i) {
+                if !modifiers.command {
+                    st.selected.clear();
+                }
+                st.selected.insert(i);
+            }
+            st.drag = Some(NoteDrag {
+                resize: edge,
+                grab_beat: beat_at(origin.x),
+                grab_pitch: pitch_at(origin.y),
+                orig: st.selected.iter().map(|&j| (j, notes[j])).collect(),
+            });
+        } else {
+            if !modifiers.command {
+                st.selected.clear();
+            }
+            st.rubber = Some(origin);
+        }
+    }
+    if let (Some(d), Some(p)) = (&st.drag, ptr_pos) {
+        if gresp.dragged() {
+            let db = beat_at(p.x) - d.grab_beat;
+            if d.resize {
+                for (j, o) in &d.orig {
+                    let end = clip_start + o.start + o.length + db;
+                    let end = if modifiers.shift {
+                        end
+                    } else {
+                        (end / grid_len).round() * grid_len
+                    };
+                    let min = if modifiers.shift {
+                        1.0 / 64.0
+                    } else {
+                        grid_len
+                    };
+                    if let Some(n) = notes.get_mut(*j) {
+                        n.length = (end - clip_start - o.start).max(min);
+                    }
+                }
+            } else {
+                let db = if modifiers.shift {
+                    db
+                } else {
+                    (db / grid_len).round() * grid_len
+                };
+                let dp = pitch_at(p.y) - d.grab_pitch;
+                for (j, o) in &d.orig {
+                    if let Some(n) = notes.get_mut(*j) {
+                        n.start = (o.start + db).max(0.0);
+                        n.pitch = (o.pitch as i32 + dp).clamp(0, 127) as u8;
+                    }
+                }
+            }
+        }
+    }
+    if gresp.drag_stopped() {
+        if let Some(d) = st.drag.take() {
+            if d.resize && d.orig.len() == 1 {
+                if let Some(n) = notes.get(d.orig[0].0) {
+                    st.last_len = n.length;
+                }
+            }
+        }
+        if let (Some(o), Some(p)) = (st.rubber.take(), ptr_pos) {
+            let band = Rect::from_two_pos(o, p);
+            for (i, n) in notes.iter().enumerate() {
+                if note_rect(n).intersects(band) {
+                    st.selected.insert(i);
+                }
+            }
+        }
+    }
+    if gresp.clicked() {
+        if let Some(p) = gresp.interact_pointer_pos() {
+            match hit(notes, p) {
+                Some((i, _)) => {
+                    if modifiers.command {
+                        if !st.selected.remove(&i) {
+                            st.selected.insert(i);
+                        }
+                    } else {
+                        st.selected.clear();
+                        st.selected.insert(i);
+                    }
+                }
+                None => {
+                    let at = beat_at(p.x);
+                    let start_abs = if modifiers.shift {
+                        at
+                    } else {
+                        (at / grid_len).floor() * grid_len
+                    };
+                    let rel = start_abs - clip_start;
+                    let pitch = pitch_at(p.y);
+                    if rel >= 0.0 && (0..=127).contains(&pitch) {
+                        let pitch = pitch as u8;
+                        notes.push(MidiNote {
+                            pitch,
+                            start: rel,
+                            length: st.last_len.max(1.0 / 64.0),
+                            velocity: 100,
+                        });
+                        st.selected.clear();
+                        st.selected.insert(notes.len() - 1);
+                        if let Some((t, old, _)) = st.note_preview.take() {
+                            engine.preview_note(t, old, false);
+                        }
+                        engine.preview_note(track_id, pitch, true);
+                        st.note_preview =
+                            Some((track_id, pitch, Instant::now() + Duration::from_millis(220)));
+                    }
+                }
+            }
+        }
+    }
+    if gresp.double_clicked() {
+        if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
+            notes.remove(i);
+            st.selected.clear();
+        }
+    }
+    if gresp.secondary_clicked() {
+        if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
+            if !st.selected.contains(&i) {
+                st.selected.clear();
+                st.selected.insert(i);
+            }
+        }
+    }
+    let mut delete_selected = false;
+    let mut quantize = false;
+    gresp.context_menu(|ui| {
+        if ui
+            .add_enabled(!st.selected.is_empty(), egui::Button::new("削除    Del"))
+            .clicked()
+        {
+            delete_selected = true;
+            ui.close_menu();
+        }
+        if ui.button("クオンタイズ    Q").clicked() {
+            quantize = true;
+            ui.close_menu();
+        }
+        if ui.button("すべて選択    Ctrl+A").clicked() {
+            st.selected = (0..notes.len()).collect();
+            ui.close_menu();
+        }
+    });
+
+    // Keyboard shortcuts
+    if st.focused && !ui.ctx().wants_keyboard_input() {
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+                delete_selected = true;
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                st.selected = (0..notes.len()).collect();
+            }
+            if i.modifiers.is_none() && i.key_pressed(egui::Key::Q) {
+                quantize = true;
+            }
+            let step = if i.modifiers.shift { 12 } else { 1 };
+            let dp = i.key_pressed(egui::Key::ArrowUp) as i32 * step
+                - i.key_pressed(egui::Key::ArrowDown) as i32 * step;
+            if dp != 0 {
+                for &j in &st.selected {
+                    notes[j].pitch = (notes[j].pitch as i32 + dp).clamp(0, 127) as u8;
+                }
+            }
+        });
+    }
+    if delete_selected && !st.selected.is_empty() {
+        let mut idx: Vec<usize> = st.selected.drain().collect();
+        idx.sort_unstable_by(|a, b| b.cmp(a));
+        for i in idx {
+            notes.remove(i);
+        }
+    }
+    if quantize {
+        let targets: Vec<usize> = if st.selected.is_empty() {
+            (0..notes.len()).collect()
+        } else {
+            st.selected.iter().copied().collect()
+        };
+        for j in targets {
+            let abs = clip_start + notes[j].start;
+            notes[j].start = ((abs / grid_len).round() * grid_len - clip_start).max(0.0);
+        }
+    }
+
+    // ---------- Velocity lane ----------
+    let vresp = ui.interact(vel, Id::new("pr_vel"), Sense::click_and_drag());
+    if vresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos {
+            if st.vel_drag.is_none() {
+                st.vel_drag = notes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i, (x_of(clip_start + n.start) - p.x).abs()))
+                    .filter(|(_, d)| *d < 7.0)
+                    .min_by(|a, b| {
+                        let sel = |i: usize| !st.selected.contains(&i) as u8;
+                        (sel(a.0), a.1)
+                            .partial_cmp(&(sel(b.0), b.1))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i);
+            }
+            if let Some(i) = st.vel_drag {
+                let v = (((vel.bottom() - 2.0 - p.y) / (vel.height() - 6.0)).clamp(0.0, 1.0)
+                    * 127.0)
+                    .round()
+                    .max(1.0) as u8;
+                if st.selected.contains(&i) {
+                    for &j in &st.selected {
+                        notes[j].velocity = v;
+                    }
+                } else if let Some(n) = notes.get_mut(i) {
+                    n.velocity = v;
+                }
+            }
+        }
+    } else {
+        st.vel_drag = None;
+    }
+
+    // ---------- Ruler (locate) ----------
+    let rresp = ui.interact(ruler, Id::new("pr_ruler"), Sense::click_and_drag());
+    if rresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos {
+            let b = ((beat_at(p.x) / grid_len).round() * grid_len).max(0.0);
+            if (b - playhead).abs() > 1e-6 {
+                actions.push(UiAction::Locate(b));
+            }
+        }
+    }
+
+    // ---------- Paint ----------
+    let first_pitch = pitch_at(grid.bottom()).clamp(0, 127) as u8;
+    let last_pitch = pitch_at(grid.top()).clamp(0, 127) as u8;
+
+    // Rows
+    let gp = ui.painter_at(grid);
+    for pitch in first_pitch..=last_pitch {
+        let y = y_of(pitch);
+        let r = Rect::from_min_size(Pos2::new(grid.left(), y), Vec2::new(grid.width(), ROW_H));
+        gp.rect_filled(
+            r,
+            CornerRadius::ZERO,
+            if is_black(pitch) {
+                Color32::from_rgb(30, 33, 38)
+            } else {
+                Color32::from_rgb(37, 41, 47)
+            },
+        );
+        if pitch % 12 == 0 {
+            gp.line_segment(
+                [r.left_bottom(), r.right_bottom()],
+                Stroke::new(1.0_f32, Color32::from_rgb(58, 63, 72)),
+            );
+        }
+    }
+    // Vertical grid
+    let sub = if grid_len * ppb as f64 >= 6.0 {
+        grid_len
+    } else {
+        1.0
+    };
+    let first = (scroll / sub).floor() as i64;
+    let last = ((scroll + view_beats) / sub).ceil() as i64;
+    for k in first..=last {
+        let b = k as f64 * sub;
+        let x = x_of(b);
+        let col = if (b / BEATS_PER_BAR).fract().abs() < 1e-9 {
+            Color32::from_rgb(70, 76, 86)
+        } else if b.fract().abs() < 1e-9 {
+            Color32::from_rgb(52, 57, 65)
+        } else {
+            Color32::from_rgb(43, 47, 54)
+        };
+        gp.line_segment(
+            [Pos2::new(x, grid.top()), Pos2::new(x, grid.bottom())],
+            Stroke::new(1.0_f32, col),
+        );
+    }
+    // Outside the part
+    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, 90);
+    let (cx0, cx1) = (x_of(clip_start), x_of(clip_start + clip_len));
+    if cx0 > grid.left() {
+        gp.rect_filled(
+            Rect::from_min_max(grid.min, Pos2::new(cx0, grid.bottom())),
+            CornerRadius::ZERO,
+            shade,
+        );
+    }
+    if cx1 < grid.right() {
+        gp.rect_filled(
+            Rect::from_min_max(Pos2::new(cx1, grid.top()), grid.max),
+            CornerRadius::ZERO,
+            shade,
+        );
+    }
+    // Notes
+    for (i, n) in notes.iter().enumerate() {
+        let r = note_rect(n);
+        if !r.intersects(grid) {
+            continue;
+        }
+        let inside = n.start < clip_len;
+        let vel_t = n.velocity as f32 / 127.0;
+        let mut fill = mix_color(mix_color(color, S1Colors::BG_DEEP, 0.55), color, vel_t);
+        if !inside {
+            fill = mix_color(fill, S1Colors::BG_DEEP, 0.6);
+        }
+        let selected = st.selected.contains(&i);
+        if selected {
+            fill = mix_color(fill, Color32::WHITE, 0.35);
+        }
+        gp.rect_filled(r, CornerRadius::same(1), fill);
+        gp.rect_stroke(
+            r,
+            CornerRadius::same(1),
+            if selected {
+                Stroke::new(1.0_f32, Color32::WHITE)
+            } else {
+                Stroke::new(1.0_f32, mix_color(fill, Color32::BLACK, 0.45))
+            },
+            StrokeKind::Inside,
+        );
+    }
+    if let (Some(o), Some(p)) = (st.rubber, ptr_pos) {
+        let band = Rect::from_two_pos(o, p);
+        gp.rect_filled(
+            band,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(72, 160, 228, 30),
+        );
+        gp.rect_stroke(
+            band,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Keyboard
+    let kp = ui.painter_at(keys);
+    kp.rect_filled(keys, CornerRadius::ZERO, Color32::from_rgb(210, 213, 218));
+    for pitch in first_pitch..=last_pitch {
+        let y = y_of(pitch);
+        let r = Rect::from_min_size(Pos2::new(keys.left(), y), Vec2::new(keys.width(), ROW_H));
+        let down = st.key_preview.map(|(_, p)| p) == Some(pitch);
+        if is_black(pitch) {
+            kp.rect_filled(
+                Rect::from_min_size(r.min, Vec2::new(keys.width() * 0.62, ROW_H)),
+                CornerRadius::ZERO,
+                if down {
+                    S1Colors::ACCENT_BLUE
+                } else {
+                    Color32::from_rgb(28, 30, 34)
+                },
+            );
+        } else {
+            if down {
+                kp.rect_filled(r, CornerRadius::ZERO, S1Colors::ACCENT_BLUE);
+            }
+            if matches!(pitch % 12, 0 | 5) {
+                kp.line_segment(
+                    [r.left_bottom(), r.right_bottom()],
+                    Stroke::new(1.0_f32, Color32::from_rgb(150, 154, 160)),
+                );
+            }
+        }
+        if pitch % 12 == 0 {
+            kp.text(
+                Pos2::new(keys.right() - 3.0, y + ROW_H / 2.0),
+                Align2::RIGHT_CENTER,
+                note_name(pitch),
+                FontId::proportional(8.5),
+                Color32::from_rgb(40, 42, 46),
+            );
+        }
+    }
+
+    // Velocity lane
+    let vp = ui.painter_at(vel);
+    vp.rect_filled(vel, CornerRadius::ZERO, S1Colors::BG_LCD);
+    for (i, n) in notes.iter().enumerate() {
+        let x = x_of(clip_start + n.start);
+        if x < vel.left() - 4.0 || x > vel.right() + 4.0 {
+            continue;
+        }
+        let h = (vel.height() - 6.0) * n.velocity as f32 / 127.0;
+        let top = vel.bottom() - 2.0 - h;
+        let col = if st.selected.contains(&i) {
+            mix_color(color, Color32::WHITE, 0.35)
+        } else {
+            color
+        };
+        vp.line_segment(
+            [
+                Pos2::new(x + 1.0, vel.bottom() - 2.0),
+                Pos2::new(x + 1.0, top),
+            ],
+            Stroke::new(2.0_f32, col),
+        );
+        vp.circle_filled(Pos2::new(x + 1.0, top), 2.5, col);
+    }
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(full.left(), vel.top()),
+            Pos2::new(keys.right(), full.bottom()),
+        ),
+        CornerRadius::ZERO,
+        S1Colors::BG_HEADER,
+    );
+
+    // Ruler
+    let rp = ui.painter_at(ruler);
+    rp.rect_filled(ruler, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    rp.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(cx0, ruler.bottom() - 3.0),
+            Pos2::new(cx1, ruler.bottom()),
+        ),
+        CornerRadius::ZERO,
+        color,
+    );
+    paint_ruler_numbers(&rp, ruler, 0.0, scroll, ppb, view_beats);
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(full.left(), body_top),
+            Pos2::new(keys.right(), ruler.bottom()),
+        ),
+        CornerRadius::ZERO,
+        S1Colors::BG_HEADER,
+    );
+
+    // Playhead
+    let px = x_of(playhead);
+    if px >= grid.left() && px <= grid.right() {
+        let head_col = Color32::from_rgb(236, 238, 242);
+        painter.line_segment(
+            [Pos2::new(px, ruler.top()), Pos2::new(px, full.bottom())],
+            Stroke::new(1.0_f32, head_col),
+        );
+    }
+}

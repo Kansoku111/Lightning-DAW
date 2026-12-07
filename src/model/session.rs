@@ -4,6 +4,55 @@ use std::path::PathBuf;
 
 pub type TrackId = u64;
 pub type InsertId = u64;
+pub type ClipId = u64;
+
+/// Fixed 4/4 meter.
+pub const BEATS_PER_BAR: f64 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MidiNote {
+    pub pitch: u8,
+    /// Beats from the start of the part
+    pub start: f64,
+    pub length: f64,
+    pub velocity: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClipContent {
+    Audio {
+        path: PathBuf,
+        /// Seconds skipped at the start of the file
+        #[serde(default)]
+        offset_sec: f64,
+    },
+    Midi {
+        notes: Vec<MidiNote>,
+    },
+}
+
+/// An event on the arrangement: an audio event or an instrument part.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: ClipId,
+    pub name: String,
+    /// Song position in beats
+    pub start: f64,
+    pub length: f64,
+    #[serde(default)]
+    pub muted: bool,
+    pub content: ClipContent,
+}
+
+impl Clip {
+    pub fn end(&self) -> f64 {
+        self.start + self.length
+    }
+
+    pub fn is_midi(&self) -> bool {
+        matches!(self.content, ClipContent::Midi { .. })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -87,9 +136,16 @@ pub struct Track {
     pub arm: bool,
     pub inserts: Vec<InsertSlot>,
     pub sends: Vec<SendSlot>,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
 }
 
 impl Track {
+    /// Tracks that live on the arrangement (buses and Main are console-only).
+    pub fn has_timeline(&self) -> bool {
+        matches!(self.kind, TrackKind::Audio | TrackKind::Instrument)
+    }
+
     pub fn new(id: TrackId, name: impl Into<String>, kind: TrackKind) -> Self {
         let is_inst = kind == TrackKind::Instrument;
         let is_audio = kind == TrackKind::Audio;
@@ -119,6 +175,7 @@ impl Track {
             arm: is_inst,
             inserts: Vec::new(),
             sends: Vec::new(),
+            clips: Vec::new(),
         }
     }
 }
@@ -155,6 +212,14 @@ pub struct Session {
     pub master: Track,
     pub next_track_id: TrackId,
     pub next_insert_id: InsertId,
+    #[serde(default)]
+    pub next_clip_id: ClipId,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default)]
+    pub loop_start: f64,
+    #[serde(default = "default_loop_end")]
+    pub loop_end: f64,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -171,6 +236,10 @@ impl Session {
             master: Track::new(0, "Main", TrackKind::Master),
             next_track_id: 1,
             next_insert_id: 1,
+            next_clip_id: 1,
+            loop_enabled: false,
+            loop_start: 0.0,
+            loop_end: default_loop_end(),
             file_path: None,
         };
 
@@ -233,6 +302,48 @@ impl Session {
         id
     }
 
+    pub fn alloc_clip_id(&mut self) -> ClipId {
+        let max_existing = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id))
+            .max()
+            .unwrap_or(0);
+        let id = self.next_clip_id.max(max_existing + 1);
+        self.next_clip_id = id + 1;
+        id
+    }
+
+    pub fn find_clip(&self, id: ClipId) -> Option<(&Track, &Clip)> {
+        self.tracks
+            .iter()
+            .find_map(|t| t.clips.iter().find(|c| c.id == id).map(|c| (t, c)))
+    }
+
+    pub fn find_clip_mut(&mut self, id: ClipId) -> Option<&mut Clip> {
+        self.tracks
+            .iter_mut()
+            .find_map(|t| t.clips.iter_mut().find(|c| c.id == id))
+    }
+
+    /// Removes a clip and returns it with the id of the track it was on.
+    pub fn take_clip(&mut self, id: ClipId) -> Option<(TrackId, Clip)> {
+        for t in &mut self.tracks {
+            if let Some(pos) = t.clips.iter().position(|c| c.id == id) {
+                return Some((t.id, t.clips.remove(pos)));
+            }
+        }
+        None
+    }
+
+    /// Last beat that holds anything (clips or loop range).
+    pub fn content_end(&self) -> f64 {
+        self.tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.end()))
+            .fold(self.loop_end, f64::max)
+    }
+
     pub fn find_track(&self, id: TrackId) -> Option<&Track> {
         if id == 0 {
             Some(&self.master)
@@ -279,6 +390,10 @@ impl Session {
     }
 }
 
+fn default_loop_end() -> f64 {
+    4.0 * BEATS_PER_BAR
+}
+
 pub fn db_to_linear(db: f32) -> f32 {
     if db <= -59.5 {
         0.0
@@ -320,9 +435,34 @@ mod tests {
         assert!(audio.sends.iter().any(|s| s.target_bus_id == sr_bus.id));
         assert!(inst.sends.iter().any(|s| s.target_bus_id == sr_bus.id));
 
-        // JSON roundtrip check
+        // JSON roundtrip check (with a part on the instrument track)
+        let inst_id = inst.id;
+        let mut session = session;
+        let clip_id = session.alloc_clip_id();
+        session.find_track_mut(inst_id).unwrap().clips.push(Clip {
+            id: clip_id,
+            name: "Part".into(),
+            start: 4.0,
+            length: 4.0,
+            muted: false,
+            content: ClipContent::Midi {
+                notes: vec![MidiNote {
+                    pitch: 60,
+                    start: 0.0,
+                    length: 1.0,
+                    velocity: 100,
+                }],
+            },
+        });
         let json = serde_json::to_string(&session).expect("serialize");
         let restored: Session = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored.tracks.len(), session.tracks.len());
+        assert_eq!(restored.find_clip(clip_id).map(|(_, c)| c.start), Some(4.0));
+        let mut restored = restored;
+        assert!(restored.alloc_clip_id() > clip_id);
+
+        // Sessions saved before clips existed still load
+        let old = json.replace(",\"clips\":[]", "");
+        assert!(serde_json::from_str::<Session>(&old).is_ok());
     }
 }

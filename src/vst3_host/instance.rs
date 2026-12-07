@@ -425,9 +425,10 @@ impl Vst3Instance {
         &mut self,
         buf_l: &mut [f32],
         buf_r: &mut [f32],
-        midi_events: &[MidiEvent],
+        midi_events: &[(u32, MidiEvent)],
         bpm: f64,
         sample_pos: i64,
+        ppq: Option<f64>,
     ) {
         let total_frames = buf_l.len().min(buf_r.len());
         if total_frames == 0 || self.out_channels == 0 {
@@ -455,8 +456,16 @@ impl Vst3Instance {
                 while let Ok((id, val)) = self.param_rx.try_recv() {
                     self.param_changes.push_change(id, val);
                 }
-                for ev in midi_events {
-                    match *ev {
+            }
+            let last_chunk = offset + frames >= total_frames;
+            {
+                for &(ev_offset, ev) in midi_events {
+                    let ev_offset = ev_offset as usize;
+                    if ev_offset < offset || (!last_chunk && ev_offset >= offset + frames) {
+                        continue;
+                    }
+                    let sample_offset = (ev_offset - offset).min(frames - 1) as i32;
+                    match ev {
                         MidiEvent::NoteOn {
                             channel,
                             note,
@@ -464,7 +473,7 @@ impl Vst3Instance {
                         } => {
                             self.event_list.push(Event {
                                 busIndex: 0,
-                                sampleOffset: 0,
+                                sampleOffset: sample_offset,
                                 ppqPosition: 0.0,
                                 flags: EventFlags_::kIsLive as u16,
                                 r#type: EventTypes_::kNoteOnEvent as u16,
@@ -487,7 +496,7 @@ impl Vst3Instance {
                         } => {
                             self.event_list.push(Event {
                                 busIndex: 0,
-                                sampleOffset: 0,
+                                sampleOffset: sample_offset,
                                 ppqPosition: 0.0,
                                 flags: EventFlags_::kIsLive as u16,
                                 r#type: EventTypes_::kNoteOffEvent as u16,
@@ -567,6 +576,10 @@ impl Vst3Instance {
             ctx.sampleRate = self.sample_rate;
             ctx.projectTimeSamples = sample_pos + offset as i64;
             ctx.tempo = bpm;
+            if let Some(ppq) = ppq {
+                ctx.projectTimeMusic = ppq + offset as f64 * bpm / 60.0 / self.sample_rate;
+                ctx.state |= StatesAndFlags_::kProjectTimeMusicValid as u32;
+            }
             ctx.timeSigNumerator = 4;
             ctx.timeSigDenominator = 4;
 

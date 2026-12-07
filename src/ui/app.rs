@@ -1,6 +1,15 @@
+use crate::audio::media::is_audio_file;
 use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
-use crate::model::session::{InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute};
+use crate::model::session::{
+    Clip, ClipContent, InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute,
+    BEATS_PER_BAR,
+};
+use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
+use crate::ui::piano_roll::{draw_piano_roll, EditorState};
+use crate::ui::top_bar::toggle_lower;
+use crate::ui::LowerView;
+use std::path::PathBuf;
 use crate::theme::{apply_studio_one_theme, S1Colors};
 use crate::ui::browser::draw_browser;
 use crate::ui::console::{draw_console, ConsoleState};
@@ -39,6 +48,9 @@ pub struct LightningDawApp {
     console_narrow: bool,
     renaming_track: Option<TrackId>,
     browser: BrowserState,
+    arrange: ArrangeState,
+    editor: EditorState,
+    lower: Option<LowerView>,
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
     status_message: String,
@@ -103,6 +115,9 @@ impl LightningDawApp {
             console_narrow: false,
             renaming_track: None,
             browser: BrowserState::default(),
+            arrange: ArrangeState::default(),
+            editor: EditorState::default(),
+            lower: Some(LowerView::Console),
             dragging_plugin: None,
             new_scan_path_input: String::new(),
             status_message: status,
@@ -113,7 +128,29 @@ impl LightningDawApp {
             peak_holds: HashMap::new(),
         };
 
+        // A session file given on the command line (e.g. opened from Explorer)
+        if let Some(path) = std::env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|p| p.extension().map(|e| e == "ldaw").unwrap_or(false))
+        {
+            app.load_session(path, false);
+        }
+
         if let Some(flags) = std::env::var("LIGHTNING_DAW_UI_ONLY").ok() {
+            if flags.contains("editor") {
+                let first_part = app
+                    .session
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.is_midi())
+                    .cloned();
+                if let Some(c) = first_part {
+                    app.editor.open(&c);
+                    app.lower = Some(LowerView::Editor);
+                }
+            }
             // Optional start-up view flags for layout checks, e.g. "narrow,vendor,instruments"
             app.console_narrow = flags.contains("narrow");
             if flags.contains("vendor") {
@@ -307,6 +344,97 @@ impl LightningDawApp {
                 Err(e) => self.status_message = format!("保存エラー: {}", e),
             }
         }
+    }
+
+    /// Replaces the current session with a file (keeps the audio settings).
+    fn load_session(&mut self, path: PathBuf, instantiate: bool) {
+        match Session::load_from_file(path) {
+            Ok(loaded) => {
+                let keep_audio_cfg = self.session.audio_config.clone();
+                self.engine.transport_stop();
+                self.session = loaded;
+                self.session.audio_config = keep_audio_cfg;
+                self.engine.sync_session(&self.session);
+                self.retire_all_plugins();
+                self.test_note_off_at = None;
+                self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+                self.arrange.selected_clip = None;
+                self.editor.clip = None;
+                self.engine.transport_locate(0.0);
+                if instantiate {
+                    self.instantiate_all_session_plugins();
+                }
+                self.status_message = format!("セッションを読み込みました: {}", self.session.name);
+            }
+            Err(e) => self.status_message = format!("読込エラー: {}", e),
+        }
+    }
+
+    /// Audio files become audio events: the first on `track_id` (if it is an audio
+    /// track), the rest on new audio tracks.
+    fn import_audio_files(&mut self, paths: Vec<PathBuf>, track_id: Option<TrackId>, beat: f64) {
+        let mut target = track_id.filter(|id| {
+            self.session
+                .find_track(*id)
+                .map(|t| t.kind == TrackKind::Audio)
+                .unwrap_or(false)
+        });
+        let mut imported = 0;
+        let mut failed = Vec::new();
+        for path in paths {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Audio".to_string());
+            if !is_audio_file(&path) {
+                failed.push(name);
+                continue;
+            }
+            let data = match self.engine.audio_pool.load(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    failed.push(format!("{} ({})", name, e));
+                    continue;
+                }
+            };
+            let tid = match target.take() {
+                Some(id) => id,
+                None => {
+                    let mut tr = self.session.create_track(name.clone(), TrackKind::Audio);
+                    tr.monitor = false;
+                    let id = tr.id;
+                    self.session.tracks.push(tr);
+                    id
+                }
+            };
+            let clip_id = self.session.alloc_clip_id();
+            let length = data.duration_sec() * self.session.bpm as f64 / 60.0;
+            if let Some(tr) = self.session.find_track_mut(tid) {
+                tr.clips.push(Clip {
+                    id: clip_id,
+                    name,
+                    start: beat.max(0.0),
+                    length,
+                    muted: false,
+                    content: ClipContent::Audio {
+                        path: path.clone(),
+                        offset_sec: 0.0,
+                    },
+                });
+            }
+            self.selected_track_id = tid;
+            self.arrange.selected_clip = Some(clip_id);
+            imported += 1;
+        }
+        self.status_message = match (imported, failed.is_empty()) {
+            (_, true) => format!("オーディオを {} 件読み込みました", imported),
+            (0, false) => format!("読み込めませんでした: {}", failed.join(", ")),
+            _ => format!(
+                "オーディオを {} 件読み込みました（失敗: {}）",
+                imported,
+                failed.join(", ")
+            ),
+        };
     }
 
     fn handle_actions(&mut self, actions: Vec<UiAction>) {
@@ -539,23 +667,84 @@ impl LightningDawApp {
                         .add_filter("Lightning Session", &["ldaw"])
                         .pick_file()
                     {
-                        match Session::load_from_file(path) {
-                            Ok(loaded) => {
-                                let keep_audio_cfg = self.session.audio_config.clone();
-                                self.session = loaded;
-                                self.session.audio_config = keep_audio_cfg;
-                                self.engine.sync_session(&self.session);
-                                self.retire_all_plugins();
-                                self.test_note_off_at = None;
-                                self.selected_track_id =
-                                    self.session.tracks.first().map(|t| t.id).unwrap_or(0);
-                                self.instantiate_all_session_plugins();
-                                self.status_message =
-                                    format!("セッションを読み込みました: {}", self.session.name);
-                            }
-                            Err(e) => self.status_message = format!("読込エラー: {}", e),
-                        }
+                        self.load_session(path, true);
                     }
+                }
+                UiAction::ImportAudioDialog => {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Audio",
+                            &crate::audio::media::AUDIO_FILE_EXTENSIONS,
+                        )
+                        .pick_files()
+                    {
+                        let beat = self.engine.transport_position();
+                        self.import_audio_files(paths, Some(self.selected_track_id), beat);
+                    }
+                }
+                UiAction::ImportAudioFiles {
+                    paths,
+                    track_id,
+                    beat,
+                } => {
+                    self.import_audio_files(paths, track_id, beat);
+                }
+                UiAction::CreateMidiClip { track_id, beat } => {
+                    let clip_id = self.session.alloc_clip_id();
+                    if let Some(tr) = self.session.find_track_mut(track_id) {
+                        let clip = Clip {
+                            id: clip_id,
+                            name: tr.name.clone(),
+                            start: beat.max(0.0),
+                            length: 4.0 * BEATS_PER_BAR,
+                            muted: false,
+                            content: ClipContent::Midi { notes: Vec::new() },
+                        };
+                        self.editor.open(&clip);
+                        tr.clips.push(clip);
+                        self.selected_track_id = track_id;
+                        self.arrange.selected_clip = Some(clip_id);
+                        self.lower = Some(LowerView::Editor);
+                    }
+                }
+                UiAction::OpenClipEditor(id) => {
+                    if let Some((_, clip)) = self.session.find_clip(id) {
+                        let clip = clip.clone();
+                        self.editor.open(&clip);
+                        self.lower = Some(LowerView::Editor);
+                    }
+                }
+                UiAction::DeleteClip(id) => {
+                    self.session.take_clip(id);
+                    if self.arrange.selected_clip == Some(id) {
+                        self.arrange.selected_clip = None;
+                    }
+                    if self.editor.clip == Some(id) {
+                        self.editor.clip = None;
+                    }
+                }
+                UiAction::DuplicateClip(id) => {
+                    let new_id = self.session.alloc_clip_id();
+                    let found = self
+                        .session
+                        .find_clip(id)
+                        .map(|(t, c)| (t.id, c.clone()));
+                    if let Some((tid, mut copy)) = found {
+                        copy.id = new_id;
+                        copy.start = copy.end();
+                        if let Some(tr) = self.session.find_track_mut(tid) {
+                            tr.clips.push(copy);
+                        }
+                        self.arrange.selected_clip = Some(new_id);
+                    }
+                }
+                UiAction::ToggleClipMute(id) => {
+                    if let Some(c) = self.session.find_clip_mut(id) {
+                        c.muted = !c.muted;
+                    }
+                }
+                UiAction::Locate(beat) => {
+                    self.engine.transport_locate(beat);
                 }
                 UiAction::RescanPlugins => {
                     self.start_background_scan();
@@ -711,6 +900,24 @@ impl eframe::App for LightningDawApp {
                 if i.key_pressed(egui::Key::F5) {
                     self.show_browser = !self.show_browser;
                 }
+                // Studio One: F2 = Edit, F3 = Mix
+                if i.key_pressed(egui::Key::F2) {
+                    toggle_lower(&mut self.lower, LowerView::Editor);
+                }
+                if i.key_pressed(egui::Key::F3) {
+                    toggle_lower(&mut self.lower, LowerView::Console);
+                }
+                if i.modifiers.is_none() {
+                    if i.key_pressed(egui::Key::Space) {
+                        self.engine.transport_toggle();
+                    }
+                    if i.key_pressed(egui::Key::Home) {
+                        self.engine.transport_locate(0.0);
+                    }
+                    if i.key_pressed(egui::Key::Slash) {
+                        self.session.loop_enabled = !self.session.loop_enabled;
+                    }
+                }
                 // Studio One: F6 = Instruments, F7 = Effects
                 if i.key_pressed(egui::Key::F6) {
                     self.show_browser = true;
@@ -775,6 +982,7 @@ impl eframe::App for LightningDawApp {
                     &mut self.show_browser,
                     &mut self.console_narrow,
                     &mut self.show_settings,
+                    &mut self.lower,
                     &mut actions,
                 );
             });
@@ -799,36 +1007,12 @@ impl eframe::App for LightningDawApp {
                     &self.engine,
                     &self.status_message,
                     &mut self.show_browser,
+                    &mut self.lower,
                     &mut actions,
                 );
             });
 
         let open_editor_ids: HashSet<InsertId> = self.open_editors.keys().copied().collect();
-
-        // Left Inspector Panel (F4)
-        if self.show_inspector {
-            egui::SidePanel::left("s1_inspector")
-                .resizable(true)
-                .default_width(196.0)
-                .min_width(170.0)
-                .max_width(280.0)
-                .frame(
-                    Frame::new()
-                        .fill(S1Colors::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                        .inner_margin(Margin::same(8)),
-                )
-                .show(ctx, |ui| {
-                    draw_inspector(
-                        ui,
-                        &mut self.session,
-                        self.selected_track_id,
-                        &open_editor_ids,
-                        &self.plugin_cache.plugins,
-                        &mut actions,
-                    );
-                });
-        }
 
         // Right Plugin Browser Panel (F5)
         if self.show_browser {
@@ -856,10 +1040,90 @@ impl eframe::App for LightningDawApp {
                 });
         }
 
-        // Center Studio One Console (Mixer)
+        // Lower zone: Console (F3) or Editor (F2), full width up to the browser
         let meters = self.engine.read_meters();
         let holds = self.update_peak_holds(&meters);
         let allow_drop = !self.show_settings;
+        let playhead = self.engine.transport_position();
+        match self.lower {
+            Some(LowerView::Console) => {
+                egui::TopBottomPanel::bottom("s1_console_zone")
+                    .resizable(true)
+                    .default_height(392.0)
+                    .min_height(360.0)
+                    .frame(
+                        Frame::new()
+                            .fill(S1Colors::BG_DEEP)
+                            .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                            .inner_margin(Margin::same(0)),
+                    )
+                    .show(ctx, |ui| {
+                        let mut cstate = ConsoleState {
+                            selected_track_id: self.selected_track_id,
+                            meters: &meters,
+                            peak_holds: &holds,
+                            open_editor_ids: &open_editor_ids,
+                            available_plugins: &self.plugin_cache.plugins,
+                            dragging_plugin: &mut self.dragging_plugin,
+                            renaming_track: &mut self.renaming_track,
+                            narrow_mode: &mut self.console_narrow,
+                            allow_drop,
+                        };
+                        draw_console(ui, &mut self.session, &mut cstate, &mut actions);
+                    });
+            }
+            Some(LowerView::Editor) => {
+                egui::TopBottomPanel::bottom("s1_editor_zone")
+                    .resizable(true)
+                    .default_height(340.0)
+                    .min_height(180.0)
+                    .frame(
+                        Frame::new()
+                            .fill(S1Colors::BG_DEEP)
+                            .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                            .inner_margin(Margin::same(0)),
+                    )
+                    .show(ctx, |ui| {
+                        draw_piano_roll(
+                            ui,
+                            &mut self.session,
+                            &mut self.editor,
+                            &self.engine,
+                            playhead,
+                            &mut actions,
+                        );
+                    });
+            }
+            None => {}
+        }
+
+        // Left Inspector Panel (F4)
+        if self.show_inspector {
+            egui::SidePanel::left("s1_inspector")
+                .resizable(true)
+                .default_width(196.0)
+                .min_width(170.0)
+                .max_width(280.0)
+                .frame(
+                    Frame::new()
+                        .fill(S1Colors::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                        .inner_margin(Margin::same(8)),
+                )
+                .show(ctx, |ui| {
+                    draw_inspector(
+                        ui,
+                        &mut self.session,
+                        self.selected_track_id,
+                        &open_editor_ids,
+                        &self.plugin_cache.plugins,
+                        &mut actions,
+                    );
+                });
+        }
+
+        // Center: Arrange view
+        let file_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -867,19 +1131,47 @@ impl eframe::App for LightningDawApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                let mut cstate = ConsoleState {
-                    selected_track_id: self.selected_track_id,
-                    meters: &meters,
-                    peak_holds: &holds,
-                    open_editor_ids: &open_editor_ids,
-                    available_plugins: &self.plugin_cache.plugins,
-                    dragging_plugin: &mut self.dragging_plugin,
-                    renaming_track: &mut self.renaming_track,
-                    narrow_mode: &mut self.console_narrow,
-                    allow_drop,
-                };
-                draw_console(ui, &mut self.session, &mut cstate, &mut actions);
+                draw_arrange(
+                    ui,
+                    &mut self.session,
+                    &mut self.arrange,
+                    ArrangeCtx {
+                        pool: &self.engine.audio_pool,
+                        playhead,
+                        playing: self.engine.transport_playing(),
+                        selected_track_id: self.selected_track_id,
+                        dragging_plugin: &mut self.dragging_plugin,
+                        file_hover,
+                        allow_drop,
+                    },
+                    &mut actions,
+                );
             });
+
+        // Files dropped from Explorer: audio events where the pointer is
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let (track_id, beat) = match os_cursor_pos(ctx)
+                .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+                .map(|p| self.arrange.drop_target(p))
+                .unwrap_or(DropTarget::Outside)
+            {
+                DropTarget::Track(id, TrackKind::Audio, beat) => (Some(id), beat),
+                DropTarget::Track(_, _, beat) | DropTarget::NewTrack(beat) => (None, beat),
+                DropTarget::Outside => (None, playhead),
+            };
+            actions.push(UiAction::ImportAudioFiles {
+                paths: dropped,
+                track_id,
+                beat,
+            });
+        }
 
         // Settings Modal
         draw_settings_modal(
@@ -952,4 +1244,29 @@ impl eframe::App for LightningDawApp {
             }
         }
     }
+}
+
+/// Mouse position in window points, read from the OS. During a file drag from
+/// Explorer the window gets no mouse-move events, so egui's own position is stale.
+#[cfg(windows)]
+fn os_cursor_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    let (inner, native_ppp) =
+        ctx.input(|i| (i.viewport().inner_rect, i.viewport().native_pixels_per_point));
+    let inner = inner?;
+    let ppp = native_ppp.unwrap_or(1.0);
+    Some(egui::Pos2::new(
+        pt.x as f32 / ppp - inner.min.x,
+        pt.y as f32 / ppp - inner.min.y,
+    ))
+}
+
+#[cfg(not(windows))]
+fn os_cursor_pos(_ctx: &egui::Context) -> Option<egui::Pos2> {
+    None
 }

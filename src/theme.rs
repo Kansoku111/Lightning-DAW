@@ -128,6 +128,13 @@ pub fn apply_studio_one_theme(ctx: &egui::Context) {
     ctx.all_styles_mut(move |s| *s = style.clone());
 }
 
+/// Linear blend from `a` (t = 0) to `b` (t = 1).
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
 /// Readable text color (dark or white) on top of a saturated fill.
 pub fn text_on(fill: Color32) -> Color32 {
     let lum = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
@@ -207,6 +214,10 @@ pub enum S1Icon {
     Monitor,
     Metronome,
     Info,
+    Play,
+    Stop,
+    ToStart,
+    Loop,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -284,6 +295,59 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 [Pos2::new(c.x, c.y - 1.5), Pos2::new(c.x, c.y + 5.5)],
                 Stroke::new(2.0_f32, col),
             );
+        }
+        S1Icon::Play => {
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.5, c.y - 5.0),
+                    Pos2::new(c.x + 5.0, c.y),
+                    Pos2::new(c.x - 3.5, c.y + 5.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        S1Icon::Stop => {
+            p.rect_filled(Rect::from_center_size(c, Vec2::splat(8.0)), CornerRadius::ZERO, col);
+        }
+        S1Icon::ToStart => {
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(c.x - 5.0, c.y - 4.5), Pos2::new(c.x - 3.4, c.y + 4.5)),
+                CornerRadius::ZERO,
+                col,
+            );
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x + 4.5, c.y - 4.5),
+                    Pos2::new(c.x + 4.5, c.y + 4.5),
+                    Pos2::new(c.x - 2.5, c.y),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        S1Icon::Loop => {
+            let r = Rect::from_center_size(Pos2::new(c.x, c.y + 0.5), Vec2::new(11.0, 7.0));
+            p.add(Shape::line(
+                vec![
+                    Pos2::new(r.left() + 3.0, r.top()),
+                    Pos2::new(r.left(), r.top()),
+                    r.left_bottom(),
+                    r.right_bottom(),
+                    r.right_top(),
+                    Pos2::new(r.right() - 4.0, r.top()),
+                ],
+                stroke,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(r.right() - 6.5, r.top()),
+                    Pos2::new(r.right() - 3.0, r.top() - 3.0),
+                    Pos2::new(r.right() - 3.0, r.top() + 3.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
         }
     }
 }

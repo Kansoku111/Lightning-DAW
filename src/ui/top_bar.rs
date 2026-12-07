@@ -3,7 +3,7 @@ use crate::model::session::{Session, TrackId};
 use crate::theme::{
     flat_widgets, s1_icon_button, s1_tab_button, s1_toggle_button, S1Colors, S1Icon,
 };
-use crate::ui::{add_track_menu, UiAction};
+use crate::ui::{add_track_menu, format_bbt, LowerView, UiAction};
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
 };
@@ -23,6 +23,7 @@ pub fn draw_top_bar(
     show_browser: &mut bool,
     console_narrow: &mut bool,
     show_settings: &mut bool,
+    lower: &mut Option<LowerView>,
     actions: &mut Vec<UiAction>,
 ) {
     let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
@@ -74,6 +75,11 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 ui.separator();
+                if ui.button("オーディオファイルを読み込み…").clicked() {
+                    actions.push(UiAction::ImportAudioDialog);
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("オプション…").clicked() {
                     *show_settings = true;
                     ui.close_menu();
@@ -101,6 +107,21 @@ pub fn draw_top_bar(
                     *show_browser = !*show_browser;
                     ui.close_menu();
                 }
+                if ui
+                    .button(check(*lower == Some(LowerView::Editor), "Editor    F2"))
+                    .clicked()
+                {
+                    toggle_lower(lower, LowerView::Editor);
+                    ui.close_menu();
+                }
+                if ui
+                    .button(check(*lower == Some(LowerView::Console), "Console    F3"))
+                    .clicked()
+                {
+                    toggle_lower(lower, LowerView::Console);
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button(check(*console_narrow, "Narrow コンソール")).clicked() {
                     *console_narrow = !*console_narrow;
                     ui.close_menu();
@@ -136,14 +157,20 @@ pub fn draw_top_bar(
     });
 }
 
+/// F2 / F3 behaviour: show the view, or hide the lower zone when it is already shown.
+pub fn toggle_lower(lower: &mut Option<LowerView>, view: LowerView) {
+    *lower = if *lower == Some(view) { None } else { Some(view) };
+}
+
 /// Studio One style transport bar: performance + sample rate on the left,
-/// the tempo / metronome display in the center, the Browse switch on the right.
+/// transport + time + tempo in the center, Edit / Mix / Browse on the right.
 pub fn draw_bottom_transport(
     ui: &mut Ui,
     session: &mut Session,
     engine: &AudioEngine,
     status_message: &str,
     show_browser: &mut bool,
+    lower: &mut Option<LowerView>,
     actions: &mut Vec<UiAction>,
 ) {
     let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
@@ -211,11 +238,24 @@ pub fn draw_bottom_transport(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if s1_tab_button(ui, "Browse", *show_browser, Vec2::new(50.0, 22.0))
                 .on_hover_text("F5")
                 .clicked()
             {
                 *show_browser = !*show_browser;
+            }
+            if s1_tab_button(ui, "Mix", *lower == Some(LowerView::Console), Vec2::new(32.0, 22.0))
+                .on_hover_text("F3")
+                .clicked()
+            {
+                toggle_lower(lower, LowerView::Console);
+            }
+            if s1_tab_button(ui, "Edit", *lower == Some(LowerView::Editor), Vec2::new(32.0, 22.0))
+                .on_hover_text("F2")
+                .clicked()
+            {
+                toggle_lower(lower, LowerView::Editor);
             }
         });
     });
@@ -239,6 +279,50 @@ pub fn draw_bottom_transport(
         {
             actions.push(UiAction::ToggleAudioEngine);
         }
+
+        // Transport
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let playing = engine.transport_playing();
+        if s1_icon_button(ui, S1Icon::ToStart, false, S1Colors::ACCENT_BLUE, b)
+            .on_hover_text("Home")
+            .clicked()
+        {
+            actions.push(UiAction::Locate(0.0));
+        }
+        if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT_BLUE, b).clicked() {
+            engine.transport_stop();
+        }
+        if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::SYNCROOM_GREEN, b)
+            .on_hover_text("Space")
+            .clicked()
+        {
+            engine.transport_toggle();
+        }
+        if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT_BLUE, b)
+            .on_hover_text("/")
+            .clicked()
+        {
+            session.loop_enabled = !session.loop_enabled;
+        }
+        ui.spacing_mut().item_spacing.x = 8.0;
+
+        let pos = engine.transport_position();
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{:>9}", format_bbt(pos)))
+                    .font(FontId::monospace(14.0))
+                    .color(S1Colors::TEXT_PRIMARY),
+            )
+            .selectable(false),
+        );
+        let secs = pos * 60.0 / session.bpm.max(1.0) as f64;
+        ui.label(
+            RichText::new(format!("{}:{:06.3}", (secs / 60.0).floor() as i64, secs % 60.0))
+                .font(FontId::monospace(10.5))
+                .color(S1Colors::TEXT_MUTED),
+        );
+        ui.add_space(4.0);
 
         ui.label(
             RichText::new("4/4")
