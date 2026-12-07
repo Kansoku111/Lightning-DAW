@@ -143,7 +143,7 @@ impl MixerSnapshot {
                 solo_fed: solo_fed.contains(&t.id),
                 monitor: t.monitor,
                 arm: t.arm,
-                inserts: t.plugin_slots().map(|i| (i.id, i.enabled)).collect(),
+                inserts: t.plugin_slots().map(|i| (i.id, i.is_running())).collect(),
                 sends: t
                     .sends
                     .iter()

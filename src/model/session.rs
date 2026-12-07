@@ -138,6 +138,17 @@ pub struct InsertSlot {
     /// Optional serialized VST3 component state (base64 or hex)
     #[serde(default)]
     pub state_hex: Option<String>,
+    /// Deactivated (Studio One "無効化"): the plugin is unloaded and uses no CPU;
+    /// its settings stay in `state_hex` for when it is activated again.
+    #[serde(default)]
+    pub deactivated: bool,
+}
+
+impl InsertSlot {
+    /// Whether the plugin processes audio (loaded and not bypassed).
+    pub fn is_running(&self) -> bool {
+        self.enabled && !self.deactivated
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,7 +479,7 @@ impl Session {
     pub fn plugin_latency_samples(&self, latency: impl Fn(InsertId) -> u32) -> u32 {
         let chain = |t: &Track| -> u32 {
             t.plugin_slots()
-                .filter(|i| i.enabled)
+                .filter(|i| i.is_running())
                 .map(|i| latency(i.id))
                 .sum()
         };
@@ -653,6 +664,7 @@ mod tests {
             },
             enabled: true,
             state_hex: None,
+            deactivated: false,
         }
     }
 
@@ -669,11 +681,12 @@ mod tests {
         audio.inserts = vec![slot(3, PluginCategory::Instrument)];
         session.tracks.push(audio);
 
-        // Saved before the slot existed: no "instrument" key
+        // Saved before the slot and deactivation existed
         let json = serde_json::to_string(&session)
             .unwrap()
-            .replace("\"instrument\":null,", "");
-        assert!(!json.contains("\"instrument\""));
+            .replace("\"instrument\":null,", "")
+            .replace(",\"deactivated\":false", "");
+        assert!(!json.contains("\"instrument\"") && !json.contains("deactivated"));
         let mut restored: Session = serde_json::from_str(&json).expect("old session loads");
         restored.adopt_instrument_inserts();
 
@@ -681,6 +694,7 @@ mod tests {
         assert_eq!(inst.instrument.as_ref().map(|i| i.id), Some(1));
         assert_eq!(inst.inserts.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2]);
         assert_eq!(inst.plugin_slots().map(|i| i.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(inst.plugin_slots().all(|i| i.is_running()));
         // Only instrument tracks own an instrument slot
         assert!(restored.tracks[1].instrument.is_none());
         assert_eq!(restored.tracks[1].inserts.len(), 1);
@@ -721,6 +735,14 @@ mod tests {
         assert_eq!(session.plugin_latency_samples(lat), 50);
         session.tracks[0].inserts[0].enabled = false;
         assert_eq!(session.plugin_latency_samples(lat), 30);
+
+        // A deactivated plugin is unloaded: no latency either
+        session.tracks[1].inserts[0].deactivated = true;
+        assert_eq!(session.plugin_latency_samples(lat), 30);
+        session.tracks[2].inserts[0].deactivated = true;
+        assert_eq!(session.plugin_latency_samples(lat), 20);
+        session.tracks[1].inserts[0].deactivated = false;
+        session.tracks[2].inserts[0].deactivated = false;
 
         // Main inserts come on top of the longest path
         session.master.inserts = vec![slot(4, PluginCategory::Effect)]; // 40

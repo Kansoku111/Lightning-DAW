@@ -243,13 +243,22 @@ pub fn draw_inspector(
                         ui,
                         &ins.plugin.name,
                         ins.enabled,
+                        !ins.deactivated,
                         open_editor_ids.contains(&ins.id),
                         accent,
                     );
                     if slot.power_clicked {
-                        actions.push(UiAction::ToggleInsertBypass {
-                            track_id,
-                            insert_id: ins.id,
+                        // A deactivated plugin comes back with the power button
+                        actions.push(if ins.deactivated {
+                            UiAction::ToggleInsertActive {
+                                track_id,
+                                insert_id: ins.id,
+                            }
+                        } else {
+                            UiAction::ToggleInsertBypass {
+                                track_id,
+                                insert_id: ins.id,
+                            }
                         });
                     }
                     if slot.body.clicked() {
@@ -258,7 +267,7 @@ pub fn draw_inspector(
                             insert_id: ins.id,
                         });
                     }
-                    insert_context_menu(&slot.body, track_id, ins.id, ins.enabled, idx, len, actions);
+                    insert_context_menu(&slot.body, track_id, ins, idx, len, actions);
                 }
             });
 

@@ -134,6 +134,11 @@ pub enum UiAction {
         track_id: TrackId,
         insert_id: InsertId,
     },
+    /// Deactivate (unload, keeping the settings) or activate again
+    ToggleInsertActive {
+        track_id: TrackId,
+        insert_id: InsertId,
+    },
     AddSend {
         track_id: TrackId,
         target_bus_id: TrackId,
@@ -257,14 +262,15 @@ pub fn rack_header(ui: &mut Ui, title: &str, add_menu: impl FnOnce(&mut Ui)) {
 pub fn insert_context_menu(
     resp: &egui::Response,
     track_id: TrackId,
-    insert_id: InsertId,
-    enabled: bool,
+    ins: &InsertSlot,
     index: usize,
     len: usize,
     actions: &mut Vec<UiAction>,
 ) {
+    let insert_id = ins.id;
+    let (enabled, deactivated) = (ins.enabled, ins.deactivated);
     resp.context_menu(|ui| {
-        if ui.button("エディタを開く").clicked() {
+        if ui.add_enabled(!deactivated, egui::Button::new("編集...")).clicked() {
             actions.push(UiAction::OpenPluginEditor {
                 track_id,
                 insert_id,
@@ -272,7 +278,10 @@ pub fn insert_context_menu(
             ui.close_menu();
         }
         if ui
-            .button(if enabled { "バイパス" } else { "有効化" })
+            .add_enabled(
+                !deactivated,
+                egui::Button::new(if enabled { "バイパス" } else { "バイパス解除" }),
+            )
             .clicked()
         {
             actions.push(UiAction::ToggleInsertBypass {
@@ -298,6 +307,16 @@ pub fn insert_context_menu(
             ui.close_menu();
         }
         ui.separator();
+        if ui
+            .button(if deactivated { "有効化" } else { "無効化" })
+            .clicked()
+        {
+            actions.push(UiAction::ToggleInsertActive {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
         if ui.button("削除").clicked() {
             actions.push(UiAction::RemoveInsert {
                 track_id,
@@ -337,13 +356,23 @@ pub fn instrument_slot(
         ui,
         &ins.plugin.name,
         ins.enabled,
+        !ins.deactivated,
         editor_open,
         S1Colors::INSTRUMENT_VIOLET,
     );
+    // Like Studio One's instrument rack, the power button activates / deactivates.
+    // (A bypass from older songs is cleared first.)
     if slot.power_clicked {
-        actions.push(UiAction::ToggleInsertBypass {
-            track_id,
-            insert_id: ins.id,
+        actions.push(if !ins.deactivated && !ins.enabled {
+            UiAction::ToggleInsertBypass {
+                track_id,
+                insert_id: ins.id,
+            }
+        } else {
+            UiAction::ToggleInsertActive {
+                track_id,
+                insert_id: ins.id,
+            }
         });
     }
     let body = slot.body.on_hover_text(&ins.plugin.name);
@@ -354,20 +383,10 @@ pub fn instrument_slot(
             insert_id: ins.id,
         });
     }
-    let (insert_id, enabled) = (ins.id, ins.enabled);
+    let (insert_id, deactivated) = (ins.id, ins.deactivated);
     body.context_menu(|ui| {
-        if ui.button("エディタを開く").clicked() {
+        if ui.add_enabled(!deactivated, egui::Button::new("編集...")).clicked() {
             actions.push(UiAction::OpenPluginEditor {
-                track_id,
-                insert_id,
-            });
-            ui.close_menu();
-        }
-        if ui
-            .button(if enabled { "バイパス" } else { "有効化" })
-            .clicked()
-        {
-            actions.push(UiAction::ToggleInsertBypass {
                 track_id,
                 insert_id,
             });
@@ -380,6 +399,16 @@ pub fn instrument_slot(
             }
         });
         ui.separator();
+        if ui
+            .button(if deactivated { "有効化" } else { "無効化" })
+            .clicked()
+        {
+            actions.push(UiAction::ToggleInsertActive {
+                track_id,
+                insert_id,
+            });
+            ui.close_menu();
+        }
         if ui.button("削除").clicked() {
             actions.push(UiAction::RemoveInsert {
                 track_id,

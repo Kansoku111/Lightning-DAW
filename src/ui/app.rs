@@ -225,6 +225,27 @@ impl LightningDawApp {
     /// Puts a snapshot back, keeping the file path and device settings, and
     /// brings the plugin instances in line with it.
     fn restore_snapshot(&mut self, mut snap: Session) {
+        // A deactivated plugin holds its latest settings; an undo that brings it
+        // back should not fall back to older ones.
+        let kept: HashMap<InsertId, String> = self
+            .session
+            .tracks
+            .iter()
+            .chain(std::iter::once(&self.session.master))
+            .flat_map(|t| t.plugin_slots())
+            .filter(|i| i.deactivated)
+            .filter_map(|i| i.state_hex.clone().map(|h| (i.id, h)))
+            .collect();
+        for slot in snap
+            .tracks
+            .iter_mut()
+            .chain(std::iter::once(&mut snap.master))
+            .flat_map(|t| t.plugin_slots_mut())
+        {
+            if let Some(h) = kept.get(&slot.id) {
+                slot.state_hex = Some(h.clone());
+            }
+        }
         snap.file_path = self.session.file_path.clone();
         snap.audio_config = self.session.audio_config.clone();
         self.session = snap;
@@ -236,7 +257,7 @@ impl LightningDawApp {
             .tracks
             .iter()
             .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.plugin_slots().map(|i| i.id))
+            .flat_map(|t| t.plugin_slots().filter(|i| !i.deactivated).map(|i| i.id))
             .collect();
         self.engine.sync_session(&self.session);
         let stale: Vec<InsertId> = self
@@ -358,7 +379,7 @@ impl LightningDawApp {
             .tracks
             .iter()
             .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.plugin_slots().cloned().collect::<Vec<_>>())
+            .flat_map(|t| t.plugin_slots().filter(|i| !i.deactivated).cloned().collect::<Vec<_>>())
             .collect();
 
         for ins in all_inserts {
@@ -424,6 +445,68 @@ impl LightningDawApp {
                 Err(e) => {
                     self.status_message = format!("エディタ表示エラー: {}", e);
                 }
+            }
+        }
+    }
+
+    /// Studio One "無効化": unloads the plugin (no CPU, no latency) and keeps its
+    /// settings in the song; activating loads it again with those settings.
+    fn toggle_plugin_active(&mut self, track_id: TrackId, insert_id: InsertId) {
+        let Some(slot) = self
+            .session
+            .find_track(track_id)
+            .and_then(|t| t.plugin_slots().find(|i| i.id == insert_id))
+            .cloned()
+        else {
+            return;
+        };
+        if slot.deactivated {
+            if slot.plugin.is_syncroom() && !self.wait_retired_released() {
+                self.status_message = "前の SYNCROOM を終了中です。もう一度有効化してください".to_string();
+                return;
+            }
+            let sr = self.engine.actual_sample_rate;
+            let bs = self.engine.actual_buffer_size as usize;
+            match Vst3Instance::load(slot.plugin.clone(), sr, bs) {
+                Ok(mut inst) => {
+                    if let Some(ref hex) = slot.state_hex {
+                        inst.load_state_hex(hex);
+                        inst.refresh_latency();
+                    }
+                    self.register_plugin(insert_id, inst);
+                    self.set_deactivated(track_id, insert_id, false, None);
+                    self.status_message = format!("{} を有効化しました", slot.plugin.name);
+                }
+                Err(e) => {
+                    self.status_message =
+                        format!("プラグイン起動エラー ({}): {}", slot.plugin.name, e);
+                }
+            }
+        } else {
+            let inst = self.engine.plugins.lock().get(&insert_id).cloned();
+            let state = inst.and_then(|i| i.lock().save_state_hex());
+            self.set_deactivated(track_id, insert_id, true, state);
+            self.engine.sync_session(&self.session);
+            self.retire_plugins(&[insert_id]);
+            self.status_message = format!("{} を無効化しました", slot.plugin.name);
+        }
+    }
+
+    fn set_deactivated(
+        &mut self,
+        track_id: TrackId,
+        insert_id: InsertId,
+        deactivated: bool,
+        state: Option<String>,
+    ) {
+        if let Some(slot) = self
+            .session
+            .find_track_mut(track_id)
+            .and_then(|t| t.plugin_slots_mut().find(|i| i.id == insert_id))
+        {
+            slot.deactivated = deactivated;
+            if state.is_some() {
+                slot.state_hex = state;
             }
         }
     }
@@ -505,6 +588,7 @@ impl LightningDawApp {
                     plugin: plugin.clone(),
                     enabled: true,
                     state_hex: None,
+                    deactivated: false,
                 };
                 let mut replaced = None;
                 if let Some(tr) = self.session.find_track_mut(target) {
@@ -1004,6 +1088,12 @@ impl LightningDawApp {
                     insert_id,
                 } => {
                     self.open_plugin_editor(track_id, insert_id);
+                }
+                UiAction::ToggleInsertActive {
+                    track_id,
+                    insert_id,
+                } => {
+                    self.toggle_plugin_active(track_id, insert_id);
                 }
                 UiAction::AddSend {
                     track_id,

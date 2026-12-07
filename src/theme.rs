@@ -410,10 +410,12 @@ pub struct InsertSlotResponse {
 }
 
 /// Insert rack slot: [power dot][plugin name]. Click the name to open the editor.
+/// A deactivated plugin (`active` false) is drawn dimmer than a bypassed one.
 pub fn s1_insert_slot(
     ui: &mut Ui,
     name: &str,
     enabled: bool,
+    active: bool,
     editor_open: bool,
     accent: Color32,
 ) -> InsertSlotResponse {
@@ -445,13 +447,15 @@ pub fn s1_insert_slot(
                     accent,
                 );
             }
-            paint_power_dot(&p, pr.center(), enabled, accent, presp.hovered());
+            paint_power_dot(&p, pr.center(), enabled && active, accent, presp.hovered());
             p.text(
                 Pos2::new(br.left() + 1.0, br.center().y),
                 Align2::LEFT_CENTER,
                 name,
                 FontId::proportional(10.0),
-                if enabled {
+                if !active {
+                    S1Colors::TEXT_MUTED.gamma_multiply(0.55)
+                } else if enabled {
                     S1Colors::TEXT_PRIMARY
                 } else {
                     S1Colors::TEXT_MUTED
