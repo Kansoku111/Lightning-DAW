@@ -71,6 +71,8 @@ pub struct LightningDawApp {
     test_note_off_at: Option<Instant>,
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
     pending_drops: Vec<Arc<Mutex<Vst3Instance>>>,
+    /// Session plugins wait for retired instances to be released first
+    instantiate_pending: bool,
     peak_holds: HashMap<TrackId, PeakHoldEntry>,
 }
 
@@ -148,6 +150,7 @@ impl LightningDawApp {
             test_note_off_at: None,
             open_editors: HashMap::new(),
             pending_drops: Vec::new(),
+            instantiate_pending: false,
             peak_holds: HashMap::new(),
         };
 
@@ -247,9 +250,7 @@ impl LightningDawApp {
             .filter(|id| !wanted.contains(id))
             .collect();
         self.retire_plugins(&stale);
-        if !self.ui_only {
-            self.instantiate_all_session_plugins();
-        }
+        self.instantiate_all_session_plugins();
         if self.session.find_track(self.selected_track_id).is_none() {
             self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
         }
@@ -323,7 +324,33 @@ impl LightningDawApp {
         self.pending_drops.retain(|arc| Arc::strong_count(arc) > 1);
     }
 
+    /// Retired instances are released by the audio thread within a block or two.
+    fn wait_retired_released(&mut self) -> bool {
+        let until = Instant::now() + Duration::from_millis(300);
+        loop {
+            self.drain_pending_drops();
+            if self.pending_drops.is_empty() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn instantiate_all_session_plugins(&mut self) {
+        if self.ui_only {
+            return;
+        }
+        // A retired instance may still be alive on the audio thread; loading the
+        // same plugin again before it is gone can collide (SYNCROOM allows one).
+        self.drain_pending_drops();
+        if !self.pending_drops.is_empty() {
+            self.instantiate_pending = true;
+            return;
+        }
+        self.instantiate_pending = false;
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
 
@@ -412,6 +439,11 @@ impl LightningDawApp {
         plugin: PluginDescriptor,
     ) -> Option<InsertId> {
         self.session.find_track(track_id)?;
+        if plugin.is_syncroom() && !self.wait_retired_released() {
+            // SYNCROOM runs once per process: never load it next to one still alive
+            self.status_message = "前の SYNCROOM を終了中です。もう一度追加してください".to_string();
+            return None;
+        }
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
         match Vst3Instance::load(plugin.clone(), sr, bs) {
@@ -455,7 +487,19 @@ impl LightningDawApp {
     }
 
     /// Replaces the current session with a file (keeps the audio settings).
+    /// A take still being recorded belongs to the current song.
+    fn song_switch_blocked(&mut self) -> bool {
+        if self.recorder.is_some() {
+            self.status_message = "録音中は曲を切り替えられません".to_string();
+            return true;
+        }
+        false
+    }
+
     fn load_session(&mut self, path: PathBuf, instantiate: bool) {
+        if self.song_switch_blocked() {
+            return;
+        }
         match Session::load_from_file(path) {
             Ok(loaded) => {
                 let keep_audio_cfg = self.session.audio_config.clone();
@@ -655,6 +699,21 @@ impl LightningDawApp {
             self.status_message = "録音待機（●）のトラックがありません".to_string();
             return;
         }
+        let records_audio = self
+            .session
+            .tracks
+            .iter()
+            .any(|t| t.arm && t.kind == TrackKind::Audio);
+        if records_audio && self.engine.input_sample_rate != Some(self.engine.actual_sample_rate) {
+            self.status_message = match self.engine.input_sample_rate {
+                None => "入力デバイスがありません".to_string(),
+                Some(r) => format!(
+                    "入力 {} Hz と出力 {} Hz が違うため録音できません",
+                    r, self.engine.actual_sample_rate
+                ),
+            };
+            return;
+        }
         let _ = self.engine.drain_recorded();
         self.recorder = Some(Recorder::new(self.engine.transport_position()));
         self.engine.set_recording(true);
@@ -681,10 +740,24 @@ impl LightningDawApp {
         for m in msgs {
             rec.feed(m);
         }
-        if self.engine.transport_recording() && self.engine.transport_playing() {
+        if self.engine.transport_recording() {
             return;
         }
-        let rec = self.recorder.take().expect("checked");
+        if self.engine.is_running() {
+            // Wait until the audio thread has sent the whole take
+            let Some(total) = self.engine.take_closed_recording() else {
+                return;
+            };
+            for m in self.engine.drain_recorded() {
+                rec.feed(m);
+            }
+            rec.pad_to(total);
+        } else {
+            self.engine.abandon_recording();
+        }
+        let mut rec = self.recorder.take().expect("checked");
+        let lost_sec = rec.lost_frames as f64 / self.engine.actual_sample_rate.max(1) as f64;
+        rec.lost_frames = 0;
         let stop = self.engine.transport_position();
         let (audio, parts) = rec.finish(stop);
         let bpm = self.session.bpm.max(1.0) as f64;
@@ -753,6 +826,8 @@ impl LightningDawApp {
             format!("録音の保存に失敗: {}", errors.join(", "))
         } else if made == 0 {
             "録音された内容がありません".to_string()
+        } else if lost_sec > 0.0 {
+            format!("{} 件録音しました（{:.0} ms 欠落）", made, lost_sec * 1000.0)
         } else {
             format!("{} 件録音しました", made)
         };
@@ -952,6 +1027,9 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::NewSyncroomTemplate => {
+                    if self.song_switch_blocked() {
+                        continue;
+                    }
                     let keep_audio_cfg = self.session.audio_config.clone();
                     let sr = self
                         .plugin_cache
@@ -989,6 +1067,9 @@ impl LightningDawApp {
                     self.save_session_as();
                 }
                 UiAction::OpenSession => {
+                    if self.song_switch_blocked() {
+                        continue;
+                    }
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Lightning Session", &["ldaw"])
                         .pick_file()
@@ -1085,6 +1166,7 @@ impl LightningDawApp {
                 }
                 UiAction::ToggleAudioEngine => {
                     if self.engine.is_running() {
+                        self.engine.set_recording(false);
                         self.engine.stop();
                         self.test_note_off_at = None;
                         self.status_message = "Audio Engine 停止".to_string();
@@ -1101,6 +1183,8 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::ApplyAudioMidiSettings => {
+                    // The restarted stream cannot continue a take
+                    self.engine.set_recording(false);
                     let prev_sr = self.engine.actual_sample_rate;
                     self.devices = AudioEngine::list_devices();
                     self.midi_ports = MidiManager::list_input_ports();
@@ -1189,6 +1273,9 @@ impl eframe::App for LightningDawApp {
         ctx.request_repaint_after(Duration::from_millis(33));
 
         self.drain_pending_drops();
+        if self.instantiate_pending {
+            self.instantiate_all_session_plugins();
+        }
 
         if let Some(off_at) = self.test_note_off_at {
             if Instant::now() >= off_at {
@@ -1391,6 +1478,7 @@ impl eframe::App for LightningDawApp {
                     &mut self.lower,
                     !self.undo_stack.is_empty() || self.history_dirty,
                     !self.redo_stack.is_empty(),
+                    self.last_area,
                     &mut actions,
                 );
             });
@@ -1628,6 +1716,8 @@ impl eframe::App for LightningDawApp {
         let had_actions = !actions.is_empty();
         self.handle_actions(actions);
         self.poll_recording();
+        let editor_shown = self.lower == Some(LowerView::Editor) && self.editor.clip.is_some();
+        self.editor.release_previews(&self.engine, editor_shown);
         if let Some(text) = self.pending_copy_text.take() {
             ctx.copy_text(text);
         }

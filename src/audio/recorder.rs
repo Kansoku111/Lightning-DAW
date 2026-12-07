@@ -6,7 +6,10 @@ use std::collections::HashMap;
 /// Collects what the engine captured during one record pass.
 pub struct Recorder {
     pub start: f64,
-    audio: HashMap<TrackId, (f64, Vec<f32>)>,
+    /// (song position, first frame index, interleaved samples)
+    audio: HashMap<TrackId, (f64, u64, Vec<f32>)>,
+    /// Frames filled with silence because blocks never arrived
+    pub lost_frames: u64,
     midi: HashMap<TrackId, MidiTake>,
 }
 
@@ -38,6 +41,7 @@ impl Recorder {
             start,
             audio: HashMap::new(),
             midi: HashMap::new(),
+            lost_frames: 0,
         }
     }
 
@@ -46,13 +50,21 @@ impl Recorder {
             RecMsg::Audio {
                 track,
                 beat,
+                frame,
                 samples,
             } => {
-                self.audio
+                let (_, base, buf) = self
+                    .audio
                     .entry(track)
-                    .or_insert_with(|| (beat, Vec::new()))
-                    .1
-                    .extend_from_slice(&samples);
+                    .or_insert_with(|| (beat, frame, Vec::new()));
+                // Keep every block at its own position: a lost block becomes silence
+                let at = (frame.saturating_sub(*base) * 2) as usize;
+                if buf.len() < at {
+                    self.lost_frames += ((at - buf.len()) / 2) as u64;
+                    buf.resize(at, 0.0);
+                }
+                buf.truncate(at);
+                buf.extend_from_slice(&samples);
             }
             RecMsg::Midi { track, beat, event } => {
                 let take = self.midi.entry(track).or_default();
@@ -75,13 +87,24 @@ impl Recorder {
         }
     }
 
+    /// Fills blocks lost at the end of the take, so each take spans the whole pass.
+    pub fn pad_to(&mut self, total_frames: u64) {
+        for (_, base, buf) in self.audio.values_mut() {
+            let want = (total_frames.saturating_sub(*base) * 2) as usize;
+            if buf.len() < want {
+                self.lost_frames += ((want - buf.len()) / 2) as u64;
+                buf.resize(want, 0.0);
+            }
+        }
+    }
+
     /// Closes held notes at `stop` and returns audio takes and parts (bar-aligned).
     pub fn finish(self, stop: f64) -> (Vec<AudioTake>, Vec<MidiPart>) {
         let audio = self
             .audio
             .into_iter()
-            .filter(|(_, (_, s))| s.len() >= 2)
-            .map(|(track, (start, samples))| {
+            .filter(|(_, (_, _, s))| s.len() >= 2)
+            .map(|(track, (start, _, samples))| {
                 let left = samples.iter().step_by(2).copied().collect();
                 let right = samples.iter().skip(1).step_by(2).copied().collect();
                 AudioTake {
@@ -199,11 +222,13 @@ mod tests {
         r.feed(RecMsg::Audio {
             track: 3,
             beat: 2.0,
+            frame: 0,
             samples: vec![0.1, 0.2, 0.3, 0.4],
         });
         r.feed(RecMsg::Audio {
             track: 3,
             beat: 2.1,
+            frame: 2,
             samples: vec![0.5, 0.6],
         });
         let (audio, parts) = r.finish(3.0);
@@ -211,5 +236,29 @@ mod tests {
         assert_eq!(audio[0].start, 2.0);
         assert_eq!(audio[0].left, vec![0.1, 0.3, 0.5]);
         assert_eq!(audio[0].right, vec![0.2, 0.4, 0.6]);
+    }
+
+    #[test]
+    fn lost_block_becomes_silence_not_a_shift() {
+        let mut r = Recorder::new(0.0);
+        r.feed(RecMsg::Audio {
+            track: 1,
+            beat: 0.0,
+            frame: 0,
+            samples: vec![1.0, 1.0],
+        });
+        // frames 1..3 never arrived
+        r.feed(RecMsg::Audio {
+            track: 1,
+            beat: 0.1,
+            frame: 3,
+            samples: vec![0.5, 0.5],
+        });
+        assert_eq!(r.lost_frames, 2);
+        // and the last block never arrived either
+        r.pad_to(5);
+        assert_eq!(r.lost_frames, 3);
+        let (audio, _) = r.finish(1.0);
+        assert_eq!(audio[0].left, vec![1.0, 0.0, 0.0, 0.5, 0.0]);
     }
 }

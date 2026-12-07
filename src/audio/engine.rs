@@ -9,7 +9,7 @@ use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -179,6 +179,7 @@ pub(crate) const MAX_SEGMENTS: usize = 8;
 
 /// Splits a block wherever the playhead wraps at the loop end.
 /// Returns the number of segments and the song position after the block.
+#[cfg(test)]
 pub(crate) fn plan_segments(
     pos: f64,
     frames: usize,
@@ -186,16 +187,31 @@ pub(crate) fn plan_segments(
     loop_range: Option<(f64, f64)>,
     out: &mut [Segment; MAX_SEGMENTS],
 ) -> (usize, f64) {
+    plan_segments_from(pos, false, frames, samples_per_beat, loop_range, out).0
+}
+
+/// Like `plan_segments`, but `wrapped_in` marks the first segment as just wrapped
+/// (the previous block ended exactly on the loop end). Also returns whether this
+/// block ends exactly on the loop end, so the next block starts wrapped.
+pub(crate) fn plan_segments_from(
+    pos: f64,
+    wrapped_in: bool,
+    frames: usize,
+    samples_per_beat: f64,
+    loop_range: Option<(f64, f64)>,
+    out: &mut [Segment; MAX_SEGMENTS],
+) -> ((usize, f64), bool) {
     let mut n = 0;
     let mut off = 0;
     let mut beat = pos;
-    let mut wrapped = false;
+    let mut wrapped = wrapped_in;
+    let mut wrap_pending = false;
     while off < frames && n < MAX_SEGMENTS {
         let remain = frames - off;
         if let Some((ls, le)) = loop_range {
             if beat < le {
                 let to_end = ((le - beat) * samples_per_beat).ceil().max(1.0) as usize;
-                if to_end < remain {
+                if to_end <= remain {
                     out[n] = Segment {
                         off,
                         len: to_end,
@@ -206,6 +222,7 @@ pub(crate) fn plan_segments(
                     off += to_end;
                     beat = ls;
                     wrapped = true;
+                    wrap_pending = off == frames;
                     continue;
                 }
             }
@@ -220,13 +237,94 @@ pub(crate) fn plan_segments(
         beat += remain as f64 / samples_per_beat;
         off = frames;
     }
-    (n, beat)
+    ((n, beat), wrap_pending)
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeldNote {
     pub pitch: u8,
+    pub start: f64,
     pub end: f64,
+}
+
+/// After the parts changed: held notes that still exist take their new end,
+/// notes that were removed are released now (offset 0).
+pub(crate) fn reconcile_held(notes: &[RtNote], held: &mut Vec<HeldNote>, out: &mut Vec<(u32, MidiEvent)>) {
+    held.retain_mut(|h| {
+        let first = notes.partition_point(|n| n.start < h.start - 1e-9);
+        let found = notes[first..]
+            .iter()
+            .take_while(|n| n.start <= h.start + 1e-9)
+            .find(|n| n.pitch == h.pitch);
+        match found {
+            Some(n) => {
+                h.end = n.end;
+                true
+            }
+            None => {
+                out.push((0, note_off(h.pitch)));
+                false
+            }
+        }
+    });
+}
+
+/// Notes a plugin has actually received, so a note-off is never lost when the
+/// plugin is skipped for a block (bypassed, or busy on the UI thread).
+#[derive(Default)]
+pub(crate) struct InsertMidiState {
+    sounding: [u128; 16],
+    pending_off: Vec<(u8, u8)>,
+}
+
+impl InsertMidiState {
+    fn bit(note: u8) -> u128 {
+        1u128 << (note & 0x7F)
+    }
+
+    /// Releases that were held back while the plugin was skipped.
+    pub fn take_pending(&mut self, out: &mut Vec<(u32, MidiEvent)>) {
+        for (channel, note) in self.pending_off.drain(..) {
+            out.push((
+                0,
+                MidiEvent::NoteOff {
+                    channel,
+                    note,
+                    velocity: 0.0,
+                },
+            ));
+        }
+    }
+
+    /// The plugin processed these events.
+    pub fn delivered(&mut self, events: &[(u32, MidiEvent)]) {
+        for (_, ev) in events {
+            match *ev {
+                MidiEvent::NoteOn { channel, note, .. } => {
+                    self.sounding[(channel & 15) as usize] |= Self::bit(note)
+                }
+                MidiEvent::NoteOff { channel, note, .. } => {
+                    self.sounding[(channel & 15) as usize] &= !Self::bit(note)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The plugin was skipped: keep the note-offs it still needs.
+    pub fn skipped(&mut self, events: &[(u32, MidiEvent)]) {
+        for (_, ev) in events {
+            if let MidiEvent::NoteOff { channel, note, .. } = *ev {
+                let ch = (channel & 15) as usize;
+                if self.sounding[ch] & Self::bit(note) != 0 {
+                    self.sounding[ch] &= !Self::bit(note);
+                    if self.pending_off.len() < 256 {
+                        self.pending_off.push((channel, note));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn note_off(pitch: u8) -> MidiEvent {
@@ -274,6 +372,7 @@ pub(crate) fn note_events_for_segment(
         ));
         held.push(HeldNote {
             pitch: n.pitch,
+            start: n.start,
             end: n.end,
         });
     }
@@ -358,15 +457,28 @@ pub enum RecMsg {
     Audio {
         track: TrackId,
         beat: f64,
+        /// Frames recorded before this block (a gap means blocks were lost)
+        frame: u64,
         /// Interleaved stereo
         samples: Vec<f32>,
     },
 }
 
+// Record pass, handed between the UI and the audio thread
+const REC_IDLE: u8 = 0;
+/// UI asked to record; the audio thread has not started yet
+const REC_ARMED: u8 = 1;
+const REC_RUNNING: u8 = 2;
+/// UI asked to stop; the audio thread still has to close the take
+const REC_STOPPING: u8 = 3;
+/// Everything of the take has been sent; `rec_frames` holds its length
+const REC_CLOSED: u8 = 4;
+
 /// Play state shared between the UI and the audio thread. Positions are in beats.
 struct TransportShared {
     playing: AtomicBool,
-    recording: AtomicBool,
+    rec_state: AtomicU8,
+    rec_frames: AtomicU64,
     pos_bits: AtomicU64,
     locate_bits: AtomicU64,
 }
@@ -415,6 +527,8 @@ pub struct AudioEngine {
     pub actual_buffer_size: u32,
     pub active_output_name: String,
     pub active_input_name: String,
+    /// Rate the input stream runs at (None: no input)
+    pub input_sample_rate: Option<u32>,
     pub midi_tx: Sender<MidiEvent>,
     midi_rx: Receiver<MidiEvent>,
 }
@@ -436,7 +550,8 @@ impl AudioEngine {
             audio_pool,
             transport: Arc::new(TransportShared {
                 playing: AtomicBool::new(false),
-                recording: AtomicBool::new(false),
+                rec_state: AtomicU8::new(REC_IDLE),
+                rec_frames: AtomicU64::new(0),
                 pos_bits: AtomicU64::new(0.0_f64.to_bits()),
                 locate_bits: AtomicU64::new(NO_LOCATE),
             }),
@@ -453,6 +568,7 @@ impl AudioEngine {
             actual_sample_rate: initial_session.audio_config.sample_rate,
             actual_buffer_size: initial_session.audio_config.buffer_size,
             active_output_name: "Not started".to_string(),
+            input_sample_rate: None,
             active_input_name: "None".to_string(),
             midi_tx,
             midi_rx,
@@ -496,7 +612,7 @@ impl AudioEngine {
 
     /// Stop; a second stop returns to the start of the song.
     pub fn transport_stop(&self) {
-        self.transport.recording.store(false, Ordering::Release);
+        self.stop_recording();
         if !self.transport.playing.swap(false, Ordering::AcqRel) {
             self.transport_locate(0.0);
         }
@@ -504,7 +620,7 @@ impl AudioEngine {
 
     pub fn transport_toggle(&self) {
         if self.transport_playing() {
-            self.transport.recording.store(false, Ordering::Release);
+            self.stop_recording();
             self.transport.playing.store(false, Ordering::Release);
         } else {
             self.transport_play();
@@ -512,11 +628,48 @@ impl AudioEngine {
     }
 
     pub fn transport_recording(&self) -> bool {
-        self.transport.recording.load(Ordering::Relaxed)
+        matches!(
+            self.transport.rec_state.load(Ordering::Acquire),
+            REC_ARMED | REC_RUNNING
+        )
     }
 
     pub fn set_recording(&self, on: bool) {
-        self.transport.recording.store(on, Ordering::Release);
+        if on {
+            self.transport.rec_frames.store(0, Ordering::Relaxed);
+            self.transport.rec_state.store(REC_ARMED, Ordering::Release);
+        } else {
+            self.stop_recording();
+        }
+    }
+
+    fn stop_recording(&self) {
+        let st = &self.transport.rec_state;
+        if st
+            .compare_exchange(REC_ARMED, REC_CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let _ = st.compare_exchange(
+                REC_RUNNING,
+                REC_STOPPING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Length in frames of the finished take, once the audio thread has sent all of it.
+    pub fn take_closed_recording(&self) -> Option<u64> {
+        self.transport
+            .rec_state
+            .compare_exchange(REC_CLOSED, REC_IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| self.transport.rec_frames.load(Ordering::Acquire))
+    }
+
+    /// Forgets a pass the audio thread can no longer close (engine stopped).
+    pub fn abandon_recording(&self) {
+        self.transport.rec_state.store(REC_IDLE, Ordering::Release);
     }
 
     /// Input captured since the last call (armed tracks while recording).
@@ -565,6 +718,7 @@ impl AudioEngine {
     pub fn stop(&mut self) {
         self.output_stream = None;
         self.input_stream = None;
+        self.input_sample_rate = None;
         self.running.store(false, Ordering::SeqCst);
     }
 
@@ -602,6 +756,7 @@ impl AudioEngine {
         let (in_tx, in_rx) = bounded::<Vec<f32>>(8);
 
         let mut active_in_name = "None".to_string();
+        let mut active_in_rate = None;
         let in_device = if let Some(ref wanted) = cfg.input_device {
             host.input_devices()
                 .ok()
@@ -611,7 +766,23 @@ impl AudioEngine {
         };
 
         if let Some(in_dev) = in_device {
-            if let Ok(in_cfg) = in_dev.default_input_config() {
+            // Run the input at the output rate when the device allows it, so
+            // monitoring and recording keep their speed
+            let in_cfg = in_dev
+                .supported_input_configs()
+                .ok()
+                .and_then(|mut it| {
+                    it.find(|c| {
+                        matches!(c.sample_format(), SampleFormat::F32 | SampleFormat::I16)
+                            && c.min_sample_rate().0 <= sample_rate
+                            && c.max_sample_rate().0 >= sample_rate
+                    })
+                })
+                .map(|c| c.with_sample_rate(cpal::SampleRate(sample_rate)))
+                .map(Ok)
+                .unwrap_or_else(|| in_dev.default_input_config());
+            if let Ok(in_cfg) = in_cfg {
+                let in_rate = in_cfg.sample_rate().0;
                 let in_ch = in_cfg.channels() as usize;
                 let dev_name = in_dev.name().unwrap_or_else(|_| "Default Input".to_string());
                 let in_stream_cfg: StreamConfig = in_cfg.clone().into();
@@ -661,6 +832,7 @@ impl AudioEngine {
                     if s.play().is_ok() {
                         self.input_stream = Some(s);
                         active_in_name = dev_name;
+                        active_in_rate = Some(in_rate);
                     }
                 }
             }
@@ -694,6 +866,11 @@ impl AudioEngine {
         };
         let mut free_beat_samples: f64 = 0.0;
         let mut was_playing = false;
+        let mut rec_frame: u64 = 0;
+        let mut wrap_carry = false;
+        let mut held_reconcile = false;
+        let mut ins_midi: HashMap<InsertId, InsertMidiState> = HashMap::with_capacity(32);
+        let mut ins_events: Vec<(u32, MidiEvent)> = Vec::with_capacity(512);
         let mut segs = [Segment::default(); MAX_SEGMENTS];
         let mut held_notes: HashMap<TrackId, Vec<HeldNote>> = HashMap::with_capacity(16);
         let mut preview_batch: Vec<(TrackId, MidiEvent)> = Vec::with_capacity(32);
@@ -737,6 +914,7 @@ impl AudioEngine {
                     let old = std::mem::replace(&mut cached_snap, fresh);
                     let _ = retired_tx.try_send(old);
                     last_snap_ver = cur_snap_ver;
+                    held_reconcile = true;
                 }
             }
             let cur_plug_ver = plug_ver_ref.load(Ordering::Acquire);
@@ -755,19 +933,47 @@ impl AudioEngine {
             if locate != NO_LOCATE {
                 transport.pos_bits.store(locate, Ordering::Release);
                 flush_notes = true;
+                wrap_carry = false;
             }
             let playing = transport.playing.load(Ordering::Acquire);
-            let recording = playing && transport.recording.load(Ordering::Acquire);
             if was_playing && !playing {
                 flush_notes = true;
             }
             was_playing = playing;
+            let mut rec_state = transport.rec_state.load(Ordering::Acquire);
+            if rec_state == REC_ARMED
+                && playing
+                && transport
+                    .rec_state
+                    .compare_exchange(REC_ARMED, REC_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                rec_state = REC_RUNNING;
+                rec_frame = 0;
+            }
+            if rec_state == REC_STOPPING || (rec_state == REC_RUNNING && !playing) {
+                // Every block of the take was sent before this point
+                transport.rec_frames.store(rec_frame, Ordering::Release);
+                transport.rec_state.store(REC_CLOSED, Ordering::Release);
+                rec_state = REC_CLOSED;
+            }
+            let recording = playing && rec_state == REC_RUNNING;
             let block_pos = f64::from_bits(transport.pos_bits.load(Ordering::Acquire));
             let (seg_count, next_pos) = if playing {
                 // Recording runs straight through (no loop takes)
                 let loop_range = if recording { None } else { snap.loop_range };
-                plan_segments(block_pos, frames, samples_per_beat, loop_range, &mut segs)
+                let (planned, carry) = plan_segments_from(
+                    block_pos,
+                    wrap_carry,
+                    frames,
+                    samples_per_beat,
+                    loop_range,
+                    &mut segs,
+                );
+                wrap_carry = carry;
+                planned
             } else {
+                wrap_carry = false;
                 (0, block_pos)
             };
             let segs = &segs[..seg_count];
@@ -839,6 +1045,7 @@ impl AudioEngine {
                         let _ = rec_tx.try_send(RecMsg::Audio {
                             track: tr.id,
                             beat: block_pos,
+                            frame: rec_frame,
                             samples: take,
                         });
                     }
@@ -867,11 +1074,13 @@ impl AudioEngine {
                     && (tr.arm || tr.monitor);
 
                 filtered_midi.clear();
-                if flush_notes {
-                    if let Some(held) = held_notes.get_mut(&tr.id) {
+                if let Some(held) = held_notes.get_mut(&tr.id) {
+                    if flush_notes {
                         for h in held.drain(..) {
                             filtered_midi.push((0, note_off(h.pitch)));
                         }
+                    } else if held_reconcile {
+                        reconcile_held(&tr.notes, held, &mut filtered_midi);
                     }
                 }
                 if send_midi {
@@ -912,20 +1121,29 @@ impl AudioEngine {
                 });
 
                 for &(ins_id, enabled) in &tr.inserts {
-                    if !enabled {
-                        continue;
-                    }
-                    if let Some(inst_arc) = cached_plugins.get(&ins_id) {
-                        if let Some(mut inst) = inst_arc.try_lock() {
-                            inst.process_stereo(
-                                &mut work_l,
-                                &mut work_r,
-                                &filtered_midi,
-                                snap.bpm as f64,
-                                plugin_pos,
-                                plugin_ppq,
-                            );
+                    let state = ins_midi.entry(ins_id).or_default();
+                    let mut processed = false;
+                    if enabled {
+                        if let Some(inst_arc) = cached_plugins.get(&ins_id) {
+                            if let Some(mut inst) = inst_arc.try_lock() {
+                                ins_events.clear();
+                                state.take_pending(&mut ins_events);
+                                ins_events.extend_from_slice(&filtered_midi);
+                                inst.process_stereo(
+                                    &mut work_l,
+                                    &mut work_r,
+                                    &ins_events,
+                                    snap.bpm as f64,
+                                    plugin_pos,
+                                    plugin_ppq,
+                                );
+                                state.delivered(&ins_events);
+                                processed = true;
+                            }
                         }
+                    }
+                    if !processed {
+                        state.skipped(&filtered_midi);
                     }
                 }
 
@@ -1169,6 +1387,10 @@ impl AudioEngine {
             }
 
             sample_pos += frames as i64;
+            held_reconcile = false;
+            if recording {
+                rec_frame += frames as u64;
+            }
             if playing {
                 transport.pos_bits.store(next_pos.to_bits(), Ordering::Release);
             }
@@ -1246,6 +1468,7 @@ impl AudioEngine {
         self.actual_buffer_size = cfg.buffer_size;
         self.active_output_name = out_name;
         self.active_input_name = active_in_name;
+        self.input_sample_rate = active_in_rate;
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1262,6 +1485,59 @@ mod tests {
             pitch,
             velocity: 0.8,
         }
+    }
+
+    #[test]
+    fn loop_end_on_block_boundary_still_wraps() {
+        let mut segs = [Segment::default(); MAX_SEGMENTS];
+        // 50 frames left to the loop end and the block is exactly 50 frames long
+        let (n, next) = plan_segments(3.5, 50, 100.0, Some((0.0, 4.0)), &mut segs);
+        assert_eq!(n, 1);
+        assert_eq!(segs[0].len, 50);
+        assert_eq!(next, 0.0, "the next block must start at the loop start");
+    }
+
+    #[test]
+    fn wrap_carried_into_next_block_releases_notes() {
+        let mut segs = [Segment::default(); MAX_SEGMENTS];
+        let ((_, next), carry) =
+            plan_segments_from(3.5, false, 50, 100.0, Some((0.0, 4.0)), &mut segs);
+        assert!(carry);
+        let ((n, _), _) = plan_segments_from(next, carry, 10, 100.0, Some((0.0, 4.0)), &mut segs);
+        assert_eq!(n, 1);
+        assert!(segs[0].wrapped);
+    }
+
+    #[test]
+    fn edited_parts_update_held_notes() {
+        let mut held = vec![
+            HeldNote { pitch: 60, start: 0.0, end: 4.0 },
+            HeldNote { pitch: 64, start: 0.0, end: 4.0 },
+        ];
+        // 60 was shortened, 64 was deleted
+        let notes = [note(0.0, 1.0, 60)];
+        let mut out = Vec::new();
+        reconcile_held(&notes, &mut held, &mut out);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].end, 1.0);
+        assert!(matches!(out[..], [(0, MidiEvent::NoteOff { note: 64, .. })]));
+    }
+
+    #[test]
+    fn skipped_plugin_gets_its_note_off_later() {
+        let on = (0, MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 });
+        let off = (5, note_off(60));
+        let mut st = InsertMidiState::default();
+        st.delivered(&[on]);
+        st.skipped(&[off]); // bypassed / busy while the note ended
+        let mut out = Vec::new();
+        st.take_pending(&mut out);
+        assert!(matches!(out[..], [(0, MidiEvent::NoteOff { note: 60, .. })]));
+        // Not sounding any more: a second skip adds nothing
+        st.skipped(&[off]);
+        out.clear();
+        st.take_pending(&mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

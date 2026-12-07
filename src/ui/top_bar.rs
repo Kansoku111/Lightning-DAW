@@ -3,7 +3,7 @@ use crate::model::session::{Session, TrackId};
 use crate::theme::{
     flat_widgets, s1_icon_button, s1_tab_button, s1_toggle_button, S1Colors, S1Icon,
 };
-use crate::ui::{add_track_menu, format_bbt, EditCmd, LowerView, UiAction};
+use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, UiAction};
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
 };
@@ -26,6 +26,7 @@ pub fn draw_top_bar(
     lower: &mut Option<LowerView>,
     can_undo: bool,
     can_redo: bool,
+    edit_area: EditArea,
     actions: &mut Vec<UiAction>,
 ) {
     let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
@@ -113,7 +114,13 @@ pub fn draw_top_bar(
                     ("削除    Del", EditCmd::Delete),
                     ("すべて選択    Ctrl+A", EditCmd::SelectAll),
                 ] {
-                    if ui.button(label).clicked() {
+                    // Events have no multi-selection; notes cannot be split
+                    let works = match (edit_area, cmd) {
+                        (EditArea::Arrange, EditCmd::SelectAll) => false,
+                        (EditArea::Editor, EditCmd::Split) => false,
+                        _ => true,
+                    };
+                    if ui.add_enabled(works, egui::Button::new(label)).clicked() {
                         actions.push(UiAction::Edit(cmd, None));
                         ui.close_menu();
                     }

@@ -68,6 +68,21 @@ impl Default for EditorState {
 }
 
 impl EditorState {
+    /// Ends preview notes; runs every frame, also when the editor is hidden.
+    pub fn release_previews(&mut self, engine: &AudioEngine, shown: bool) {
+        if let Some((tid, pitch, until)) = self.note_preview {
+            if !shown || Instant::now() >= until {
+                engine.preview_note(tid, pitch, false);
+                self.note_preview = None;
+            }
+        }
+        if !shown {
+            if let Some((tid, pitch)) = self.key_preview.take() {
+                engine.preview_note(tid, pitch, false);
+            }
+        }
+    }
+
     pub fn open(&mut self, clip: &Clip) {
         self.clip = Some(clip.id);
         self.selected.clear();
@@ -117,13 +132,6 @@ pub fn draw_piano_roll(
         st.focused = ptr_pos.map(|p| full.contains(p)).unwrap_or(false);
     }
 
-    // Release previews
-    if let Some((tid, pitch, until)) = st.note_preview {
-        if Instant::now() >= until {
-            engine.preview_note(tid, pitch, false);
-            st.note_preview = None;
-        }
-    }
 
     let painter = ui.painter_at(full);
     painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP);
