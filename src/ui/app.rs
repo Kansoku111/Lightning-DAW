@@ -18,7 +18,7 @@ use crate::ui::inspector::draw_inspector;
 use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
-use crate::ui::{BrowserState, BrowserTab, ChannelStats, UiAction};
+use crate::ui::{BrowserState, BrowserTab, UiAction};
 use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
@@ -458,28 +458,14 @@ impl LightningDawApp {
         }
     }
 
-    /// Load and latency of every channel's active plugins (latency starts at 0 ms:
-    /// the audio device's own latency is not part of it).
-    fn channel_stats(&self) -> HashMap<TrackId, ChannelStats> {
-        let loads = self.engine.read_insert_loads();
-        let ms_per_sample = 1000.0 / self.engine.actual_sample_rate.max(1) as f32;
-        self.session
-            .tracks
-            .iter()
-            .chain(std::iter::once(&self.session.master))
-            .map(|t| {
-                let mut st = ChannelStats::default();
-                for ins in t.plugin_slots().filter(|i| i.enabled) {
-                    st.load += loads.get(&ins.id).copied().unwrap_or(0.0);
-                    st.latency_ms += self
-                        .plugin_latency
-                        .get(&ins.id)
-                        .map(|(n, _)| *n as f32 * ms_per_sample)
-                        .unwrap_or(0.0);
-                }
-                (t.id, st)
-            })
-            .collect()
+    /// Delay the plugins add on the way to the main output, in ms, like Studio One's
+    /// transport: the longest path through instruments, inserts, FX channels and the
+    /// main inserts. The audio device's own latency is not part of it, so it starts at 0.
+    fn plugin_latency_ms(&self) -> f32 {
+        let samples = self.session.plugin_latency_samples(|id| {
+            self.plugin_latency.get(&id).map(|(n, _)| *n).unwrap_or(0)
+        });
+        samples as f32 * 1000.0 / self.engine.actual_sample_rate.max(1) as f32
     }
 
     /// Effects go to the end of the insert chain. An instrument goes to the instrument
@@ -1501,6 +1487,7 @@ impl eframe::App for LightningDawApp {
         }
 
         // Bottom Studio One Transport & Panel Switcher Bar
+        let plugin_latency_ms = self.plugin_latency_ms();
         egui::TopBottomPanel::bottom("s1_bottom_transport")
             .frame(
                 Frame::new()
@@ -1513,6 +1500,7 @@ impl eframe::App for LightningDawApp {
                     ui,
                     &mut self.session,
                     &self.engine,
+                    plugin_latency_ms,
                     &self.status_message,
                     &mut self.show_browser,
                     &mut self.lower,
@@ -1521,7 +1509,6 @@ impl eframe::App for LightningDawApp {
             });
 
         let open_editor_ids: HashSet<InsertId> = self.open_editors.keys().copied().collect();
-        let channel_stats = self.channel_stats();
 
         // Right Plugin Browser Panel (F5)
         if self.show_browser {
@@ -1571,7 +1558,6 @@ impl eframe::App for LightningDawApp {
                             selected_track_id: self.selected_track_id,
                             meters: &meters,
                             peak_holds: &holds,
-                            stats: &channel_stats,
                             open_editor_ids: &open_editor_ids,
                             available_plugins: &self.plugin_cache.plugins,
                             dragging_plugin: &mut self.dragging_plugin,
@@ -1627,10 +1613,6 @@ impl eframe::App for LightningDawApp {
                         self.selected_track_id,
                         &open_editor_ids,
                         &self.plugin_cache.plugins,
-                        channel_stats
-                            .get(&self.selected_track_id)
-                            .copied()
-                            .unwrap_or_default(),
                         &mut actions,
                     );
                 });

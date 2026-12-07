@@ -308,37 +308,6 @@ pub fn insert_context_menu(
     });
 }
 
-/// Load and latency of a channel's plugins, in percent of the audio block and milliseconds.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ChannelStats {
-    pub load: f32,
-    pub latency_ms: f32,
-}
-
-/// Small "load  latency" line under an insert rack.
-pub fn rack_footer(ui: &mut Ui, stats: ChannelStats) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::Vec2::new(ui.available_width(), 12.0),
-        egui::Sense::hover(),
-    );
-    let font = egui::FontId::proportional(9.0);
-    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    p.text(
-        rect.left_center() + egui::vec2(3.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        format!("{:.1}%", stats.load),
-        font.clone(),
-        S1Colors::TEXT_MUTED,
-    );
-    p.text(
-        rect.right_center() - egui::vec2(3.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        format!("{:.1} ms", stats.latency_ms),
-        font,
-        S1Colors::TEXT_MUTED,
-    );
-}
-
 /// Instrument slot of an instrument track: the instrument (click for its editor),
 /// or "+" to pick one.
 pub fn instrument_slot(

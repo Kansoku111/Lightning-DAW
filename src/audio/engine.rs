@@ -534,8 +534,6 @@ pub struct AudioEngine {
     plugins_version: Arc<AtomicU64>,
     meters: Arc<Mutex<HashMap<TrackId, MeterLevels>>>,
     cpu_load_bits: Arc<AtomicU32>,
-    /// Share of the block time each plugin takes, in percent
-    insert_loads: Arc<Mutex<HashMap<InsertId, f32>>>,
     running: Arc<AtomicBool>,
     pub actual_sample_rate: u32,
     pub actual_buffer_size: u32,
@@ -578,7 +576,6 @@ impl AudioEngine {
             plugins_version: Arc::new(AtomicU64::new(1)),
             meters: Arc::new(Mutex::new(HashMap::new())),
             cpu_load_bits: Arc::new(AtomicU32::new(0)),
-            insert_loads: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             actual_sample_rate: initial_session.audio_config.sample_rate,
             actual_buffer_size: initial_session.audio_config.buffer_size,
@@ -726,14 +723,6 @@ impl AudioEngine {
         f32::from_bits(self.cpu_load_bits.load(Ordering::Relaxed))
     }
 
-    pub fn read_insert_loads(&self) -> HashMap<InsertId, f32> {
-        if self.is_running() {
-            self.insert_loads.lock().clone()
-        } else {
-            HashMap::new()
-        }
-    }
-
     pub fn read_meters(&self) -> HashMap<TrackId, MeterLevels> {
         self.meters.lock().clone()
     }
@@ -867,7 +856,6 @@ impl AudioEngine {
         let plug_ver_ref = Arc::clone(&self.plugins_version);
         let meters_ref = Arc::clone(&self.meters);
         let cpu_ref = Arc::clone(&self.cpu_load_bits);
-        let loads_ref = Arc::clone(&self.insert_loads);
         let midi_rx = self.midi_rx.clone();
         let preview_rx = self.preview_rx.clone();
         let transport = Arc::clone(&self.transport);
@@ -900,9 +888,6 @@ impl AudioEngine {
         let mut preview_batch: Vec<(TrackId, MidiEvent)> = Vec::with_capacity(32);
         let mut input_carry: Vec<f32> = Vec::with_capacity(4096);
         let mut smoothed_cpu: f32 = 0.0;
-        // Seconds each plugin spent in this block
-        let mut ins_time: HashMap<InsertId, f32> = HashMap::with_capacity(32);
-        let mut ins_load: HashMap<InsertId, f32> = HashMap::with_capacity(32);
 
         let mut work_l: Vec<f32> = Vec::with_capacity(2048);
         let mut work_r: Vec<f32> = Vec::with_capacity(2048);
@@ -949,10 +934,8 @@ impl AudioEngine {
                 if let Some(guard) = plugins_ref.try_lock() {
                     cached_plugins = guard.clone();
                     last_plug_ver = cur_plug_ver;
-                    ins_load.retain(|id, _| cached_plugins.contains_key(id));
                 }
             }
-            ins_time.clear();
             let snap: &MixerSnapshot = &cached_snap;
 
             // Transport
@@ -1155,7 +1138,6 @@ impl AudioEngine {
                                 ins_events.clear();
                                 state.take_pending(&mut ins_events);
                                 ins_events.extend_from_slice(&filtered_midi);
-                                let t = Instant::now();
                                 inst.process_stereo(
                                     &mut work_l,
                                     &mut work_r,
@@ -1164,7 +1146,6 @@ impl AudioEngine {
                                     plugin_pos,
                                     plugin_ppq,
                                 );
-                                ins_time.insert(ins_id, t.elapsed().as_secs_f32());
                                 state.delivered(&ins_events);
                                 processed = true;
                             }
@@ -1266,7 +1247,6 @@ impl AudioEngine {
                         }
                         if let Some(inst_arc) = cached_plugins.get(&ins_id) {
                             if let Some(mut inst) = inst_arc.try_lock() {
-                                let t = Instant::now();
                                 inst.process_stereo(
                                     &mut work_l,
                                     &mut work_r,
@@ -1275,7 +1255,6 @@ impl AudioEngine {
                                     plugin_pos,
                                     plugin_ppq,
                                 );
-                                ins_time.insert(ins_id, t.elapsed().as_secs_f32());
                             }
                         }
                     }
@@ -1328,7 +1307,6 @@ impl AudioEngine {
                 }
                 if let Some(inst_arc) = cached_plugins.get(&ins_id) {
                     if let Some(mut inst) = inst_arc.try_lock() {
-                        let t = Instant::now();
                         inst.process_stereo(
                             &mut master_l,
                             &mut master_r,
@@ -1337,7 +1315,6 @@ impl AudioEngine {
                             plugin_pos,
                             plugin_ppq,
                         );
-                        ins_time.insert(ins_id, t.elapsed().as_secs_f32());
                     }
                 }
             }
@@ -1427,20 +1404,6 @@ impl AudioEngine {
             let load = ((elapsed_sec / budget_sec.max(1e-6)) * 100.0).clamp(0.0, 999.0);
             smoothed_cpu = smoothed_cpu * 0.9 + load * 0.1;
             cpu_ref.store(smoothed_cpu.to_bits(), Ordering::Relaxed);
-
-            // Bypassed or removed plugins fall back to zero
-            let inv_budget = 100.0 / budget_sec.max(1e-6);
-            for (id, v) in ins_load.iter_mut() {
-                let now = ins_time.get(id).copied().unwrap_or(0.0) * inv_budget;
-                *v = *v * 0.9 + now * 0.1;
-            }
-            for (&id, &sec) in &ins_time {
-                ins_load.entry(id).or_insert(sec * inv_budget);
-            }
-            if let Some(mut g) = loads_ref.try_lock() {
-                g.clear();
-                g.extend(ins_load.iter().map(|(&k, &v)| (k, v)));
-            }
         };
 
         let mut tmp_l = vec![0.0_f32; 2048];

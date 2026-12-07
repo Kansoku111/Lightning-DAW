@@ -5,7 +5,8 @@ use crate::theme::{
 };
 use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, UiAction};
 use egui::{
-    Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+    Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2,
 };
 
 const BAR_H: f32 = 24.0;
@@ -194,6 +195,7 @@ pub fn draw_bottom_transport(
     ui: &mut Ui,
     session: &mut Session,
     engine: &AudioEngine,
+    plugin_latency_ms: f32,
     status_message: &str,
     show_browser: &mut bool,
     lower: &mut Option<LowerView>,
@@ -221,6 +223,12 @@ pub fn draw_bottom_transport(
         let (cpu_rect, cpu_resp) = ui.allocate_exact_size(Vec2::new(44.0, 8.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(cpu_rect, CornerRadius::same(1), S1Colors::BG_LCD);
+        p.rect_stroke(
+            cpu_rect,
+            CornerRadius::same(1),
+            Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE),
+            StrokeKind::Outside,
+        );
         let fill_w = (cpu / 100.0).clamp(0.0, 1.0) * cpu_rect.width();
         if fill_w > 0.5 {
             p.rect_filled(
@@ -237,10 +245,10 @@ pub fn draw_bottom_transport(
         }
         cpu_resp.on_hover_text(format!("CPU {:.0}%", cpu));
 
+        // Plugin latency only (Studio One style): 0 ms until a plugin adds delay
         let sr = engine.actual_sample_rate as f32;
-        let latency_ms = engine.actual_buffer_size as f32 / sr.max(1.0) * 1000.0;
         ui.label(
-            RichText::new(format!("{:.1} kHz   {:.1} ms", sr / 1000.0, latency_ms))
+            RichText::new(format!("{:.1} kHz   {:.1} ms", sr / 1000.0, plugin_latency_ms))
                 .size(10.5)
                 .color(S1Colors::TEXT_SECONDARY),
         );

@@ -462,6 +462,46 @@ impl Session {
         Ok(session)
     }
 
+    /// Delay the plugins add on the way to the main output, in samples: the longest
+    /// path through a channel's active plugins, the FX channels it feeds (output or
+    /// enabled send) and the main inserts. `latency` gives each plugin's own delay.
+    pub fn plugin_latency_samples(&self, latency: impl Fn(InsertId) -> u32) -> u32 {
+        let chain = |t: &Track| -> u32 {
+            t.plugin_slots()
+                .filter(|i| i.enabled)
+                .map(|i| latency(i.id))
+                .sum()
+        };
+        // From a channel's input to the main bus; None when it never gets there
+        fn to_main(s: &Session, t: &Track, chain: &dyn Fn(&Track) -> u32, depth: u8) -> Option<u32> {
+            if depth > 32 {
+                return None; // routing loop
+            }
+            let via_bus = |id: TrackId| {
+                s.tracks
+                    .iter()
+                    .find(|b| b.id == id && b.kind == TrackKind::FxBus)
+                    .and_then(|b| to_main(s, b, chain, depth + 1))
+            };
+            let mut best = match t.output {
+                TrackOutputRoute::Master => Some(0),
+                TrackOutputRoute::Bus(id) => via_bus(id),
+                TrackOutputRoute::None => None,
+            };
+            for send in t.sends.iter().filter(|sd| sd.enabled) {
+                best = best.max(via_bus(send.target_bus_id));
+            }
+            best.map(|rest| chain(t) + rest)
+        }
+        let longest = self
+            .tracks
+            .iter()
+            .filter_map(|t| to_main(self, t, &chain, 0))
+            .max()
+            .unwrap_or(0);
+        longest + chain(&self.master)
+    }
+
     pub fn adopt_instrument_inserts(&mut self) {
         for t in &mut self.tracks {
             t.adopt_instrument_insert();
@@ -644,6 +684,53 @@ mod tests {
         // Only instrument tracks own an instrument slot
         assert!(restored.tracks[1].instrument.is_none());
         assert_eq!(restored.tracks[1].inserts.len(), 1);
+    }
+
+    #[test]
+    fn plugin_latency_is_the_longest_path_to_main() {
+        let mut session = Session::new_song();
+        // Latency of insert N is N * 10 samples
+        let lat = |id: InsertId| id as u32 * 10;
+        assert_eq!(session.plugin_latency_samples(lat), 0, "empty song starts at 0");
+
+        let mut verb = session.create_track("Verb", TrackKind::FxBus);
+        verb.inserts = vec![slot(5, PluginCategory::Effect)]; // 50
+        let verb_id = verb.id;
+        session.tracks.push(verb);
+
+        let mut inst = session.create_track("Inst", TrackKind::Instrument);
+        inst.instrument = Some(slot(2, PluginCategory::Instrument)); // 20
+        inst.inserts = vec![slot(1, PluginCategory::Effect)]; // 10
+        session.tracks.push(inst);
+        assert_eq!(session.plugin_latency_samples(lat), 50);
+
+        let mut vox = session.create_track("Vox", TrackKind::Audio);
+        vox.inserts = vec![slot(3, PluginCategory::Effect)]; // 30
+        vox.sends.push(SendSlot {
+            target_bus_id: verb_id,
+            level_db: 0.0,
+            enabled: true,
+            pre_fader: false,
+        });
+        session.tracks.push(vox);
+        // Vox -> Verb -> Main: 30 + 50
+        assert_eq!(session.plugin_latency_samples(lat), 80);
+
+        // Disabled plugins and sends add nothing
+        session.tracks[2].sends[0].enabled = false;
+        assert_eq!(session.plugin_latency_samples(lat), 50);
+        session.tracks[0].inserts[0].enabled = false;
+        assert_eq!(session.plugin_latency_samples(lat), 30);
+
+        // Main inserts come on top of the longest path
+        session.master.inserts = vec![slot(4, PluginCategory::Effect)]; // 40
+        assert_eq!(session.plugin_latency_samples(lat), 70);
+
+        // A routing loop does not hang
+        let verb = session.find_track_mut(verb_id).unwrap();
+        verb.output = TrackOutputRoute::Bus(verb_id);
+        session.tracks[2].sends[0].enabled = true;
+        assert_eq!(session.plugin_latency_samples(lat), 70);
     }
 
     #[test]

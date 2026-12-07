@@ -7,8 +7,8 @@ use crate::theme::{
     s1_toggle_button, S1Colors, S1Icon,
 };
 use crate::ui::{
-    insert_context_menu, instrument_slot, plugin_pick_menu, rack_footer, rack_header,
-    track_color_swatches, ChannelStats, PickKind, UiAction,
+    insert_context_menu, instrument_slot, plugin_pick_menu, rack_header, track_color_swatches,
+    PickKind, UiAction,
 };
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Ui, Vec2,
@@ -50,7 +50,6 @@ pub fn draw_inspector(
     selected_track_id: TrackId,
     open_editor_ids: &HashSet<InsertId>,
     plugins: &[PluginDescriptor],
-    stats: ChannelStats,
     actions: &mut Vec<UiAction>,
 ) {
     let buses = session.buses();
@@ -261,7 +260,6 @@ pub fn draw_inspector(
                     }
                     insert_context_menu(&slot.body, track_id, ins.id, ins.enabled, idx, len, actions);
                 }
-                rack_footer(ui, stats);
             });
 
             // Sends

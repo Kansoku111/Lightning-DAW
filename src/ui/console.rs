@@ -9,8 +9,8 @@ use crate::theme::{
     S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
-    add_track_menu, insert_context_menu, instrument_slot, plugin_pick_menu, rack_footer,
-    rack_header, track_color_swatches, ChannelStats, PickKind, UiAction,
+    add_track_menu, insert_context_menu, instrument_slot, plugin_pick_menu, rack_header,
+    track_color_swatches, PickKind, UiAction,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
@@ -26,8 +26,6 @@ const PAD: f32 = 4.0;
 const NAME_H: f32 = 22.0;
 const IO_H: f32 = 17.0;
 const BTN_H: f32 = 18.0;
-/// Load / latency line at the bottom of the insert rack (plus its spacing).
-const FOOTER_H: f32 = 13.0;
 /// Height of everything in the lower strip section except the fader itself.
 const BOTTOM_FIXED: f32 = 156.0;
 
@@ -35,7 +33,6 @@ pub struct ConsoleState<'a> {
     pub selected_track_id: TrackId,
     pub meters: &'a HashMap<TrackId, MeterLevels>,
     pub peak_holds: &'a HashMap<TrackId, (f32, f32)>,
-    pub stats: &'a HashMap<TrackId, ChannelStats>,
     pub open_editor_ids: &'a HashSet<InsertId>,
     pub available_plugins: &'a [PluginDescriptor],
     pub dragging_plugin: &'a mut Option<PluginDescriptor>,
@@ -48,7 +45,6 @@ struct StripCtx<'a> {
     buses: &'a [(TrackId, String, TrackKind)],
     open_editor_ids: &'a HashSet<InsertId>,
     plugins: &'a [PluginDescriptor],
-    stats: &'a HashMap<TrackId, ChannelStats>,
     allow_drop: bool,
     strip_h: f32,
     narrow: bool,
@@ -74,7 +70,6 @@ pub fn draw_console(
             buses: &buses,
             open_editor_ids: state.open_editor_ids,
             plugins: state.available_plugins,
-            stats: state.stats,
             allow_drop: state.allow_drop,
             strip_h: h,
             narrow: *state.narrow_mode,
@@ -315,12 +310,9 @@ fn draw_channel_strip(
                 ui.close_menu();
             }
         });
-        let list_h = (rack.available_height() - FOOTER_H).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt(("ins_scroll", track_id))
             .auto_shrink([false, false])
-            .max_height(list_h)
-            .min_scrolled_height(list_h)
             .show(&mut rack, |ui| {
                 let len = track.inserts.len();
                 for (idx, ins) in track.inserts.iter().enumerate() {
@@ -349,8 +341,6 @@ fn draw_channel_strip(
                     insert_context_menu(&body, track_id, ins.id, ins.enabled, idx, len, actions);
                 }
             });
-        rack.add_space((rack.available_height() - FOOTER_H).max(0.0));
-        rack_footer(&mut rack, cx.stats.get(&track_id).copied().unwrap_or_default());
 
         if has_sends {
             let sends_rect = Rect::from_min_max(
