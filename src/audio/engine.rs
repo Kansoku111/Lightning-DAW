@@ -1,4 +1,5 @@
 use crate::audio::media::{AudioData, AudioPool};
+use crate::model::automation::{fader_norm_to_db, value_at, AutoMode, ParamTarget, Point};
 use crate::model::render::event_level;
 use crate::model::session::{
     db_to_linear, AudioConfig, AudioInputRoute, ClipContent, InsertId, Session, TrackId,
@@ -9,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,7 +51,50 @@ struct TrackRuntime {
     fx_clips: Vec<RtAudioClip>,
     /// Sorted by start
     notes: Vec<RtNote>,
+    auto: RtAutomation,
 }
+
+/// The envelopes of a track that are being read.
+#[derive(Clone, Default)]
+struct RtAutomation {
+    volume: Vec<Point>,
+    pan: Vec<Point>,
+    params: Vec<(InsertId, u32, Vec<Point>)>,
+}
+
+impl RtAutomation {
+    /// Envelopes of `t`, without the ones whose control is being held.
+    fn of(t: &crate::model::session::Track, held: &HeldParams) -> Self {
+        let mut out = Self::default();
+        if t.auto_mode == AutoMode::Off {
+            return out;
+        }
+        for e in &t.automation {
+            if e.points.is_empty() || held.contains(&(t.id, e.target)) {
+                continue;
+            }
+            match e.target {
+                ParamTarget::Volume => out.volume = e.points.clone(),
+                ParamTarget::Pan => out.pan = e.points.clone(),
+                ParamTarget::Plugin { insert, param } => {
+                    out.params.push((insert, param, e.points.clone()))
+                }
+            }
+        }
+        out
+    }
+
+    /// Fader gain and pan at `beat`.
+    fn mix(&self, volume: f32, pan: f32, beat: f64) -> (f32, f32) {
+        (
+            value_at(&self.volume, beat).map_or(volume, |v| db_to_linear(fader_norm_to_db(v))),
+            value_at(&self.pan, beat).map_or(pan, |v| v * 2.0 - 1.0),
+        )
+    }
+}
+
+/// Parameters the user is holding: their envelopes wait.
+pub type HeldParams = HashSet<(TrackId, ParamTarget)>;
 
 #[derive(Clone)]
 pub(crate) struct RtAudioClip {
@@ -140,7 +184,7 @@ fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<R
 }
 
 impl MixerSnapshot {
-    fn from_session(s: &Session, pool: &mut AudioPool) -> Self {
+    fn from_session(s: &Session, pool: &mut AudioPool, held: &HeldParams) -> Self {
         let any_solo = s.tracks.iter().any(|t| t.solo);
         let solo_fed = s.solo_fed_buses();
         let bus_order = s
@@ -181,6 +225,7 @@ impl MixerSnapshot {
                 fx_clips: audio_clips.iter().filter(|c| !c.fx.is_empty()).cloned().collect(),
                 audio_clips: audio_clips.into_iter().filter(|c| c.fx.is_empty()).collect(),
                 notes,
+                auto: RtAutomation::of(t, held),
             }
         };
 
@@ -714,6 +759,8 @@ fn make_renderer(
         plugins_ref.lock().clone();
     let mut last_plug_ver = plug_ver_ref.load(Ordering::Acquire);
     let mut prev_gains: HashMap<TrackId, (f32, f32)> = HashMap::with_capacity(16);
+    // Automated plugin parameters as last sent
+    let mut sent_params: HashMap<(InsertId, u32), f32> = HashMap::with_capacity(64);
 
     let mut sample_pos: i64 = 0;
     let mut metro = Metro {
@@ -777,6 +824,8 @@ fn make_renderer(
                 let old = std::mem::replace(&mut cached_snap, fresh);
                 let _ = retired_tx.try_send(old);
                 last_snap_ver = cur_snap_ver;
+                // A released control may have moved its parameter
+                sent_params.clear();
                 held_reconcile = true;
             }
         }
@@ -877,6 +926,24 @@ fn make_renderer(
         } else {
             (sample_pos, None)
         };
+        // Automation: where this block ends, or the cursor while stopped
+        let auto_beat = if playing && cin < frames {
+            block_pos + (frames - cin) as f64 / samples_per_beat
+        } else {
+            block_pos
+        };
+        for (insert, param, points) in snap.tracks.iter().flat_map(|t| &t.auto.params) {
+            let Some(value) = value_at(points, auto_beat) else {
+                continue;
+            };
+            if sent_params.get(&(*insert, *param)) == Some(&value) {
+                continue;
+            }
+            if let Some(mut inst) = cached_plugins.get(insert).and_then(|i| i.try_lock()) {
+                inst.queue_param(*param, value);
+                sent_params.insert((*insert, *param), value);
+            }
+        }
 
         work_l.resize(frames, 0.0);
         work_r.resize(frames, 0.0);
@@ -1105,9 +1172,10 @@ fn make_renderer(
             }
 
             let audible = !tr.mute && (!snap.any_solo || tr.solo);
-            let (pl, pr) = pan_gains(tr.pan);
-            let target_l = if audible { tr.volume * pl } else { 0.0 };
-            let target_r = if audible { tr.volume * pr } else { 0.0 };
+            let (volume, pan) = tr.auto.mix(tr.volume, tr.pan, auto_beat);
+            let (pl, pr) = pan_gains(pan);
+            let target_l = if audible { volume * pl } else { 0.0 };
+            let target_r = if audible { volume * pr } else { 0.0 };
             let (start_l, start_r) = prev_gains
                 .insert(tr.id, (target_l, target_r))
                 .unwrap_or((target_l, target_r));
@@ -1370,6 +1438,8 @@ fn make_renderer(
 }
 
 pub struct AudioEngine {
+    /// Parameters whose envelopes wait because the user is holding them
+    pub held_params: HeldParams,
     output_stream: Option<Stream>,
     input_stream: Option<Stream>,
     snapshot: Arc<Mutex<Arc<MixerSnapshot>>>,
@@ -1408,7 +1478,8 @@ impl AudioEngine {
         let (rec_tx, rec_rx) = bounded(8192);
         let (retro_tx, retro_rx) = bounded(1024);
         let mut audio_pool = AudioPool::default();
-        let first = MixerSnapshot::from_session(initial_session, &mut audio_pool);
+        let first =
+            MixerSnapshot::from_session(initial_session, &mut audio_pool, &HeldParams::new());
         Self {
             output_stream: None,
             input_stream: None,
@@ -1436,6 +1507,7 @@ impl AudioEngine {
             active_input_name: "None".to_string(),
             midi_tx,
             midi_rx,
+            held_params: HeldParams::new(),
         }
     }
 
@@ -1457,7 +1529,11 @@ impl AudioEngine {
 
     pub fn sync_session(&mut self, session: &Session) {
         while self.retired_rx.try_recv().is_ok() {}
-        let fresh = Arc::new(MixerSnapshot::from_session(session, &mut self.audio_pool));
+        let fresh = Arc::new(MixerSnapshot::from_session(
+            session,
+            &mut self.audio_pool,
+            &self.held_params,
+        ));
         // Takes do not play, but the arrangement draws them
         for clip in session.tracks.iter().flat_map(|t| &t.layers).flat_map(|l| &l.clips) {
             if let ClipContent::Audio { path, .. } = &clip.content {
@@ -1614,7 +1690,8 @@ impl AudioEngine {
         let sample_rate = self.actual_sample_rate.max(1);
         let mut song = session.clone();
         song.cut_at(end);
-        let mut snap = MixerSnapshot::from_session(&song, &mut self.audio_pool);
+        let mut snap =
+            MixerSnapshot::from_session(&song, &mut self.audio_pool, &HeldParams::new());
         snap.limit = false;
         snap.metronome_enabled = false;
         snap.loop_range = None;

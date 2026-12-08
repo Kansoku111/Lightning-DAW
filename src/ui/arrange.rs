@@ -11,6 +11,7 @@ use crate::model::takes::{pieces, same_material};
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
+use crate::ui::automation_lane::{draw_choosers, draw_lanes, LaneState, LaneView};
 use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
 use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
@@ -71,6 +72,8 @@ pub struct ArrangeState {
     pub layer_range: Option<LayerRange>,
     /// Being dragged out: (track, layer, where it started)
     layer_drag: Option<(TrackId, u32, f64)>,
+    /// Automation over the lanes
+    pub lane: LaneState,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -236,6 +239,26 @@ impl ClipDrag {
                 actions.push(UiAction::SelectTrack(track));
             }
             move_to_track(session, clip, track);
+        }
+    }
+
+    /// The mouse is let go: Ripple Edit moves the other events, and automation
+    /// goes with the events that moved.
+    fn finish(&self, session: &mut Session) {
+        let mut places = session.event_places();
+        if self.mode == DragMode::Move {
+            for p in &mut places {
+                if let Some(i) = self.items.iter().find(|i| i.clip == p.0) {
+                    *p = (i.clip, i.track, i.start, i.len);
+                }
+            }
+        }
+        if session.ripple_edit {
+            self.ripple(session);
+        }
+        // Trimming a start does not move what the event plays
+        if self.mode != DragMode::Start {
+            session.follow_events(&places);
         }
     }
 
@@ -417,6 +440,7 @@ impl Default for ArrangeState {
             open_layers: HashSet::new(),
             layer_range: None,
             layer_drag: None,
+            lane: LaneState::default(),
         }
     }
 }
@@ -589,6 +613,8 @@ pub struct ArrangeCtx<'a> {
     /// Song position where the current recording started
     pub recording_from: Option<f64>,
     pub open_editor_ids: &'a HashSet<InsertId>,
+    /// Automatable parameters of a loaded plugin
+    pub parameters: &'a dyn Fn(InsertId) -> Vec<(u32, String)>,
 }
 
 fn track_color(rgb: [u8; 3]) -> Color32 {
@@ -616,6 +642,7 @@ pub fn draw_arrange(
         st.focused = press_pos.map(|p| full.contains(p)).unwrap_or(false);
         if st.focused {
             st.selected_marker = None;
+            st.lane.selected = None;
         }
     }
 
@@ -1237,9 +1264,7 @@ pub fn draw_arrange(
     let primary_down = ui.input(|i| i.pointer.primary_down());
     if !primary_down {
         if let Some(d) = st.drag.take() {
-            if session.ripple_edit {
-                d.ripple(session);
-            }
+            d.finish(session);
         }
     }
     if let Some(d) = &st.drag {
@@ -1570,6 +1595,29 @@ pub fn draw_arrange(
         }
     }
 
+    // Automation over the events
+    let lane_view = LaneView {
+        rows: rows
+            .iter()
+            .enumerate()
+            .map(|(ri, &ti)| {
+                let size = |width| Vec2::new(width, row_h);
+                (
+                    ti,
+                    Rect::from_min_size(Pos2::new(lanes.left(), row_top(ri)), size(lanes.width())),
+                    Rect::from_min_size(Pos2::new(heads.left(), row_top(ri)), size(TRACK_HEAD_W)),
+                )
+            })
+            .collect(),
+        lanes,
+        x_of: &x_of,
+        beat_at: &beat_at,
+        snap: &snap,
+        editing: arrow,
+        parameters: cx.parameters,
+    };
+    draw_lanes(ui, session, &mut st.lane, &lane_view);
+
     // Plugin drag target highlight
     if cx.allow_drop && cx.dragging_plugin.is_some() {
         if let Some(p) = ui
@@ -1716,6 +1764,7 @@ pub fn draw_arrange(
             track_selected,
             &mut st.renaming,
             &mut st.open_layers,
+            st.lane.show,
             cx.open_editor_ids,
             actions,
         );
@@ -1723,6 +1772,7 @@ pub fn draw_arrange(
             dashed_outline(&ui.painter_at(heads), r.shrink(1.0));
         }
     }
+    draw_choosers(ui, session, &mut st.lane, &lane_view, actions);
     painter.line_segment(
         [
             Pos2::new(heads.right() + 0.5, full.top()),
@@ -2304,6 +2354,8 @@ fn draw_track_header(
     selected: bool,
     renaming: &mut Option<TrackId>,
     open_layers: &mut HashSet<TrackId>,
+    // The automation choosers sit at the right of the box
+    choosers: bool,
     open_editor_ids: &HashSet<InsertId>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -2345,6 +2397,11 @@ fn draw_track_header(
                 }
                 ui.close_menu();
             }
+        }
+        let envelopes = command::label("オートメーションを表示", Cmd::ShowEnvelopes);
+        if ui.selectable_label(choosers, envelopes).clicked() {
+            actions.push(UiAction::Cmd(Cmd::ShowEnvelopes));
+            ui.close_menu();
         }
         if ui.button("非表示").clicked() {
             actions.push(UiAction::HideTracks(tid));
@@ -2433,7 +2490,11 @@ fn draw_track_header(
         }
     } else {
         // On one line the name ends where Mute / Solo begin
-        let name_end = if two_lines { 6.0 } else { 52.0 };
+        let name_end = match two_lines {
+            true if choosers => 60.0,
+            true => 6.0,
+            false => 52.0,
+        };
         p.with_clip_rect(
             Rect::from_min_max(r.min, Pos2::new(r.right() - name_end, r.bottom())).intersect(clip),
         )

@@ -1,3 +1,4 @@
+use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
 use crate::model::markers::Marker;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::quantize::Quantize;
@@ -254,6 +255,10 @@ pub struct Track {
     /// Takes kept under the track; they do not play
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<Envelope>,
+    #[serde(default, skip_serializing_if = "AutoMode::is_read")]
+    pub auto_mode: AutoMode,
 }
 
 impl Track {
@@ -315,6 +320,8 @@ impl Track {
             sends: Vec::new(),
             clips: Vec::new(),
             layers: Vec::new(),
+            automation: Vec::new(),
+            auto_mode: AutoMode::Read,
         }
     }
 }
@@ -392,6 +399,9 @@ pub struct Session {
     /// Precount, preroll, autopunch (settings, not part of undo)
     #[serde(default)]
     pub record: RecordSettings,
+    /// MIDI controllers assigned to parameters (a setting, not part of undo)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc_links: Vec<CcLink>,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -425,6 +435,7 @@ impl Session {
             quantize: Quantize::default(),
             ripple_edit: false,
             record: RecordSettings::default(),
+            cc_links: Vec::new(),
             file_path: None,
         }
     }
@@ -515,6 +526,9 @@ impl Session {
             for c in &mut t.clips {
                 c.fx.retain(|i| i.id != id);
             }
+            t.automation.retain(|e| {
+                !matches!(e.target, ParamTarget::Plugin { insert, .. } if insert == id)
+            });
         }
     }
 
@@ -625,6 +639,7 @@ impl Session {
             || self.quantize != from.quantize
             || self.ripple_edit != from.ripple_edit
             || self.record != from.record
+            || self.cc_links != from.cc_links
             || self.return_on_stop != from.return_on_stop
             || self.loop_follows_selection != from.loop_follows_selection;
         if differs {
@@ -632,6 +647,7 @@ impl Session {
             self.quantize = from.quantize.clone();
             self.ripple_edit = from.ripple_edit;
             self.record = from.record;
+            self.cc_links = from.cc_links.clone();
             self.return_on_stop = from.return_on_stop;
             self.loop_follows_selection = from.loop_follows_selection;
         }

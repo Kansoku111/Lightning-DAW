@@ -1,9 +1,10 @@
 use crate::model::plugin::PluginDescriptor;
 use crate::vst3_host::editor_window::EditorWindow;
 use crate::vst3_host::host_app::{
+    ParamTouch,
     ComponentHandler, HostApplication, HostEventList, HostParamChanges, MemoryStream, PlugFrame,
 };
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{bounded, unbounded, Receiver};
 use libloading::Library;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use vst3::Steinberg::Vst::{
+    ParameterInfo, ParameterInfo_,
     AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Event, Event__type0,
     Event_::EventFlags_, Event_::EventTypes_, IAudioProcessor, IAudioProcessorTrait, IComponent,
     IComponentHandler, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController,
@@ -143,6 +145,9 @@ pub struct Vst3Instance {
     _host_app: ComWrapper<HostApplication>,
     _handler: ComWrapper<ComponentHandler>,
     param_rx: Receiver<(ParamID, ParamValue)>,
+    touch_rx: Receiver<ParamTouch>,
+    /// Automated values for the next block
+    automated: Vec<(ParamID, ParamValue)>,
     event_list: ComWrapper<HostEventList>,
     param_changes: ComWrapper<HostParamChanges>,
     // Wrapped in Option so Drop can deterministically release COM objects BEFORE `_module` drops!
@@ -219,9 +224,12 @@ impl Vst3Instance {
             };
 
             let (param_tx, param_rx) = unbounded();
+            // Bounded: nothing may pile up when nobody listens
+            let (touch_tx, touch_rx) = bounded(1024);
             let latency_changed = Arc::new(AtomicBool::new(false));
             let handler = ComWrapper::new(ComponentHandler {
                 param_tx,
+                touch_tx,
                 latency_changed: Arc::clone(&latency_changed),
             });
 
@@ -376,6 +384,8 @@ impl Vst3Instance {
                 _host_app: host_app,
                 _handler: handler,
                 param_rx,
+                touch_rx,
+                automated: Vec::with_capacity(64),
                 event_list: ComWrapper::new(HostEventList::new()),
                 param_changes: ComWrapper::new(HostParamChanges::new()),
                 component: Some(component),
@@ -447,6 +457,55 @@ impl Vst3Instance {
         }
     }
 
+    /// Edits made in the plugin's window.
+    pub fn touches(&self) -> Receiver<ParamTouch> {
+        self.touch_rx.clone()
+    }
+
+    /// Sets a parameter (0..1) with the next block that is processed.
+    pub fn queue_param(&mut self, id: u32, value: f32) {
+        if self.automated.len() < 256 {
+            self.automated.push((id, value as f64));
+        }
+    }
+
+    /// The parameters that can be automated: (id, name).
+    pub fn parameters(&self) -> Vec<(u32, String)> {
+        let Some(ref ctrl) = self.controller else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for index in 0..unsafe { ctrl.getParameterCount() } {
+            let mut info: ParameterInfo = unsafe { std::mem::zeroed() };
+            if unsafe { ctrl.getParameterInfo(index, &mut info) } != kResultOk {
+                continue;
+            }
+            let flags = info.flags as i64;
+            let can = flags & ParameterInfo_::ParameterFlags_::kCanAutomate as i64 != 0;
+            let hidden = flags & ParameterInfo_::ParameterFlags_::kIsHidden as i64 != 0;
+            if !can || hidden {
+                continue;
+            }
+            let length = info.title.iter().position(|&c| c == 0).unwrap_or(info.title.len());
+            let title: Vec<u16> = info.title[..length].iter().map(|&c| c as u16).collect();
+            out.push((info.id, String::from_utf16_lossy(&title)));
+        }
+        out
+    }
+
+    /// Current value (0..1) of a parameter as the plugin's window has it.
+    pub fn param_value(&self, id: u32) -> Option<f32> {
+        let ctrl = self.controller.as_ref()?;
+        Some(unsafe { ctrl.getParamNormalized(id) } as f32)
+    }
+
+    /// Moves the control in the plugin's window (UI thread).
+    pub fn show_param(&mut self, id: u32, value: f32) {
+        if let Some(ref ctrl) = self.controller {
+            let _ = unsafe { ctrl.setParamNormalized(id, value as f64) };
+        }
+    }
+
     /// Process a stereo f32 block in-place (`buf_l`, `buf_r`) with optional MIDI events.
     /// Automatically chunks if `frames > max_block_size` without allocating on the RT thread.
     pub fn process_stereo(
@@ -481,6 +540,9 @@ impl Vst3Instance {
 
             if first_chunk {
                 first_chunk = false;
+                for (id, val) in self.automated.drain(..) {
+                    self.param_changes.push_change(id, val);
+                }
                 while let Ok((id, val)) = self.param_rx.try_recv() {
                     self.param_changes.push_change(id, val);
                 }

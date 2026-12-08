@@ -1,3 +1,5 @@
+// The fader curve is also the height of volume automation
+use crate::model::automation::{fader_db_to_norm, fader_norm_to_db};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Style, TextStyle, Ui, Vec2, Visuals,
@@ -152,27 +154,6 @@ pub fn flat_widgets(ui: &mut Ui) {
     w.inactive.bg_fill = Color32::TRANSPARENT;
 }
 
-/// Non-linear mixer fader curve matching Studio One:
-/// 0 dB sits at ~75% height, +10 dB at 100%, -12 dB at ~48%, -60 dB at 0%.
-pub fn fader_db_to_norm(db: f32) -> f32 {
-    let clamped = db.clamp(-60.0, 10.0);
-    if clamped >= 0.0 {
-        0.75 + (clamped / 10.0) * 0.25
-    } else {
-        let t = ((clamped + 60.0) / 60.0).clamp(0.0, 1.0);
-        0.75 * t.powf(1.85)
-    }
-}
-
-pub fn fader_norm_to_db(norm: f32) -> f32 {
-    let n = norm.clamp(0.0, 1.0);
-    if n >= 0.75 {
-        ((n - 0.75) / 0.25) * 10.0
-    } else {
-        let t = (n / 0.75).clamp(0.0, 1.0).powf(1.0 / 1.85);
-        t * 60.0 - 60.0
-    }
-}
 
 fn button_colors(active: bool, active_color: Color32, hovered: bool) -> (Color32, Color32) {
     if active {

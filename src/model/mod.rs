@@ -1,3 +1,4 @@
+pub mod automation;
 pub mod events;
 pub mod markers;
 pub mod plugin;

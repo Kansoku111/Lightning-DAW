@@ -1,5 +1,6 @@
 pub mod app;
 pub mod arrange;
+pub mod automation_lane;
 pub mod browser;
 pub mod command;
 pub mod console;
@@ -261,6 +262,12 @@ pub enum UiAction {
     DeleteEvents(Vec<crate::model::session::ClipId>),
     /// Select the events that play this audio file
     SelectFileEvents(PathBuf),
+    /// Show a plugin parameter's automation on a track
+    AddAutomation {
+        track: TrackId,
+        insert: InsertId,
+        param: u32,
+    },
     /// Hide a track; on a selected track the whole selection
     HideTracks(TrackId),
     ToggleTrackHidden(TrackId),

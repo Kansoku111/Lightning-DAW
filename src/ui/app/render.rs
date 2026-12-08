@@ -5,6 +5,7 @@ use super::LightningDawApp;
 use crate::audio::bounce::{free_wav_path, save_new_audio};
 use crate::audio::engine::OfflineRender;
 use crate::audio::media::{write_wav, AudioData, WavFormat};
+use crate::model::automation::ParamTarget;
 use crate::model::session::{Clip, ClipContent, ClipId, Session, TrackId, TrackKind};
 use crate::ui::export::{
     draw_export, draw_progress, ExportDialog, ExportSettings, StemChoice,
@@ -357,6 +358,14 @@ impl LightningDawApp {
                     if copy_mix {
                         track.volume_db = from.volume_db;
                         track.pan = from.pan;
+                        // The new track has no plugins to automate
+                        track.auto_mode = from.auto_mode;
+                        track.automation = from
+                            .automation
+                            .iter()
+                            .filter(|e| !matches!(e.target, ParamTarget::Plugin { .. }))
+                            .cloned()
+                            .collect();
                         track.sends = from.sends.clone();
                         track.output = from.output.clone();
                     }

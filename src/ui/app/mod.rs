@@ -1,5 +1,6 @@
 use crate::audio::bounce::{mix_events, save_new_audio};
 use crate::audio::media::is_audio_file;
+use crate::model::automation::ParamTarget;
 use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager, RetroEvent};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
 use crate::model::prefs::Prefs;
@@ -38,6 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod automation;
 mod commands;
 mod events;
 mod render;
@@ -157,6 +159,7 @@ pub struct LightningDawApp {
     /// Event FX the plugins were last brought in line with
     event_fx_ids: Vec<InsertId>,
     peak_holds: HashMap<TrackId, PeakHoldEntry>,
+    automation: automation::Automation,
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
 }
@@ -264,6 +267,7 @@ impl LightningDawApp {
             event_fx: None,
             event_fx_ids: Vec::new(),
             peak_holds: HashMap::new(),
+            automation: Default::default(),
             plugin_latency: HashMap::new(),
         };
 
@@ -395,6 +399,8 @@ impl LightningDawApp {
         snap.file_path = self.session.file_path.clone();
         snap.audio_config = self.session.audio_config.clone();
         snap.keep_settings(&self.session);
+        self.automation.reset();
+        self.engine.held_params.clear();
         self.session = snap;
         self.committed = self.session.clone();
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
@@ -464,6 +470,7 @@ impl LightningDawApp {
             for id in ids {
                 self.open_editors.remove(id);
                 self.plugin_latency.remove(id);
+                self.automation.touches.remove(id);
                 if let Some(arc) = reg.remove(id) {
                     removed.push(arc);
                 }
@@ -637,6 +644,7 @@ impl LightningDawApp {
     }
 
     fn register_plugin(&mut self, id: InsertId, inst: Vst3Instance) {
+        self.automation.touches.insert(id, inst.touches());
         self.plugin_latency
             .insert(id, (inst.latency_samples(), inst.latency_changed_flag()));
         self.engine
@@ -719,6 +727,10 @@ impl LightningDawApp {
                 if let Some(tr) = self.session.find_track_mut(target) {
                     if is_instrument {
                         replaced = tr.instrument.replace(slot).map(|old| old.id);
+                        tr.automation.retain(|e| {
+                            !matches!(e.target, ParamTarget::Plugin { insert, .. }
+                                if Some(insert) == replaced)
+                        });
                     } else {
                         tr.inserts.push(slot);
                     }
@@ -767,6 +779,9 @@ impl LightningDawApp {
         self.export_memory = [None, None];
         self.event_fx = None;
         self.event_fx_ids.clear();
+        self.automation.reset();
+        self.engine.held_params.clear();
+        self.arrange.lane = Default::default();
     }
 
     fn load_session(&mut self, path: PathBuf, instantiate: bool) {
@@ -902,12 +917,17 @@ impl LightningDawApp {
                 self.session.markers.retain(|m| m.id != id);
                 return;
             }
+            if self.arrange.lane.show && self.arrange.lane.delete_selected(&mut self.session) {
+                return;
+            }
         }
+        self.arrange.lane.selected = None;
         let cursor = self.engine.transport_position();
         if !self.arrange.ranges.is_empty() && self.apply_range_edit(cmd) {
             return;
         }
         let ids = self.arrange.events.items().to_vec();
+        let places = self.session.event_places();
         match cmd {
             EditCmd::Copy | EditCmd::Cut => {
                 let copied: Vec<(TrackId, Clip)> = ids
@@ -994,6 +1014,11 @@ impl LightningDawApp {
             // Note editing only
             EditCmd::Transpose(_) | EditCmd::Navigate(..) | EditCmd::CancelDrag => {}
         }
+        // Automation follows events (deleting does this itself; a merged event
+        // is not one that moved)
+        if !matches!(cmd, EditCmd::Cut | EditCmd::Delete | EditCmd::Merge) {
+            self.session.follow_events(&places);
+        }
     }
 
     /// Edits on a range selection. Returns false when the command should go on
@@ -1057,7 +1082,10 @@ impl LightningDawApp {
 
     fn delete_events(&mut self, ids: &[ClipId]) {
         if self.session.ripple_edit {
+            let mut places = self.session.event_places();
+            places.retain(|p| !ids.contains(&p.0));
             self.session.ripple_delete(ids);
+            self.session.follow_events(&places);
         }
         for &id in ids {
             self.session.take_clip(id);
@@ -1753,6 +1781,11 @@ impl LightningDawApp {
                     });
                     self.arrange.events.set_all(using);
                 }
+                UiAction::AddAutomation {
+                    track,
+                    insert,
+                    param,
+                } => self.add_automation(track, insert, param),
                 UiAction::HideTracks(id) => self.hide_tracks(id),
                 UiAction::ToggleTrackHidden(id) => self.toggle_hidden(id),
                 UiAction::Locate(beat) => {
@@ -1960,6 +1993,8 @@ impl eframe::App for LightningDawApp {
         if std::mem::take(&mut self.quit_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        // Until `automation_end` the faders show what the envelopes play
+        self.automation_begin();
         if self.editor.focused {
             self.last_area = EditArea::Editor;
         } else if self.arrange.focused {
@@ -2025,6 +2060,11 @@ impl eframe::App for LightningDawApp {
             });
 
         let open_editor_ids: HashSet<InsertId> = self.open_editors.keys().copied().collect();
+        let plugins = self.engine.plugins.clone();
+        let parameters = move |id: InsertId| {
+            let inst = plugins.lock().get(&id).cloned();
+            inst.map(|i| i.lock().parameters()).unwrap_or_default()
+        };
 
         // Right Plugin Browser Panel (F5)
         let playhead = self.engine.transport_position();
@@ -2152,6 +2192,7 @@ impl eframe::App for LightningDawApp {
                         allow_drop,
                         recording_from: self.recorder.as_ref().map(|r| r.shown_from()),
                         open_editor_ids: &open_editor_ids,
+                        parameters: &parameters,
                     },
                     &mut actions,
                 );
@@ -2277,6 +2318,7 @@ impl eframe::App for LightningDawApp {
         let activity = Activity::of(ctx).merge(detached);
 
         let had_actions = !actions.is_empty();
+        let automated = self.automation_end(activity.down);
         self.handle_actions(actions);
         if !activity.down {
             self.stop_listening();
@@ -2300,7 +2342,7 @@ impl eframe::App for LightningDawApp {
         self.editor.release_previews(&self.engine, editor_shown);
         // Media keys reach us without an egui event
         let had_actions = had_actions || ran_key;
-        if had_actions || activity.active {
+        if had_actions || activity.active || automated {
             self.adopt_event_fx();
             self.engine.sync_session(&self.session);
         }
@@ -2308,7 +2350,7 @@ impl eframe::App for LightningDawApp {
             self.history_dirty = true;
         }
         // One undo step per finished gesture (not while dragging or typing)
-        if self.history_dirty && !activity.down && !activity.typing {
+        if self.history_dirty && !activity.down && !activity.typing && !self.automation.writing() {
             self.commit_history();
         }
 

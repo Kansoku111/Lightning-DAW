@@ -4,5 +4,5 @@ pub mod media;
 pub mod midi;
 pub mod recorder;
 
-pub use engine::{AudioDeviceLists, AudioEngine, MeterLevels, RecMsg, RetroEvent};
+pub use engine::{AudioDeviceLists, AudioEngine, HeldParams, MeterLevels, RecMsg, RetroEvent};
 pub use midi::MidiManager;

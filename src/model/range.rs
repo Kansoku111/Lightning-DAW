@@ -171,6 +171,7 @@ impl Session {
                     }
                 }
                 self.shift_layers(track, start, end, false);
+                self.automation_delete_time(track, start, end);
             }
         }
         if song_wide {
@@ -208,6 +209,7 @@ impl Session {
                     }
                 }
                 self.shift_layers(track, start, end, true);
+                self.automation_insert_time(track, start, end - start);
             }
         }
         if song_wide {

@@ -1,6 +1,7 @@
 //! Event processing, and the songs the offline render is given for exporting
 //! and bouncing: the same song with only what should be heard left in.
 
+use crate::model::automation::ParamTarget;
 use crate::model::session::{ClipId, Session, Track, TrackId, TrackKind};
 use crate::model::takes::pieces;
 
@@ -117,9 +118,15 @@ impl Session {
             t.output = crate::model::session::TrackOutputRoute::Master;
             if !fader {
                 (t.volume_db, t.pan) = (0.0, 0.0);
+                t.automation
+                    .retain(|e| matches!(e.target, ParamTarget::Plugin { .. }));
             }
             if !inserts {
                 t.inserts.clear();
+                let instrument = t.instrument.as_ref().map(|i| i.id);
+                t.automation.retain(|e| {
+                    !matches!(e.target, ParamTarget::Plugin { insert, .. } if Some(insert) != instrument)
+                });
             }
         }
         s.neutral_main();

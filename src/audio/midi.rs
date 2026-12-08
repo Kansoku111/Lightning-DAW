@@ -1,6 +1,9 @@
 use crate::vst3_host::MidiEvent;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{bounded, Receiver, Sender};
 use midir::{Ignore, MidiInput, MidiInputConnection};
+use parking_lot::Mutex;
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RESCAN_EVERY: Duration = Duration::from_secs(2);
@@ -15,17 +18,55 @@ pub struct MidiManager {
     failed: Vec<String>,
     known_ports: Vec<String>,
     last_scan: Instant,
+    controls: Controls,
+    control_rx: Receiver<(u8, u8, f32)>,
+}
+
+/// Where control changes go besides the instruments.
+#[derive(Clone)]
+struct Controls {
+    /// Every control change (channel, number, value), for assigning
+    seen: Sender<(u8, u8, f32)>,
+    /// Controls assigned to a parameter: instruments do not get them
+    linked: Arc<Mutex<HashSet<(u8, u8)>>>,
+}
+
+impl Controls {
+    /// Takes note of the event; false when it is only for the parameter.
+    fn pass(&self, event: &MidiEvent) -> bool {
+        let MidiEvent::ControlChange { channel, cc, value } = *event else {
+            return true;
+        };
+        let _ = self.seen.try_send((channel, cc, value));
+        !self.linked.lock().contains(&(channel, cc))
+    }
 }
 
 impl MidiManager {
     pub fn new() -> Self {
+        let (seen, control_rx) = bounded(256);
         Self {
+            controls: Controls {
+                seen,
+                linked: Arc::default(),
+            },
+            control_rx,
             wanted: None,
             connections: Vec::new(),
             failed: Vec::new(),
             known_ports: Vec::new(),
             last_scan: Instant::now(),
         }
+    }
+
+    /// Control changes since the last call: (channel, number, value).
+    pub fn controls(&self) -> Vec<(u8, u8, f32)> {
+        self.control_rx.try_iter().collect()
+    }
+
+    /// The controls that move a parameter instead of reaching the instruments.
+    pub fn set_linked(&self, linked: impl Iterator<Item = (u8, u8)>) {
+        *self.controls.linked.lock() = linked.collect();
     }
 
     pub fn list_input_ports() -> Vec<String> {
@@ -84,7 +125,7 @@ impl MidiManager {
             if self.connections.iter().any(|(n, _)| n == name) || self.failed.contains(name) {
                 continue;
             }
-            match open_port(name, midi_tx.clone()) {
+            match open_port(name, midi_tx.clone(), self.controls.clone()) {
                 Ok(conn) => self.connections.push((name.clone(), conn)),
                 Err(e) => {
                     self.failed.push(name.clone());
@@ -102,7 +143,11 @@ impl MidiManager {
     }
 }
 
-fn open_port(name: &str, midi_tx: Sender<MidiEvent>) -> Result<MidiInputConnection<()>, String> {
+fn open_port(
+    name: &str,
+    midi_tx: Sender<MidiEvent>,
+    controls: Controls,
+) -> Result<MidiInputConnection<()>, String> {
     let mut midi_in = MidiInput::new("Lightning DAW MIDI").map_err(|e| e.to_string())?;
     midi_in.ignore(Ignore::SysexAndTime);
     let port = midi_in
@@ -116,7 +161,9 @@ fn open_port(name: &str, midi_tx: Sender<MidiEvent>) -> Result<MidiInputConnecti
             "lightning-daw-in",
             move |_stamp, message, _| {
                 if let Some(ev) = parse(message) {
-                    let _ = midi_tx.try_send(ev);
+                    if controls.pass(&ev) {
+                        let _ = midi_tx.try_send(ev);
+                    }
                 }
             },
             (),
@@ -156,5 +203,22 @@ fn parse(message: &[u8]) -> Option<MidiEvent> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assigned_controls_stay_away_from_the_instruments() {
+        let manager = MidiManager::new();
+        let control = |cc| parse(&[0xB0, cc, 127]).unwrap();
+        assert!(manager.controls.pass(&control(7)));
+        manager.set_linked([(0, 7)].into_iter());
+        assert!(!manager.controls.pass(&control(7)));
+        assert!(manager.controls.pass(&control(10)));
+        assert!(manager.controls.pass(&parse(&[0x90, 60, 100]).unwrap()));
+        assert_eq!(manager.controls(), [(0, 7, 1.0), (0, 7, 1.0), (0, 10, 1.0)]);
     }
 }

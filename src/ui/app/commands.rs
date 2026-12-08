@@ -182,6 +182,14 @@ impl LightningDawApp {
             Cmd::Reverse => self.reverse_events(),
             Cmd::Autofades => self.autofade_events(),
             Cmd::EventFx => self.toggle_event_fx(),
+            Cmd::ShowEnvelopes
+            | Cmd::AutomationRead
+            | Cmd::AutomationTouch
+            | Cmd::NextParameter
+            | Cmd::PreviousParameter
+            | Cmd::TransformRange
+            | Cmd::ShowCurrentParameter
+            | Cmd::AssignParameter => self.automation_command(cmd),
             Cmd::NextLayer => self.step_layers(true),
             Cmd::PreviousLayer => self.step_layers(false),
             Cmd::CopyToTrack => self.copy_layer_range(),
@@ -810,6 +818,7 @@ impl LightningDawApp {
             || self.prompt.take().is_some()
             || self.export.take().is_some()
             || self.event_fx.take().is_some()
+            || self.arrange.lane.cancel(&mut self.session)
             || self.arrange.cancel_drag(&mut self.session)
         {
             return;

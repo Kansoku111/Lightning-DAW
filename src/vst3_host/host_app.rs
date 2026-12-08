@@ -52,9 +52,19 @@ impl IHostApplicationTrait for HostApplication {
     }
 }
 
+/// A parameter the user is changing in a plugin's own window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParamTouch {
+    Begin(u32),
+    Change(u32, f32),
+    End(u32),
+}
+
 /// Receives parameter edit events from a plugin's GUI (`IEditController`).
 pub struct ComponentHandler {
     pub param_tx: Sender<(ParamID, ParamValue)>,
+    /// The same edits for automation
+    pub touch_tx: Sender<ParamTouch>,
     /// Set when the plugin reports a new latency; the host asks for it again.
     pub latency_changed: Arc<AtomicBool>,
 }
@@ -64,17 +74,22 @@ impl Class for ComponentHandler {
 }
 
 impl IComponentHandlerTrait for ComponentHandler {
-    unsafe fn beginEdit(&self, _id: ParamID) -> tresult {
+    unsafe fn beginEdit(&self, id: ParamID) -> tresult {
+        let _ = self.touch_tx.try_send(ParamTouch::Begin(id));
         kResultOk
     }
 
     #[allow(non_snake_case)]
     unsafe fn performEdit(&self, id: ParamID, valueNormalized: ParamValue) -> tresult {
         let _ = self.param_tx.try_send((id, valueNormalized));
+        let _ = self
+            .touch_tx
+            .try_send(ParamTouch::Change(id, valueNormalized as f32));
         kResultOk
     }
 
-    unsafe fn endEdit(&self, _id: ParamID) -> tresult {
+    unsafe fn endEdit(&self, id: ParamID) -> tresult {
+        let _ = self.touch_tx.try_send(ParamTouch::End(id));
         kResultOk
     }
 
