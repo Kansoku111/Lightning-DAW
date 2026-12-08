@@ -239,6 +239,8 @@ pub enum UiAction {
     SaveSession,
     SaveSessionAs,
     OpenSession,
+    /// A song picked from the songs folder list
+    OpenSongFile(std::path::PathBuf),
     RescanPlugins,
     ToggleAudioEngine,
     ApplyAudioMidiSettings,

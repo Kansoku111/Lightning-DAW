@@ -20,6 +20,7 @@ use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::mixer_windows::ScenesWindow;
 use crate::model::pattern::Pattern;
 use crate::model::song::kind_name;
+use crate::model::songs_folder::{song_path, songs_folder};
 use crate::ui::song_windows::SongWindow;
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
@@ -797,13 +798,30 @@ impl LightningDawApp {
     }
 
     /// Asks where to save. Returns true when the song was written.
+    /// Starts in the songs folder; a song saved there gets a folder of its own.
     fn save_session_as(&mut self) -> bool {
         self.capture_all_plugin_states();
-        let picked = rfd::FileDialog::new()
+        let folder = songs_folder();
+        let _ = std::fs::create_dir_all(&folder);
+        let Some(picked) = rfd::FileDialog::new()
             .add_filter("Lightning Session", &["ldaw"])
+            .set_directory(&folder)
             .set_file_name(format!("{}.ldaw", self.session.display_name()))
-            .save_file();
-        picked.is_some_and(|path| self.write_song(path))
+            .save_file()
+        else {
+            return false;
+        };
+        let path = song_path(&folder, &picked);
+        // The save window only asked about overwriting the name it showed
+        if path != picked && path.exists() && self.session.file_path.as_ref() != Some(&path) {
+            self.status_message = format!("同じ名前のソングがあります: {}", path.display());
+            return false;
+        }
+        if let Some(Err(e)) = path.parent().map(std::fs::create_dir_all) {
+            self.status_message = format!("保存エラー: {}", e);
+            return false;
+        }
+        self.write_song(path)
     }
 
     /// Saves to the song's own file, asking for one the first time.
@@ -1839,13 +1857,17 @@ impl LightningDawApp {
                     if self.song_switch_blocked() {
                         continue;
                     }
+                    let folder = songs_folder();
+                    let _ = std::fs::create_dir_all(&folder);
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Lightning Session", &["ldaw"])
+                        .set_directory(&folder)
                         .pick_file()
                     {
                         self.load_session(path, true);
                     }
                 }
+                UiAction::OpenSongFile(path) => self.load_session(path, true),
                 UiAction::ImportAudioDialog => {
                     if let Some(paths) = rfd::FileDialog::new()
                         .add_filter(

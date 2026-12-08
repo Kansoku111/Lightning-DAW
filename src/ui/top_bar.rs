@@ -75,6 +75,27 @@ pub fn draw_top_bar(
                     actions.push(UiAction::OpenSession);
                     ui.close_menu();
                 }
+                // Songs in the songs folder, the latest saved first
+                ui.menu_button("保存したソング", |ui| {
+                    let songs = crate::model::songs_folder::list_songs(
+                        &crate::model::songs_folder::songs_folder(),
+                    );
+                    if songs.is_empty() {
+                        ui.label(RichText::new("なし").color(S1Colors::TEXT_MUTED));
+                    }
+                    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                        for path in songs {
+                            let name = path
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if ui.button(name).clicked() {
+                                actions.push(UiAction::OpenSongFile(path));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
                 if ui.button(command::label("閉じる", Cmd::CloseSong)).clicked() {
                     actions.push(UiAction::CloseSong);
                     ui.close_menu();

@@ -92,6 +92,7 @@ impl LightningDawApp {
     pub(super) fn pick_song_to_import(&mut self) {
         let picked = rfd::FileDialog::new()
             .add_filter("Lightning Session", &["ldaw"])
+            .set_directory(crate::model::songs_folder::songs_folder())
             .pick_file();
         if let Some(path) = picked {
             self.open_import(path);

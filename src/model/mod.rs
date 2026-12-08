@@ -15,4 +15,5 @@ pub mod ripple;
 pub mod scratch;
 pub mod session;
 pub mod song;
+pub mod songs_folder;
 pub mod takes;
