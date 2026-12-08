@@ -90,6 +90,15 @@ pub fn draw_top_bar(
                     actions.push(UiAction::ImportAudioDialog);
                     ui.close_menu();
                 }
+                for (text, cmd) in [
+                    ("ミックスダウンを書き出し…", Cmd::ExportMixdown),
+                    ("ステムを書き出し…", Cmd::ExportStems),
+                ] {
+                    if ui.button(command::label(text, cmd)).clicked() {
+                        actions.push(UiAction::Cmd(cmd));
+                        ui.close_menu();
+                    }
+                }
                 ui.separator();
                 if ui.button(command::label("オプション…", Cmd::Options)).clicked() {
                     *show_settings = true;

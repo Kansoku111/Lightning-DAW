@@ -135,6 +135,9 @@ pub fn same_material(a: &[Clip], b: &[Clip]) -> bool {
         && a.iter().zip(b).all(|(a, b)| {
             near(a.start, b.start)
                 && near(a.length, b.length)
+                && a.gain_db == b.gain_db
+                && near(a.fade_in, b.fade_in)
+                && near(a.fade_out, b.fade_out)
                 && match (&a.content, &b.content) {
                     (
                         ClipContent::Audio { path, offset_sec },

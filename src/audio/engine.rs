@@ -1,4 +1,5 @@
 use crate::audio::media::{AudioData, AudioPool};
+use crate::model::render::event_level;
 use crate::model::session::{
     db_to_linear, AudioConfig, AudioInputRoute, ClipContent, InsertId, Session, TrackId,
     TrackKind, TrackOutputRoute,
@@ -11,7 +12,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct AudioDeviceLists {
@@ -45,6 +46,8 @@ struct TrackRuntime {
     inserts: Vec<(InsertId, bool)>,
     sends: Vec<(TrackId, f32, bool, bool)>,
     audio_clips: Vec<RtAudioClip>,
+    /// Audio events that have Event FX
+    fx_clips: Vec<RtAudioClip>,
     /// Sorted by start
     notes: Vec<RtNote>,
 }
@@ -55,6 +58,19 @@ pub(crate) struct RtAudioClip {
     pub end: f64,
     pub offset_sec: f64,
     pub data: Arc<AudioData>,
+    /// Event volume
+    pub gain: f32,
+    /// Fades in beats
+    pub fade_in: f64,
+    pub fade_out: f64,
+    /// Event FX and whether each runs
+    pub fx: Vec<(InsertId, bool)>,
+}
+
+impl RtAudioClip {
+    fn level_at(&self, beat: f64) -> f32 {
+        event_level(self.gain, self.fade_in, self.fade_out, self.start, self.end, beat)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +83,8 @@ pub(crate) struct RtNote {
 
 struct MixerSnapshot {
     bpm: f32,
+    /// Keep the output inside full scale (playback; a render must not clip)
+    limit: bool,
     metronome_enabled: bool,
     metronome_gain: f32,
     any_solo: bool,
@@ -92,6 +110,10 @@ fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<R
                         end: clip.end(),
                         offset_sec: *offset_sec,
                         data,
+                        gain: db_to_linear(clip.gain_db),
+                        fade_in: clip.fade_in,
+                        fade_out: clip.fade_out,
+                        fx: clip.fx.iter().map(|i| (i.id, i.is_running())).collect(),
                     });
                 }
             }
@@ -156,12 +178,14 @@ impl MixerSnapshot {
                         )
                     })
                     .collect(),
-                audio_clips,
+                fx_clips: audio_clips.iter().filter(|c| !c.fx.is_empty()).cloned().collect(),
+                audio_clips: audio_clips.into_iter().filter(|c| c.fx.is_empty()).collect(),
                 notes,
             }
         };
 
         Self {
+            limit: true,
             bpm: s.bpm.clamp(30.0, 300.0),
             metronome_enabled: s.metronome_enabled,
             metronome_gain: db_to_linear(s.metronome_volume_db),
@@ -454,8 +478,9 @@ pub(crate) fn render_audio_clips(
             let rel = seg_start + i as f64 - clip_start;
             let (l, r) = c.data.sample_at(src_offset + rel * ratio);
             let fade = ((rel / FADE).min((clip_len - rel) / FADE)).clamp(0.0, 1.0) as f32;
-            out_l[seg.off + i] += l * fade;
-            out_r[seg.off + i] += r * fade;
+            let level = fade * c.level_at(c.start + rel / samples_per_beat);
+            out_l[seg.off + i] += l * level;
+            out_r[seg.off + i] += r * level;
         }
     }
 }
@@ -485,6 +510,61 @@ impl Metro {
         }
         self.since += 1.0;
         v
+    }
+}
+
+/// An offline render in progress: `step` does a slice of it at a time, so the
+/// app can show how far it is.
+pub struct OfflineRender {
+    render: Box<dyn FnMut(usize, &mut [f32], &mut [f32])>,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    done: usize,
+    latency: usize,
+    sample_rate: u32,
+    block: usize,
+    used: Vec<Arc<Mutex<Vst3Instance>>>,
+    _retired: Receiver<Arc<MixerSnapshot>>,
+}
+
+impl OfflineRender {
+    /// Renders for about `budget`; true when everything is done.
+    pub fn step(&mut self, budget: Duration) -> bool {
+        const BLOCK: usize = 512;
+        let started = Instant::now();
+        while self.done < self.left.len() {
+            let to = (self.done + BLOCK).min(self.left.len());
+            let (l, r) = (&mut self.left[self.done..to], &mut self.right[self.done..to]);
+            (self.render)(to - self.done, l, r);
+            self.done = to;
+            if started.elapsed() >= budget {
+                break;
+            }
+        }
+        self.done >= self.left.len()
+    }
+
+    /// 0 to 1.
+    pub fn progress(&self) -> f32 {
+        self.done as f32 / self.left.len().max(1) as f32
+    }
+
+    pub fn finish(mut self) -> AudioData {
+        let mut left = std::mem::take(&mut self.left);
+        let mut right = std::mem::take(&mut self.right);
+        let latency = self.latency.min(left.len());
+        left.drain(..latency);
+        right.drain(..latency);
+        AudioData::from_channels(self.sample_rate, left, right)
+    }
+}
+
+impl Drop for OfflineRender {
+    fn drop(&mut self) {
+        // Nothing of the render may ring into what is played next
+        for inst in &self.used {
+            inst.lock().reconfigure(self.sample_rate, self.block);
+        }
     }
 }
 
@@ -551,14 +631,32 @@ struct TransportShared {
 
 const NO_LOCATE: u64 = u64::MAX;
 
+impl TransportShared {
+    fn new(playing: bool, position: f64) -> Self {
+        Self {
+            playing: AtomicBool::new(playing),
+            rec_state: AtomicU8::new(REC_IDLE),
+            rec_frames: AtomicU64::new(0),
+            pos_bits: AtomicU64::new(position.to_bits()),
+            locate_bits: AtomicU64::new(NO_LOCATE),
+            count_in_bits: AtomicU64::new(0),
+            record_loops: AtomicBool::new(false),
+            all_notes_off: AtomicBool::new(false),
+            input_peak_bits: [AtomicU32::new(0), AtomicU32::new(0)],
+        }
+    }
+}
+
 pub type PluginRegistry = Arc<Mutex<HashMap<InsertId, Arc<Mutex<Vst3Instance>>>>>;
 
 #[inline]
-fn sanitize_sample(v: f32) -> f32 {
-    if v.is_finite() {
+fn sanitize_sample(v: f32, limit: bool) -> f32 {
+    if !v.is_finite() {
+        0.0
+    } else if limit {
         v.clamp(-1.0, 1.0)
     } else {
-        0.0
+        v
     }
 }
 
@@ -568,6 +666,707 @@ fn pan_gains(pan: f32) -> (f32, f32) {
     let l = if p > 0.0 { 1.0 - p } else { 1.0 };
     let r = if p < 0.0 { 1.0 + p } else { 1.0 };
     (l, r)
+}
+
+/// What a renderer reads and writes: the live stream's, or those of an
+/// offline render.
+struct RenderIo {
+    snapshot_ref: Arc<Mutex<Arc<MixerSnapshot>>>,
+    snap_ver_ref: Arc<AtomicU64>,
+    plugins_ref: PluginRegistry,
+    plug_ver_ref: Arc<AtomicU64>,
+    meters_ref: Arc<Mutex<HashMap<TrackId, MeterLevels>>>,
+    cpu_ref: Arc<AtomicU32>,
+    in_rx: Receiver<Vec<f32>>,
+    midi_rx: Receiver<MidiEvent>,
+    preview_rx: Receiver<(TrackId, MidiEvent)>,
+    transport: Arc<TransportShared>,
+    retired_tx: Sender<Arc<MixerSnapshot>>,
+    rec_tx: Sender<RecMsg>,
+    retro_tx: Sender<RetroEvent>,
+}
+
+/// The mixer: each call plays the next block of the song.
+fn make_renderer(
+    io: RenderIo,
+    sample_rate: u32,
+) -> impl FnMut(usize, &mut [f32], &mut [f32]) + Send + 'static {
+    let RenderIo {
+        snapshot_ref,
+        snap_ver_ref,
+        plugins_ref,
+        plug_ver_ref,
+        meters_ref,
+        cpu_ref,
+        in_rx,
+        midi_rx,
+        preview_rx,
+        transport,
+        retired_tx,
+        rec_tx,
+        retro_tx,
+    } = io;
+
+    // Version-gated cached snapshot & plugin map: ZERO lock/clone overhead on steady-state blocks
+    let mut cached_snap: Arc<MixerSnapshot> = snapshot_ref.lock().clone();
+    let mut last_snap_ver = snap_ver_ref.load(Ordering::Acquire);
+    let mut cached_plugins: HashMap<InsertId, Arc<Mutex<Vst3Instance>>> =
+        plugins_ref.lock().clone();
+    let mut last_plug_ver = plug_ver_ref.load(Ordering::Acquire);
+    let mut prev_gains: HashMap<TrackId, (f32, f32)> = HashMap::with_capacity(16);
+
+    let mut sample_pos: i64 = 0;
+    let mut metro = Metro {
+        phase: 0.0,
+        since: 0.0,
+        index: 0,
+    };
+    let mut free_beat_samples: f64 = 0.0;
+    let mut was_playing = false;
+    let mut rec_frame: u64 = 0;
+    let mut rec_pass: u32 = 0;
+    // Frames of the running count-in: all of it, and the part already played
+    let (mut count_total, mut count_done) = (0usize, 0usize);
+    let mut run: u32 = 0;
+    let mut wrap_carry = false;
+    let mut held_reconcile = false;
+    let mut ins_midi: HashMap<InsertId, InsertMidiState> = HashMap::with_capacity(32);
+    let mut ins_events: Vec<(u32, MidiEvent)> = Vec::with_capacity(512);
+    let mut segs = [Segment::default(); MAX_SEGMENTS];
+    let mut held_notes: HashMap<TrackId, Vec<HeldNote>> = HashMap::with_capacity(16);
+    let mut preview_batch: Vec<(TrackId, MidiEvent)> = Vec::with_capacity(32);
+    let mut input_carry: Vec<f32> = Vec::with_capacity(4096);
+    let mut smoothed_cpu: f32 = 0.0;
+
+    let mut work_l: Vec<f32> = Vec::with_capacity(2048);
+    let mut work_r: Vec<f32> = Vec::with_capacity(2048);
+    let mut fx_l: Vec<f32> = Vec::with_capacity(2048);
+    let mut fx_r: Vec<f32> = Vec::with_capacity(2048);
+    let mut master_l: Vec<f32> = Vec::with_capacity(2048);
+    let mut master_r: Vec<f32> = Vec::with_capacity(2048);
+    let mut bus_bufs: HashMap<TrackId, (Vec<f32>, Vec<f32>)> = HashMap::new();
+    let mut midi_batch: Vec<MidiEvent> = Vec::with_capacity(64);
+    let mut filtered_midi: Vec<(u32, MidiEvent)> = Vec::with_capacity(256);
+    let mut frame_meters: HashMap<TrackId, MeterLevels> = HashMap::with_capacity(16);
+
+    move |frames: usize, out_l: &mut [f32], out_r: &mut [f32]| {
+        let t0 = Instant::now();
+
+        while let Ok(pkt) = in_rx.try_recv() {
+            if input_carry.len() < frames * 8 {
+                input_carry.extend_from_slice(&pkt);
+            }
+        }
+
+        midi_batch.clear();
+        while let Ok(ev) = midi_rx.try_recv() {
+            midi_batch.push(ev);
+        }
+        preview_batch.clear();
+        while let Ok(ev) = preview_rx.try_recv() {
+            if preview_batch.len() < preview_batch.capacity() {
+                preview_batch.push(ev);
+            }
+        }
+
+        let cur_snap_ver = snap_ver_ref.load(Ordering::Acquire);
+        if cur_snap_ver != last_snap_ver {
+            if let Some(guard) = snapshot_ref.try_lock() {
+                let fresh = Arc::clone(&guard);
+                drop(guard);
+                let old = std::mem::replace(&mut cached_snap, fresh);
+                let _ = retired_tx.try_send(old);
+                last_snap_ver = cur_snap_ver;
+                held_reconcile = true;
+            }
+        }
+        let cur_plug_ver = plug_ver_ref.load(Ordering::Acquire);
+        if cur_plug_ver != last_plug_ver {
+            if let Some(guard) = plugins_ref.try_lock() {
+                cached_plugins = guard.clone();
+                last_plug_ver = cur_plug_ver;
+            }
+        }
+        let snap: &MixerSnapshot = &cached_snap;
+
+        // Transport
+        let samples_per_beat = sample_rate as f64 * 60.0 / snap.bpm as f64;
+        let mut flush_notes = false;
+        // Read first: what the UI stored before starting is then visible too
+        let playing = transport.playing.load(Ordering::Acquire);
+        let panic = transport.all_notes_off.swap(false, Ordering::AcqRel);
+        flush_notes |= panic;
+        let locate = transport.locate_bits.swap(NO_LOCATE, Ordering::AcqRel);
+        if locate != NO_LOCATE {
+            transport.pos_bits.store(locate, Ordering::Release);
+            flush_notes = true;
+            wrap_carry = false;
+        }
+        if was_playing && !playing {
+            flush_notes = true;
+        }
+        if was_playing != playing {
+            run = run.wrapping_add(1);
+        }
+        was_playing = playing;
+        if playing {
+            let beats = f64::from_bits(transport.count_in_bits.swap(0, Ordering::AcqRel));
+            if beats > 0.0 {
+                (count_total, count_done) = ((beats * samples_per_beat).round() as usize, 0);
+            }
+        } else {
+            (count_total, count_done) = (0, 0);
+        }
+        // Frames at the start of this block that still belong to the count-in
+        let cin = count_total.saturating_sub(count_done).min(frames);
+        let mut rec_state = transport.rec_state.load(Ordering::Acquire);
+        if rec_state == REC_ARMED
+            && playing
+            && cin < frames
+            && transport
+                .rec_state
+                .compare_exchange(REC_ARMED, REC_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            rec_state = REC_RUNNING;
+            rec_frame = 0;
+            rec_pass = 0;
+        }
+        if rec_state == REC_STOPPING || (rec_state == REC_RUNNING && !playing) {
+            // Every block of the take was sent before this point
+            transport.rec_frames.store(rec_frame, Ordering::Release);
+            transport.rec_state.store(REC_CLOSED, Ordering::Release);
+            rec_state = REC_CLOSED;
+        }
+        let recording = playing && rec_state == REC_RUNNING;
+        let block_pos = f64::from_bits(transport.pos_bits.load(Ordering::Acquire));
+        let (seg_count, next_pos) = if playing && cin < frames {
+            // A punch recording runs straight through, past the loop end
+            let straight = recording && !transport.record_loops.load(Ordering::Relaxed);
+            let loop_range = if straight { None } else { snap.loop_range };
+            let (planned, carry) = plan_segments_from(
+                block_pos,
+                wrap_carry,
+                frames - cin,
+                samples_per_beat,
+                loop_range,
+                &mut segs,
+            );
+            wrap_carry = carry;
+            for seg in &mut segs[..planned.0] {
+                seg.off += cin;
+            }
+            planned
+        } else {
+            if !playing {
+                wrap_carry = false;
+            }
+            (0, block_pos)
+        };
+        let segs = &segs[..seg_count];
+        let rounds = segs.iter().filter(|s| s.wrapped).count() as u32;
+        if recording {
+            for k in 1..=rounds {
+                let _ = rec_tx.try_send(RecMsg::Round { pass: rec_pass + k });
+            }
+        }
+        // Take that notes arriving with this block belong to
+        let note_pass = rec_pass + segs.first().is_some_and(|s| s.wrapped) as u32;
+        let (plugin_pos, plugin_ppq) = if playing && cin < frames {
+            ((block_pos * samples_per_beat) as i64, Some(block_pos))
+        } else {
+            (sample_pos, None)
+        };
+
+        work_l.resize(frames, 0.0);
+        work_r.resize(frames, 0.0);
+        master_l.resize(frames, 0.0);
+        master_r.resize(frames, 0.0);
+        master_l.fill(0.0);
+        master_r.fill(0.0);
+        frame_meters.clear();
+
+        for tr in &snap.tracks {
+            if tr.kind == TrackKind::FxBus {
+                let entry = bus_bufs
+                    .entry(tr.id)
+                    .or_insert_with(|| (vec![0.0; frames], vec![0.0; frames]));
+                entry.0.resize(frames, 0.0);
+                entry.1.resize(frames, 0.0);
+                entry.0.fill(0.0);
+                entry.1.fill(0.0);
+            }
+        }
+
+        // Pass 1: Audio & Instrument tracks
+        for tr in &snap.tracks {
+            if matches!(tr.kind, TrackKind::FxBus | TrackKind::Master) {
+                continue;
+            }
+            work_l.fill(0.0);
+            work_r.fill(0.0);
+
+            let record_input = recording && tr.arm && tr.kind == TrackKind::Audio;
+            if tr.kind == TrackKind::Audio && (tr.monitor || record_input) {
+                let avail_frames = input_carry.len() / 2;
+                let n = frames.min(avail_frames);
+                match tr.input {
+                    AudioInputRoute::StereoPair(_) => {
+                        for i in 0..n {
+                            work_l[i] = input_carry[i * 2];
+                            work_r[i] = input_carry[i * 2 + 1];
+                        }
+                    }
+                    AudioInputRoute::Mono(ch) => {
+                        let ch_off = ch % 2;
+                        for i in 0..n {
+                            let s = input_carry[i * 2 + ch_off];
+                            work_l[i] = s;
+                            work_r[i] = s;
+                        }
+                    }
+                    AudioInputRoute::None => {}
+                }
+                if record_input {
+                    // Raw input (before the channel gain), like a recorder
+                    let mut pass = rec_pass;
+                    for seg in segs {
+                        pass += seg.wrapped as u32;
+                        let mut take = Vec::with_capacity(seg.len * 2);
+                        for i in seg.off..seg.off + seg.len {
+                            take.push(work_l[i]);
+                            take.push(work_r[i]);
+                        }
+                        let _ = rec_tx.try_send(RecMsg::Audio {
+                            track: tr.id,
+                            pass,
+                            beat: seg.beat,
+                            frame: rec_frame + (seg.off - cin) as u64,
+                            samples: take,
+                        });
+                    }
+                }
+                let g = if tr.monitor { tr.input_gain } else { 0.0 };
+                for i in 0..frames {
+                    work_l[i] *= g;
+                    work_r[i] *= g;
+                }
+            }
+
+            if tr.kind == TrackKind::Audio {
+                for seg in segs {
+                    render_audio_clips(
+                        &tr.audio_clips,
+                        seg,
+                        samples_per_beat,
+                        sample_rate as f64,
+                        &mut work_l,
+                        &mut work_r,
+                    );
+                }
+            }
+            // Event FX: each event alone through its own effects, which keep
+            // running afterwards so their tails ring out
+            for clip in &tr.fx_clips {
+                fx_l.clear();
+                fx_l.resize(frames, 0.0);
+                fx_r.clear();
+                fx_r.resize(frames, 0.0);
+                for seg in segs {
+                    render_audio_clips(
+                        std::slice::from_ref(clip),
+                        seg,
+                        samples_per_beat,
+                        sample_rate as f64,
+                        &mut fx_l,
+                        &mut fx_r,
+                    );
+                }
+                for &(ins_id, on) in &clip.fx {
+                    if let Some(inst_arc) = cached_plugins.get(&ins_id).filter(|_| on) {
+                        if let Some(mut inst) = inst_arc.try_lock() {
+                            inst.process_stereo(
+                                &mut fx_l,
+                                &mut fx_r,
+                                &[],
+                                snap.bpm as f64,
+                                plugin_pos,
+                                plugin_ppq,
+                            );
+                        }
+                    }
+                }
+                for i in 0..frames {
+                    work_l[i] += fx_l[i];
+                    work_r[i] += fx_r[i];
+                }
+            }
+
+            let send_midi = tr.kind == TrackKind::Instrument
+                && tr.midi_input_enabled
+                && (tr.arm || tr.monitor);
+
+            filtered_midi.clear();
+            if let Some(held) = held_notes.get_mut(&tr.id) {
+                if flush_notes {
+                    for h in held.drain(..) {
+                        filtered_midi.push((0, note_off(h.pitch)));
+                    }
+                } else if held_reconcile {
+                    reconcile_held(&tr.notes, held, &mut filtered_midi);
+                }
+            }
+            if send_midi {
+                let record_midi = recording && tr.arm;
+                for &ev in &midi_batch {
+                    if tr.midi_channel.map(|ch| ch == ev.channel()).unwrap_or(true) {
+                        filtered_midi.push((0, ev));
+                        if record_midi {
+                            let _ = rec_tx.try_send(RecMsg::Midi {
+                                track: tr.id,
+                                pass: note_pass,
+                                beat: block_pos,
+                                event: ev,
+                            });
+                        } else if !recording {
+                            let _ = retro_tx.try_send(RetroEvent {
+                                track: tr.id,
+                                run,
+                                playing,
+                                beat: block_pos,
+                                seconds: sample_pos as f64 / sample_rate as f64,
+                                event: ev,
+                            });
+                        }
+                    }
+                }
+            }
+            for &(target, ev) in &preview_batch {
+                if target == tr.id {
+                    filtered_midi.push((0, ev));
+                }
+            }
+            if tr.kind == TrackKind::Instrument && !segs.is_empty() {
+                let held = held_notes.entry(tr.id).or_default();
+                for seg in segs {
+                    note_events_for_segment(
+                        &tr.notes,
+                        seg,
+                        samples_per_beat,
+                        held,
+                        &mut filtered_midi,
+                    );
+                }
+            }
+            // Note-offs first when they share an offset with a note-on
+            filtered_midi.sort_unstable_by_key(|(off, ev)| {
+                (*off, matches!(ev, MidiEvent::NoteOn { .. }))
+            });
+
+            for &(ins_id, enabled) in &tr.inserts {
+                let state = ins_midi.entry(ins_id).or_default();
+                let mut processed = false;
+                if enabled {
+                    if let Some(inst_arc) = cached_plugins.get(&ins_id) {
+                        if let Some(mut inst) = inst_arc.try_lock() {
+                            ins_events.clear();
+                            state.take_pending(&mut ins_events);
+                            if panic {
+                                state.release_all(&mut ins_events);
+                            }
+                            ins_events.extend_from_slice(&filtered_midi);
+                            inst.process_stereo(
+                                &mut work_l,
+                                &mut work_r,
+                                &ins_events,
+                                snap.bpm as f64,
+                                plugin_pos,
+                                plugin_ppq,
+                            );
+                            state.delivered(&ins_events);
+                            processed = true;
+                        }
+                    }
+                }
+                if !processed {
+                    state.skipped(&filtered_midi);
+                }
+            }
+
+            for &(bus_id, gain, enabled, pre_fader) in &tr.sends {
+                if enabled && pre_fader && gain > 0.0 {
+                    if let Some((bl, br)) = bus_bufs.get_mut(&bus_id) {
+                        for i in 0..frames {
+                            bl[i] += work_l[i] * gain;
+                            br[i] += work_r[i] * gain;
+                        }
+                    }
+                }
+            }
+
+            let audible = !tr.mute && (!snap.any_solo || tr.solo);
+            let (pl, pr) = pan_gains(tr.pan);
+            let target_l = if audible { tr.volume * pl } else { 0.0 };
+            let target_r = if audible { tr.volume * pr } else { 0.0 };
+            let (start_l, start_r) = prev_gains
+                .insert(tr.id, (target_l, target_r))
+                .unwrap_or((target_l, target_r));
+            let inv_n = 1.0 / (frames.max(1) as f32);
+
+            let mut pk_l: f32 = 0.0;
+            let mut pk_r: f32 = 0.0;
+            for i in 0..frames {
+                let t = (i + 1) as f32 * inv_n;
+                let gl = start_l + (target_l - start_l) * t;
+                let gr = start_r + (target_r - start_r) * t;
+                work_l[i] *= gl;
+                work_r[i] *= gr;
+                pk_l = pk_l.max(work_l[i].abs());
+                pk_r = pk_r.max(work_r[i].abs());
+            }
+            frame_meters.insert(
+                tr.id,
+                MeterLevels {
+                    peak_l: pk_l,
+                    peak_r: pk_r,
+                },
+            );
+
+            for &(bus_id, gain, enabled, pre_fader) in &tr.sends {
+                if enabled && !pre_fader && gain > 0.0 {
+                    if let Some((bl, br)) = bus_bufs.get_mut(&bus_id) {
+                        for i in 0..frames {
+                            bl[i] += work_l[i] * gain;
+                            br[i] += work_r[i] * gain;
+                        }
+                    }
+                }
+            }
+
+            match tr.output {
+                TrackOutputRoute::Master => {
+                    for i in 0..frames {
+                        master_l[i] += work_l[i];
+                        master_r[i] += work_r[i];
+                    }
+                }
+                TrackOutputRoute::Bus(bus_id) => {
+                    if let Some((bl, br)) = bus_bufs.get_mut(&bus_id) {
+                        for i in 0..frames {
+                            bl[i] += work_l[i];
+                            br[i] += work_r[i];
+                        }
+                    }
+                }
+                TrackOutputRoute::None => {}
+            }
+        }
+
+        let consumed = (frames * 2).min(input_carry.len());
+        for (side, bits) in transport.input_peak_bits.iter().enumerate() {
+            let peak = input_carry[..consumed]
+                .iter()
+                .skip(side)
+                .step_by(2)
+                .fold(0.0_f32, |a, s| a.max(s.abs()));
+            let held = f32::from_bits(bits.load(Ordering::Relaxed)) * 0.9;
+            bits.store(peak.max(held).to_bits(), Ordering::Relaxed);
+        }
+        if consumed > 0 {
+            input_carry.drain(0..consumed);
+        }
+
+        // Pass 2: FX channels, each after the channels that feed it
+        {
+            for tr in snap.bus_order.iter().map(|&i| &snap.tracks[i]) {
+                if let Some((bl, br)) = bus_bufs.get(&tr.id) {
+                    work_l[..frames].copy_from_slice(&bl[..frames]);
+                    work_r[..frames].copy_from_slice(&br[..frames]);
+                } else {
+                    work_l.fill(0.0);
+                    work_r.fill(0.0);
+                }
+
+                for &(ins_id, enabled) in &tr.inserts {
+                    if !enabled {
+                        continue;
+                    }
+                    if let Some(inst_arc) = cached_plugins.get(&ins_id) {
+                        if let Some(mut inst) = inst_arc.try_lock() {
+                            inst.process_stereo(
+                                &mut work_l,
+                                &mut work_r,
+                                &[],
+                                snap.bpm as f64,
+                                plugin_pos,
+                                plugin_ppq,
+                            );
+                        }
+                    }
+                }
+
+                let audible = !tr.mute && (!snap.any_solo || tr.solo || tr.solo_fed);
+                let (pl, pr) = pan_gains(tr.pan);
+                let gain_l = if audible { tr.volume * pl } else { 0.0 };
+                let gain_r = if audible { tr.volume * pr } else { 0.0 };
+
+                let mut pk_l: f32 = 0.0;
+                let mut pk_r: f32 = 0.0;
+                for i in 0..frames {
+                    work_l[i] *= gain_l;
+                    work_r[i] *= gain_r;
+                    pk_l = pk_l.max(work_l[i].abs());
+                    pk_r = pk_r.max(work_r[i].abs());
+                }
+                frame_meters.insert(
+                    tr.id,
+                    MeterLevels {
+                        peak_l: pk_l,
+                        peak_r: pk_r,
+                    },
+                );
+
+                match tr.output {
+                    TrackOutputRoute::Master => {
+                        for i in 0..frames {
+                            master_l[i] += work_l[i];
+                            master_r[i] += work_r[i];
+                        }
+                    }
+                    TrackOutputRoute::Bus(target_id) if target_id != tr.id => {
+                        if let Some((bl, br)) = bus_bufs.get_mut(&target_id) {
+                            for i in 0..frames {
+                                bl[i] += work_l[i];
+                                br[i] += work_r[i];
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Pass 3: Master Inserts
+        for &(ins_id, enabled) in &snap.master.inserts {
+            if !enabled {
+                continue;
+            }
+            if let Some(inst_arc) = cached_plugins.get(&ins_id) {
+                if let Some(mut inst) = inst_arc.try_lock() {
+                    inst.process_stereo(
+                        &mut master_l,
+                        &mut master_r,
+                        &[],
+                        snap.bpm as f64,
+                        plugin_pos,
+                        plugin_ppq,
+                    );
+                }
+            }
+        }
+
+        // Count-in: clicks before the song starts, with or without the metronome
+        if cin > 0 {
+            let click_len = sample_rate as f64 * 0.025;
+            for i in 0..cin {
+                let at = (count_done + i) as f64;
+                if at % samples_per_beat < 1.0 {
+                    metro.trigger((at / samples_per_beat) as u32);
+                }
+                let click = metro.tick(sample_rate as f32, click_len, snap.metronome_gain);
+                master_l[i] += click;
+                master_r[i] += click;
+            }
+            count_done += cin;
+        }
+
+        // Metronome: on the song grid while playing, free-running while stopped
+        if snap.metronome_enabled {
+            let click_len = sample_rate as f64 * 0.025;
+            let sr = sample_rate as f32;
+            let gain = snap.metronome_gain;
+            if playing {
+                let step = 1.0 / samples_per_beat;
+                for seg in segs {
+                    for i in 0..seg.len {
+                        let beat = seg.beat + i as f64 * step;
+                        let whole = beat.floor();
+                        if beat - whole < step {
+                            metro.trigger(whole.max(0.0) as u32);
+                        }
+                        let click = metro.tick(sr, click_len, gain);
+                        master_l[seg.off + i] += click;
+                        master_r[seg.off + i] += click;
+                    }
+                }
+            } else {
+                for i in 0..frames {
+                    if free_beat_samples >= samples_per_beat {
+                        free_beat_samples -= samples_per_beat;
+                        metro.trigger(metro.index.wrapping_add(1));
+                    }
+                    free_beat_samples += 1.0;
+                    let click = metro.tick(sr, click_len, gain);
+                    master_l[i] += click;
+                    master_r[i] += click;
+                }
+            }
+        }
+
+        // Master volume + pan + NaN-safe clamp
+        let (mpl, mpr) = pan_gains(snap.master.pan);
+        let m_gain_l = if snap.master.mute {
+            0.0
+        } else {
+            snap.master.volume * mpl
+        };
+        let m_gain_r = if snap.master.mute {
+            0.0
+        } else {
+            snap.master.volume * mpr
+        };
+        let mut m_pk_l: f32 = 0.0;
+        let mut m_pk_r: f32 = 0.0;
+        for i in 0..frames {
+            let l = sanitize_sample(master_l[i] * m_gain_l, snap.limit);
+            let r = sanitize_sample(master_r[i] * m_gain_r, snap.limit);
+            out_l[i] = l;
+            out_r[i] = r;
+            m_pk_l = m_pk_l.max(l.abs());
+            m_pk_r = m_pk_r.max(r.abs());
+        }
+        frame_meters.insert(
+            0,
+            MeterLevels {
+                peak_l: m_pk_l,
+                peak_r: m_pk_r,
+            },
+        );
+
+        if let Some(mut m_guard) = meters_ref.try_lock() {
+            for (&id, &lv) in &frame_meters {
+                let prev = m_guard.entry(id).or_default();
+                prev.peak_l = lv.peak_l.max(prev.peak_l * 0.85);
+                prev.peak_r = lv.peak_r.max(prev.peak_r * 0.85);
+            }
+        }
+
+        sample_pos += frames as i64;
+        held_reconcile = false;
+        if recording {
+            rec_frame += (frames - cin) as u64;
+            rec_pass += rounds;
+        }
+        if playing {
+            transport.pos_bits.store(next_pos.to_bits(), Ordering::Release);
+        }
+
+        let elapsed_sec = t0.elapsed().as_secs_f32();
+        let budget_sec = frames as f32 / sample_rate as f32;
+        let load = ((elapsed_sec / budget_sec.max(1e-6)) * 100.0).clamp(0.0, 999.0);
+        smoothed_cpu = smoothed_cpu * 0.9 + load * 0.1;
+        cpu_ref.store(smoothed_cpu.to_bits(), Ordering::Relaxed);
+    }
 }
 
 pub struct AudioEngine {
@@ -617,17 +1416,7 @@ impl AudioEngine {
             retired_tx,
             retired_rx,
             audio_pool,
-            transport: Arc::new(TransportShared {
-                playing: AtomicBool::new(false),
-                rec_state: AtomicU8::new(REC_IDLE),
-                rec_frames: AtomicU64::new(0),
-                pos_bits: AtomicU64::new(0.0_f64.to_bits()),
-                locate_bits: AtomicU64::new(NO_LOCATE),
-                count_in_bits: AtomicU64::new(0),
-                record_loops: AtomicBool::new(false),
-                all_notes_off: AtomicBool::new(false),
-                input_peak_bits: [AtomicU32::new(0), AtomicU32::new(0)],
-            }),
+            transport: Arc::new(TransportShared::new(false, 0.0)),
             preview_tx,
             preview_rx,
             rec_tx,
@@ -812,6 +1601,93 @@ impl AudioEngine {
         self.running.store(false, Ordering::SeqCst);
     }
 
+    /// Prepares playing `session` from `start` to `end` (beats), plus `tail_sec`
+    /// for what rings on, through its plugins and as fast as the machine can.
+    /// The device must be stopped.
+    pub fn offline_render(
+        &mut self,
+        session: &Session,
+        start: f64,
+        end: f64,
+        tail_sec: f64,
+    ) -> OfflineRender {
+        let sample_rate = self.actual_sample_rate.max(1);
+        let mut song = session.clone();
+        song.cut_at(end);
+        let mut snap = MixerSnapshot::from_session(&song, &mut self.audio_pool);
+        snap.limit = false;
+        snap.metronome_enabled = false;
+        snap.loop_range = None;
+        let spb = sample_rate as f64 * 60.0 / snap.bpm as f64;
+        let registry = self.plugins.lock().clone();
+        let used: Vec<_> = song
+            .all_slots()
+            .filter_map(|slot| registry.get(&slot.id).cloned())
+            .collect();
+        let block = self.actual_buffer_size as usize;
+        // What was last played must not ring into the render
+        for inst in &used {
+            inst.lock().reconfigure(sample_rate, block);
+        }
+        // The plugins' delay is cut off the front, so everything lands on time
+        let latency = song.common_latency_samples(|id| {
+            registry.get(&id).map_or(0, |i| i.lock().latency_samples())
+        }) as usize;
+        let total = ((end - start) * spb).round().max(0.0) as usize
+            + (tail_sec * sample_rate as f64).round() as usize
+            + latency;
+
+        // Channels of its own: nothing live goes into the render or out of it
+        let (_, in_rx) = bounded(1);
+        let (_, midi_rx) = bounded(1);
+        let (_, preview_rx) = bounded(1);
+        let (retired_tx, retired_rx) = bounded(1);
+        let (rec_tx, _) = bounded(1);
+        let (retro_tx, _) = bounded(1);
+        let render = make_renderer(
+            RenderIo {
+                snapshot_ref: Arc::new(Mutex::new(Arc::new(snap))),
+                snap_ver_ref: Arc::new(AtomicU64::new(1)),
+                plugins_ref: Arc::clone(&self.plugins),
+                plug_ver_ref: Arc::clone(&self.plugins_version),
+                meters_ref: Arc::default(),
+                cpu_ref: Arc::default(),
+                in_rx,
+                midi_rx,
+                preview_rx,
+                transport: Arc::new(TransportShared::new(true, start)),
+                retired_tx,
+                rec_tx,
+                retro_tx,
+            },
+            sample_rate,
+        );
+        OfflineRender {
+            render: Box::new(render),
+            left: vec![0.0; total],
+            right: vec![0.0; total],
+            done: 0,
+            latency,
+            sample_rate,
+            block,
+            used,
+            _retired: retired_rx,
+        }
+    }
+
+    /// An offline render run to the end in one go.
+    pub fn render_offline(
+        &mut self,
+        session: &Session,
+        start: f64,
+        end: f64,
+        tail_sec: f64,
+    ) -> AudioData {
+        let mut render = self.offline_render(session, start, end, tail_sec);
+        while !render.step(Duration::from_secs(1)) {}
+        render.finish()
+    }
+
     pub fn start(&mut self, cfg: &AudioConfig) -> Result<(), String> {
         self.stop();
 
@@ -928,641 +1804,24 @@ impl AudioEngine {
             }
         }
 
-        let snapshot_ref = Arc::clone(&self.snapshot);
-        let snap_ver_ref = Arc::clone(&self.snapshot_version);
-        let plugins_ref = Arc::clone(&self.plugins);
-        let plug_ver_ref = Arc::clone(&self.plugins_version);
-        let meters_ref = Arc::clone(&self.meters);
-        let cpu_ref = Arc::clone(&self.cpu_load_bits);
-        let midi_rx = self.midi_rx.clone();
-        let preview_rx = self.preview_rx.clone();
-        let transport = Arc::clone(&self.transport);
-        let retired_tx = self.retired_tx.clone();
-        let rec_tx = self.rec_tx.clone();
-        let retro_tx = self.retro_tx.clone();
-
-        // Version-gated cached snapshot & plugin map: ZERO lock/clone overhead on steady-state blocks
-        let mut cached_snap: Arc<MixerSnapshot> = snapshot_ref.lock().clone();
-        let mut last_snap_ver = snap_ver_ref.load(Ordering::Acquire);
-        let mut cached_plugins: HashMap<InsertId, Arc<Mutex<Vst3Instance>>> =
-            plugins_ref.lock().clone();
-        let mut last_plug_ver = plug_ver_ref.load(Ordering::Acquire);
-        let mut prev_gains: HashMap<TrackId, (f32, f32)> = HashMap::with_capacity(16);
-
-        let mut sample_pos: i64 = 0;
-        let mut metro = Metro {
-            phase: 0.0,
-            since: 0.0,
-            index: 0,
-        };
-        let mut free_beat_samples: f64 = 0.0;
-        let mut was_playing = false;
-        let mut rec_frame: u64 = 0;
-        let mut rec_pass: u32 = 0;
-        // Frames of the running count-in: all of it, and the part already played
-        let (mut count_total, mut count_done) = (0usize, 0usize);
-        let mut run: u32 = 0;
-        let mut wrap_carry = false;
-        let mut held_reconcile = false;
-        let mut ins_midi: HashMap<InsertId, InsertMidiState> = HashMap::with_capacity(32);
-        let mut ins_events: Vec<(u32, MidiEvent)> = Vec::with_capacity(512);
-        let mut segs = [Segment::default(); MAX_SEGMENTS];
-        let mut held_notes: HashMap<TrackId, Vec<HeldNote>> = HashMap::with_capacity(16);
-        let mut preview_batch: Vec<(TrackId, MidiEvent)> = Vec::with_capacity(32);
-        let mut input_carry: Vec<f32> = Vec::with_capacity(4096);
-        let mut smoothed_cpu: f32 = 0.0;
-
-        let mut work_l: Vec<f32> = Vec::with_capacity(2048);
-        let mut work_r: Vec<f32> = Vec::with_capacity(2048);
-        let mut master_l: Vec<f32> = Vec::with_capacity(2048);
-        let mut master_r: Vec<f32> = Vec::with_capacity(2048);
-        let mut bus_bufs: HashMap<TrackId, (Vec<f32>, Vec<f32>)> = HashMap::new();
-        let mut midi_batch: Vec<MidiEvent> = Vec::with_capacity(64);
-        let mut filtered_midi: Vec<(u32, MidiEvent)> = Vec::with_capacity(256);
-        let mut frame_meters: HashMap<TrackId, MeterLevels> = HashMap::with_capacity(16);
-
-        let mut render_block = move |frames: usize, out_l: &mut [f32], out_r: &mut [f32]| {
-            let t0 = Instant::now();
-
-            while let Ok(pkt) = in_rx.try_recv() {
-                if input_carry.len() < frames * 8 {
-                    input_carry.extend_from_slice(&pkt);
-                }
-            }
-
-            midi_batch.clear();
-            while let Ok(ev) = midi_rx.try_recv() {
-                midi_batch.push(ev);
-            }
-            preview_batch.clear();
-            while let Ok(ev) = preview_rx.try_recv() {
-                if preview_batch.len() < preview_batch.capacity() {
-                    preview_batch.push(ev);
-                }
-            }
-
-            let cur_snap_ver = snap_ver_ref.load(Ordering::Acquire);
-            if cur_snap_ver != last_snap_ver {
-                if let Some(guard) = snapshot_ref.try_lock() {
-                    let fresh = Arc::clone(&guard);
-                    drop(guard);
-                    let old = std::mem::replace(&mut cached_snap, fresh);
-                    let _ = retired_tx.try_send(old);
-                    last_snap_ver = cur_snap_ver;
-                    held_reconcile = true;
-                }
-            }
-            let cur_plug_ver = plug_ver_ref.load(Ordering::Acquire);
-            if cur_plug_ver != last_plug_ver {
-                if let Some(guard) = plugins_ref.try_lock() {
-                    cached_plugins = guard.clone();
-                    last_plug_ver = cur_plug_ver;
-                }
-            }
-            let snap: &MixerSnapshot = &cached_snap;
-
-            // Transport
-            let samples_per_beat = sample_rate as f64 * 60.0 / snap.bpm as f64;
-            let mut flush_notes = false;
-            // Read first: what the UI stored before starting is then visible too
-            let playing = transport.playing.load(Ordering::Acquire);
-            let panic = transport.all_notes_off.swap(false, Ordering::AcqRel);
-            flush_notes |= panic;
-            let locate = transport.locate_bits.swap(NO_LOCATE, Ordering::AcqRel);
-            if locate != NO_LOCATE {
-                transport.pos_bits.store(locate, Ordering::Release);
-                flush_notes = true;
-                wrap_carry = false;
-            }
-            if was_playing && !playing {
-                flush_notes = true;
-            }
-            if was_playing != playing {
-                run = run.wrapping_add(1);
-            }
-            was_playing = playing;
-            if playing {
-                let beats = f64::from_bits(transport.count_in_bits.swap(0, Ordering::AcqRel));
-                if beats > 0.0 {
-                    (count_total, count_done) = ((beats * samples_per_beat).round() as usize, 0);
-                }
-            } else {
-                (count_total, count_done) = (0, 0);
-            }
-            // Frames at the start of this block that still belong to the count-in
-            let cin = count_total.saturating_sub(count_done).min(frames);
-            let mut rec_state = transport.rec_state.load(Ordering::Acquire);
-            if rec_state == REC_ARMED
-                && playing
-                && cin < frames
-                && transport
-                    .rec_state
-                    .compare_exchange(REC_ARMED, REC_RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                rec_state = REC_RUNNING;
-                rec_frame = 0;
-                rec_pass = 0;
-            }
-            if rec_state == REC_STOPPING || (rec_state == REC_RUNNING && !playing) {
-                // Every block of the take was sent before this point
-                transport.rec_frames.store(rec_frame, Ordering::Release);
-                transport.rec_state.store(REC_CLOSED, Ordering::Release);
-                rec_state = REC_CLOSED;
-            }
-            let recording = playing && rec_state == REC_RUNNING;
-            let block_pos = f64::from_bits(transport.pos_bits.load(Ordering::Acquire));
-            let (seg_count, next_pos) = if playing && cin < frames {
-                // A punch recording runs straight through, past the loop end
-                let straight = recording && !transport.record_loops.load(Ordering::Relaxed);
-                let loop_range = if straight { None } else { snap.loop_range };
-                let (planned, carry) = plan_segments_from(
-                    block_pos,
-                    wrap_carry,
-                    frames - cin,
-                    samples_per_beat,
-                    loop_range,
-                    &mut segs,
-                );
-                wrap_carry = carry;
-                for seg in &mut segs[..planned.0] {
-                    seg.off += cin;
-                }
-                planned
-            } else {
-                if !playing {
-                    wrap_carry = false;
-                }
-                (0, block_pos)
-            };
-            let segs = &segs[..seg_count];
-            let rounds = segs.iter().filter(|s| s.wrapped).count() as u32;
-            if recording {
-                for k in 1..=rounds {
-                    let _ = rec_tx.try_send(RecMsg::Round { pass: rec_pass + k });
-                }
-            }
-            // Take that notes arriving with this block belong to
-            let note_pass = rec_pass + segs.first().is_some_and(|s| s.wrapped) as u32;
-            let (plugin_pos, plugin_ppq) = if playing && cin < frames {
-                ((block_pos * samples_per_beat) as i64, Some(block_pos))
-            } else {
-                (sample_pos, None)
-            };
-
-            work_l.resize(frames, 0.0);
-            work_r.resize(frames, 0.0);
-            master_l.resize(frames, 0.0);
-            master_r.resize(frames, 0.0);
-            master_l.fill(0.0);
-            master_r.fill(0.0);
-            frame_meters.clear();
-
-            for tr in &snap.tracks {
-                if tr.kind == TrackKind::FxBus {
-                    let entry = bus_bufs
-                        .entry(tr.id)
-                        .or_insert_with(|| (vec![0.0; frames], vec![0.0; frames]));
-                    entry.0.resize(frames, 0.0);
-                    entry.1.resize(frames, 0.0);
-                    entry.0.fill(0.0);
-                    entry.1.fill(0.0);
-                }
-            }
-
-            // Pass 1: Audio & Instrument tracks
-            for tr in &snap.tracks {
-                if matches!(tr.kind, TrackKind::FxBus | TrackKind::Master) {
-                    continue;
-                }
-                work_l.fill(0.0);
-                work_r.fill(0.0);
-
-                let record_input = recording && tr.arm && tr.kind == TrackKind::Audio;
-                if tr.kind == TrackKind::Audio && (tr.monitor || record_input) {
-                    let avail_frames = input_carry.len() / 2;
-                    let n = frames.min(avail_frames);
-                    match tr.input {
-                        AudioInputRoute::StereoPair(_) => {
-                            for i in 0..n {
-                                work_l[i] = input_carry[i * 2];
-                                work_r[i] = input_carry[i * 2 + 1];
-                            }
-                        }
-                        AudioInputRoute::Mono(ch) => {
-                            let ch_off = ch % 2;
-                            for i in 0..n {
-                                let s = input_carry[i * 2 + ch_off];
-                                work_l[i] = s;
-                                work_r[i] = s;
-                            }
-                        }
-                        AudioInputRoute::None => {}
-                    }
-                    if record_input {
-                        // Raw input (before the channel gain), like a recorder
-                        let mut pass = rec_pass;
-                        for seg in segs {
-                            pass += seg.wrapped as u32;
-                            let mut take = Vec::with_capacity(seg.len * 2);
-                            for i in seg.off..seg.off + seg.len {
-                                take.push(work_l[i]);
-                                take.push(work_r[i]);
-                            }
-                            let _ = rec_tx.try_send(RecMsg::Audio {
-                                track: tr.id,
-                                pass,
-                                beat: seg.beat,
-                                frame: rec_frame + (seg.off - cin) as u64,
-                                samples: take,
-                            });
-                        }
-                    }
-                    let g = if tr.monitor { tr.input_gain } else { 0.0 };
-                    for i in 0..frames {
-                        work_l[i] *= g;
-                        work_r[i] *= g;
-                    }
-                }
-
-                if tr.kind == TrackKind::Audio {
-                    for seg in segs {
-                        render_audio_clips(
-                            &tr.audio_clips,
-                            seg,
-                            samples_per_beat,
-                            sample_rate as f64,
-                            &mut work_l,
-                            &mut work_r,
-                        );
-                    }
-                }
-
-                let send_midi = tr.kind == TrackKind::Instrument
-                    && tr.midi_input_enabled
-                    && (tr.arm || tr.monitor);
-
-                filtered_midi.clear();
-                if let Some(held) = held_notes.get_mut(&tr.id) {
-                    if flush_notes {
-                        for h in held.drain(..) {
-                            filtered_midi.push((0, note_off(h.pitch)));
-                        }
-                    } else if held_reconcile {
-                        reconcile_held(&tr.notes, held, &mut filtered_midi);
-                    }
-                }
-                if send_midi {
-                    let record_midi = recording && tr.arm;
-                    for &ev in &midi_batch {
-                        if tr.midi_channel.map(|ch| ch == ev.channel()).unwrap_or(true) {
-                            filtered_midi.push((0, ev));
-                            if record_midi {
-                                let _ = rec_tx.try_send(RecMsg::Midi {
-                                    track: tr.id,
-                                    pass: note_pass,
-                                    beat: block_pos,
-                                    event: ev,
-                                });
-                            } else if !recording {
-                                let _ = retro_tx.try_send(RetroEvent {
-                                    track: tr.id,
-                                    run,
-                                    playing,
-                                    beat: block_pos,
-                                    seconds: sample_pos as f64 / sample_rate as f64,
-                                    event: ev,
-                                });
-                            }
-                        }
-                    }
-                }
-                for &(target, ev) in &preview_batch {
-                    if target == tr.id {
-                        filtered_midi.push((0, ev));
-                    }
-                }
-                if tr.kind == TrackKind::Instrument && !segs.is_empty() {
-                    let held = held_notes.entry(tr.id).or_default();
-                    for seg in segs {
-                        note_events_for_segment(
-                            &tr.notes,
-                            seg,
-                            samples_per_beat,
-                            held,
-                            &mut filtered_midi,
-                        );
-                    }
-                }
-                // Note-offs first when they share an offset with a note-on
-                filtered_midi.sort_unstable_by_key(|(off, ev)| {
-                    (*off, matches!(ev, MidiEvent::NoteOn { .. }))
-                });
-
-                for &(ins_id, enabled) in &tr.inserts {
-                    let state = ins_midi.entry(ins_id).or_default();
-                    let mut processed = false;
-                    if enabled {
-                        if let Some(inst_arc) = cached_plugins.get(&ins_id) {
-                            if let Some(mut inst) = inst_arc.try_lock() {
-                                ins_events.clear();
-                                state.take_pending(&mut ins_events);
-                                if panic {
-                                    state.release_all(&mut ins_events);
-                                }
-                                ins_events.extend_from_slice(&filtered_midi);
-                                inst.process_stereo(
-                                    &mut work_l,
-                                    &mut work_r,
-                                    &ins_events,
-                                    snap.bpm as f64,
-                                    plugin_pos,
-                                    plugin_ppq,
-                                );
-                                state.delivered(&ins_events);
-                                processed = true;
-                            }
-                        }
-                    }
-                    if !processed {
-                        state.skipped(&filtered_midi);
-                    }
-                }
-
-                for &(bus_id, gain, enabled, pre_fader) in &tr.sends {
-                    if enabled && pre_fader && gain > 0.0 {
-                        if let Some((bl, br)) = bus_bufs.get_mut(&bus_id) {
-                            for i in 0..frames {
-                                bl[i] += work_l[i] * gain;
-                                br[i] += work_r[i] * gain;
-                            }
-                        }
-                    }
-                }
-
-                let audible = !tr.mute && (!snap.any_solo || tr.solo);
-                let (pl, pr) = pan_gains(tr.pan);
-                let target_l = if audible { tr.volume * pl } else { 0.0 };
-                let target_r = if audible { tr.volume * pr } else { 0.0 };
-                let (start_l, start_r) = prev_gains
-                    .insert(tr.id, (target_l, target_r))
-                    .unwrap_or((target_l, target_r));
-                let inv_n = 1.0 / (frames.max(1) as f32);
-
-                let mut pk_l: f32 = 0.0;
-                let mut pk_r: f32 = 0.0;
-                for i in 0..frames {
-                    let t = (i + 1) as f32 * inv_n;
-                    let gl = start_l + (target_l - start_l) * t;
-                    let gr = start_r + (target_r - start_r) * t;
-                    work_l[i] *= gl;
-                    work_r[i] *= gr;
-                    pk_l = pk_l.max(work_l[i].abs());
-                    pk_r = pk_r.max(work_r[i].abs());
-                }
-                frame_meters.insert(
-                    tr.id,
-                    MeterLevels {
-                        peak_l: pk_l,
-                        peak_r: pk_r,
-                    },
-                );
-
-                for &(bus_id, gain, enabled, pre_fader) in &tr.sends {
-                    if enabled && !pre_fader && gain > 0.0 {
-                        if let Some((bl, br)) = bus_bufs.get_mut(&bus_id) {
-                            for i in 0..frames {
-                                bl[i] += work_l[i] * gain;
-                                br[i] += work_r[i] * gain;
-                            }
-                        }
-                    }
-                }
-
-                match tr.output {
-                    TrackOutputRoute::Master => {
-                        for i in 0..frames {
-                            master_l[i] += work_l[i];
-                            master_r[i] += work_r[i];
-                        }
-                    }
-                    TrackOutputRoute::Bus(bus_id) => {
-                        if let Some((bl, br)) = bus_bufs.get_mut(&bus_id) {
-                            for i in 0..frames {
-                                bl[i] += work_l[i];
-                                br[i] += work_r[i];
-                            }
-                        }
-                    }
-                    TrackOutputRoute::None => {}
-                }
-            }
-
-            let consumed = (frames * 2).min(input_carry.len());
-            for (side, bits) in transport.input_peak_bits.iter().enumerate() {
-                let peak = input_carry[..consumed]
-                    .iter()
-                    .skip(side)
-                    .step_by(2)
-                    .fold(0.0_f32, |a, s| a.max(s.abs()));
-                let held = f32::from_bits(bits.load(Ordering::Relaxed)) * 0.9;
-                bits.store(peak.max(held).to_bits(), Ordering::Relaxed);
-            }
-            if consumed > 0 {
-                input_carry.drain(0..consumed);
-            }
-
-            // Pass 2: FX channels, each after the channels that feed it
-            {
-                for tr in snap.bus_order.iter().map(|&i| &snap.tracks[i]) {
-                    if let Some((bl, br)) = bus_bufs.get(&tr.id) {
-                        work_l[..frames].copy_from_slice(&bl[..frames]);
-                        work_r[..frames].copy_from_slice(&br[..frames]);
-                    } else {
-                        work_l.fill(0.0);
-                        work_r.fill(0.0);
-                    }
-
-                    for &(ins_id, enabled) in &tr.inserts {
-                        if !enabled {
-                            continue;
-                        }
-                        if let Some(inst_arc) = cached_plugins.get(&ins_id) {
-                            if let Some(mut inst) = inst_arc.try_lock() {
-                                inst.process_stereo(
-                                    &mut work_l,
-                                    &mut work_r,
-                                    &[],
-                                    snap.bpm as f64,
-                                    plugin_pos,
-                                    plugin_ppq,
-                                );
-                            }
-                        }
-                    }
-
-                    let audible = !tr.mute && (!snap.any_solo || tr.solo || tr.solo_fed);
-                    let (pl, pr) = pan_gains(tr.pan);
-                    let gain_l = if audible { tr.volume * pl } else { 0.0 };
-                    let gain_r = if audible { tr.volume * pr } else { 0.0 };
-
-                    let mut pk_l: f32 = 0.0;
-                    let mut pk_r: f32 = 0.0;
-                    for i in 0..frames {
-                        work_l[i] *= gain_l;
-                        work_r[i] *= gain_r;
-                        pk_l = pk_l.max(work_l[i].abs());
-                        pk_r = pk_r.max(work_r[i].abs());
-                    }
-                    frame_meters.insert(
-                        tr.id,
-                        MeterLevels {
-                            peak_l: pk_l,
-                            peak_r: pk_r,
-                        },
-                    );
-
-                    match tr.output {
-                        TrackOutputRoute::Master => {
-                            for i in 0..frames {
-                                master_l[i] += work_l[i];
-                                master_r[i] += work_r[i];
-                            }
-                        }
-                        TrackOutputRoute::Bus(target_id) if target_id != tr.id => {
-                            if let Some((bl, br)) = bus_bufs.get_mut(&target_id) {
-                                for i in 0..frames {
-                                    bl[i] += work_l[i];
-                                    br[i] += work_r[i];
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // Pass 3: Master Inserts
-            for &(ins_id, enabled) in &snap.master.inserts {
-                if !enabled {
-                    continue;
-                }
-                if let Some(inst_arc) = cached_plugins.get(&ins_id) {
-                    if let Some(mut inst) = inst_arc.try_lock() {
-                        inst.process_stereo(
-                            &mut master_l,
-                            &mut master_r,
-                            &[],
-                            snap.bpm as f64,
-                            plugin_pos,
-                            plugin_ppq,
-                        );
-                    }
-                }
-            }
-
-            // Count-in: clicks before the song starts, with or without the metronome
-            if cin > 0 {
-                let click_len = sample_rate as f64 * 0.025;
-                for i in 0..cin {
-                    let at = (count_done + i) as f64;
-                    if at % samples_per_beat < 1.0 {
-                        metro.trigger((at / samples_per_beat) as u32);
-                    }
-                    let click = metro.tick(sample_rate as f32, click_len, snap.metronome_gain);
-                    master_l[i] += click;
-                    master_r[i] += click;
-                }
-                count_done += cin;
-            }
-
-            // Metronome: on the song grid while playing, free-running while stopped
-            if snap.metronome_enabled {
-                let click_len = sample_rate as f64 * 0.025;
-                let sr = sample_rate as f32;
-                let gain = snap.metronome_gain;
-                if playing {
-                    let step = 1.0 / samples_per_beat;
-                    for seg in segs {
-                        for i in 0..seg.len {
-                            let beat = seg.beat + i as f64 * step;
-                            let whole = beat.floor();
-                            if beat - whole < step {
-                                metro.trigger(whole.max(0.0) as u32);
-                            }
-                            let click = metro.tick(sr, click_len, gain);
-                            master_l[seg.off + i] += click;
-                            master_r[seg.off + i] += click;
-                        }
-                    }
-                } else {
-                    for i in 0..frames {
-                        if free_beat_samples >= samples_per_beat {
-                            free_beat_samples -= samples_per_beat;
-                            metro.trigger(metro.index.wrapping_add(1));
-                        }
-                        free_beat_samples += 1.0;
-                        let click = metro.tick(sr, click_len, gain);
-                        master_l[i] += click;
-                        master_r[i] += click;
-                    }
-                }
-            }
-
-            // Master volume + pan + NaN-safe clamp
-            let (mpl, mpr) = pan_gains(snap.master.pan);
-            let m_gain_l = if snap.master.mute {
-                0.0
-            } else {
-                snap.master.volume * mpl
-            };
-            let m_gain_r = if snap.master.mute {
-                0.0
-            } else {
-                snap.master.volume * mpr
-            };
-            let mut m_pk_l: f32 = 0.0;
-            let mut m_pk_r: f32 = 0.0;
-            for i in 0..frames {
-                let l = sanitize_sample(master_l[i] * m_gain_l);
-                let r = sanitize_sample(master_r[i] * m_gain_r);
-                out_l[i] = l;
-                out_r[i] = r;
-                m_pk_l = m_pk_l.max(l.abs());
-                m_pk_r = m_pk_r.max(r.abs());
-            }
-            frame_meters.insert(
-                0,
-                MeterLevels {
-                    peak_l: m_pk_l,
-                    peak_r: m_pk_r,
-                },
-            );
-
-            if let Some(mut m_guard) = meters_ref.try_lock() {
-                for (&id, &lv) in &frame_meters {
-                    let prev = m_guard.entry(id).or_default();
-                    prev.peak_l = lv.peak_l.max(prev.peak_l * 0.85);
-                    prev.peak_r = lv.peak_r.max(prev.peak_r * 0.85);
-                }
-            }
-
-            sample_pos += frames as i64;
-            held_reconcile = false;
-            if recording {
-                rec_frame += (frames - cin) as u64;
-                rec_pass += rounds;
-            }
-            if playing {
-                transport.pos_bits.store(next_pos.to_bits(), Ordering::Release);
-            }
-
-            let elapsed_sec = t0.elapsed().as_secs_f32();
-            let budget_sec = frames as f32 / sample_rate as f32;
-            let load = ((elapsed_sec / budget_sec.max(1e-6)) * 100.0).clamp(0.0, 999.0);
-            smoothed_cpu = smoothed_cpu * 0.9 + load * 0.1;
-            cpu_ref.store(smoothed_cpu.to_bits(), Ordering::Relaxed);
-        };
+        let mut render_block = make_renderer(
+            RenderIo {
+                snapshot_ref: Arc::clone(&self.snapshot),
+                snap_ver_ref: Arc::clone(&self.snapshot_version),
+                plugins_ref: Arc::clone(&self.plugins),
+                plug_ver_ref: Arc::clone(&self.plugins_version),
+                meters_ref: Arc::clone(&self.meters),
+                cpu_ref: Arc::clone(&self.cpu_load_bits),
+                in_rx,
+                midi_rx: self.midi_rx.clone(),
+                preview_rx: self.preview_rx.clone(),
+                transport: Arc::clone(&self.transport),
+                retired_tx: self.retired_tx.clone(),
+                rec_tx: self.rec_tx.clone(),
+                retro_tx: self.retro_tx.clone(),
+            },
+            sample_rate,
+        );
 
         let mut tmp_l = vec![0.0_f32; 2048];
         let mut tmp_r = vec![0.0_f32; 2048];
@@ -1639,6 +1898,7 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::session::{Clip, ClipId};
 
     fn note(start: f64, end: f64, pitch: u8) -> RtNote {
         RtNote {
@@ -1725,6 +1985,51 @@ mod tests {
         assert_eq!((offs, out.len()), (2, 5));
     }
 
+    /// A song with one audio track holding a second of 0.5 at 120 BPM.
+    fn tone_song(engine: &mut AudioEngine) -> (Session, TrackId, ClipId) {
+        let mut s = Session::new_song();
+        let path = std::path::PathBuf::from("tone.wav");
+        engine.audio_pool.insert(
+            path.clone(),
+            AudioData::from_channels(48000, vec![0.5; 48000], vec![0.5; 48000]),
+        );
+        let mut t = s.create_track("a", TrackKind::Audio);
+        let content = ClipContent::Audio {
+            path,
+            offset_sec: 0.0,
+        };
+        let mut c = Clip::new(s.alloc_clip_id(), "a", content);
+        (c.start, c.length) = (1.0, 2.0);
+        let (track, clip) = (t.id, c.id);
+        t.clips.push(c);
+        s.tracks.push(t);
+        (s, track, clip)
+    }
+
+    #[test]
+    fn offline_render_plays_the_range() {
+        let mut engine = AudioEngine::new(&Session::new_song());
+        let (mut s, track, clip) = tone_song(&mut engine);
+        // 120 BPM at 48 kHz: 24000 frames a beat; the event is beats 1 to 3
+        let out = engine.render_offline(&s, 0.0, 4.0, 0.0);
+        assert_eq!(out.frames(), 96000);
+        assert_eq!((out.left[12000], out.left[36000], out.left[84000]), (0.0, 0.5, 0.0));
+        // Event volume and fades, track volume, and no clipping
+        s.find_clip_mut(clip).unwrap().gain_db = 12.0;
+        s.find_clip_mut(clip).unwrap().fade_out = 1.0;
+        let out = engine.render_offline(&s, 1.0, 3.0, 0.5);
+        assert_eq!(out.frames(), 48000 + 24000);
+        assert!((out.left[12000] - 0.5 * 3.981).abs() < 0.01);
+        assert!((out.left[36000] - 0.25 * 3.981).abs() < 0.01);
+        assert_eq!(out.left[60000], 0.0);
+        s.find_track_mut(track).unwrap().mute = true;
+        assert_eq!(engine.render_offline(&s, 1.0, 3.0, 0.0).left[12000], 0.0);
+        // A stem is the soloed track without the Main channel
+        s.master.volume_db = -60.0;
+        let stem = s.stem(track);
+        assert!(engine.render_offline(&stem, 1.0, 2.0, 0.0).left[12000] > 1.0);
+    }
+
     #[test]
     fn block_splits_at_loop_end() {
         let mut segs = [Segment::default(); MAX_SEGMENTS];
@@ -1775,7 +2080,16 @@ mod tests {
     fn audio_clip_lands_on_its_beat() {
         // File at half the engine rate: every engine frame advances half a file frame
         let data = Arc::new(AudioData::from_channels(500, vec![1.0; 5000], vec![0.5; 5000]));
-        let clips = [RtAudioClip { start: 1.0, end: 2.0, offset_sec: 0.0, data }];
+        let clips = [RtAudioClip {
+            start: 1.0,
+            end: 2.0,
+            offset_sec: 0.0,
+            data,
+            gain: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fx: Vec::new(),
+        }];
         let mut l = vec![0.0; 3000];
         let mut r = vec![0.0; 3000];
         let seg = Segment { off: 0, len: 3000, beat: 0.0, wrapped: false };

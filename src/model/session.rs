@@ -29,6 +29,10 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_unity(db: &f32) -> bool {
+    *db == 0.0
+}
+
 impl MidiNote {
     pub fn new(pitch: u8, start: f64, length: f64, velocity: u8) -> Self {
         Self {
@@ -70,6 +74,17 @@ pub struct Clip {
     /// Audio events moved by quantizing remember how far
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quantized_by: f64,
+    /// Event volume of audio events
+    #[serde(default, skip_serializing_if = "is_unity")]
+    pub gain_db: f32,
+    /// Fades of audio events, in beats
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_in: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_out: f64,
+    /// Event FX: effects only this audio event goes through
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<InsertSlot>,
     pub content: ClipContent,
 }
 
@@ -84,6 +99,10 @@ impl Clip {
             muted: false,
             shared: None,
             quantized_by: 0.0,
+            gain_db: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fx: Vec::new(),
             content,
         }
     }
@@ -112,6 +131,11 @@ impl Clip {
         right.id = right_id;
         right.start = beat;
         right.length = self.length - cut;
+        // Each half keeps the fade at its own end
+        left.fade_out = 0.0;
+        left.fade_in = left.fade_in.min(left.length);
+        right.fade_in = 0.0;
+        right.fade_out = right.fade_out.min(right.length);
         match (&mut left.content, &mut right.content) {
             (ClipContent::Audio { .. }, ClipContent::Audio { offset_sec, .. }) => {
                 *offset_sec += cut * 60.0 / bpm.max(1.0) as f64;
@@ -241,10 +265,6 @@ impl Track {
     /// Every plugin of the channel in processing order: the instrument, then the inserts.
     pub fn plugin_slots(&self) -> impl Iterator<Item = &InsertSlot> {
         self.instrument.iter().chain(self.inserts.iter())
-    }
-
-    pub fn plugin_slots_mut(&mut self) -> impl Iterator<Item = &mut InsertSlot> {
-        self.instrument.iter_mut().chain(self.inserts.iter_mut())
     }
 
     /// Songs saved before the instrument slot existed kept the instrument as an insert.
@@ -422,6 +442,96 @@ impl Session {
         let id = self.next_track_id;
         self.next_track_id += 1;
         Track::new(id, name, kind)
+    }
+
+    /// Every plugin of the song: the channels' and the Event FX.
+    pub fn all_slots(&self) -> impl Iterator<Item = &InsertSlot> {
+        self.tracks
+            .iter()
+            .chain(std::iter::once(&self.master))
+            .flat_map(|t| t.plugin_slots())
+            .chain(self.tracks.iter().flat_map(|t| &t.clips).flat_map(|c| &c.fx))
+    }
+
+    pub fn all_slots_mut(&mut self) -> impl Iterator<Item = &mut InsertSlot> {
+        let mut channels: Vec<&mut InsertSlot> = Vec::new();
+        let mut events: Vec<&mut InsertSlot> = Vec::new();
+        for t in self.tracks.iter_mut().chain(std::iter::once(&mut self.master)) {
+            channels.extend(t.instrument.iter_mut().chain(t.inserts.iter_mut()));
+            events.extend(t.clips.iter_mut().flat_map(|c| c.fx.iter_mut()));
+        }
+        channels.into_iter().chain(events)
+    }
+
+    /// Copied events carry the plugins of their original; each needs its own.
+    /// Gives the copies new ids and returns (original, copy) pairs.
+    pub fn separate_event_fx(&mut self) -> Vec<(InsertId, InsertId)> {
+        let mut seen: HashSet<InsertId> = self
+            .tracks
+            .iter()
+            .chain(std::iter::once(&self.master))
+            .flat_map(|t| t.plugin_slots().map(|i| i.id))
+            .collect();
+        let mut next = self.next_insert_id;
+        let mut copies = Vec::new();
+        for slot in self
+            .tracks
+            .iter_mut()
+            .flat_map(|t| t.clips.iter_mut())
+            .flat_map(|c| c.fx.iter_mut())
+        {
+            if !seen.insert(slot.id) {
+                copies.push((slot.id, next));
+                slot.id = next;
+                seen.insert(next);
+                next += 1;
+            }
+        }
+        self.next_insert_id = next;
+        copies
+    }
+
+    /// The track or event a plugin sits on, by name.
+    pub fn slot_owner(&self, id: InsertId) -> Option<&str> {
+        self.tracks
+            .iter()
+            .chain(std::iter::once(&self.master))
+            .find_map(|t| {
+                if t.plugin_slots().any(|i| i.id == id) {
+                    return Some(t.name.as_str());
+                }
+                let event = t.clips.iter().find(|c| c.fx.iter().any(|i| i.id == id))?;
+                Some(event.name.as_str())
+            })
+    }
+
+    /// Takes a plugin out of wherever it sits.
+    pub fn remove_slot(&mut self, id: InsertId) {
+        for t in self.tracks.iter_mut().chain(std::iter::once(&mut self.master)) {
+            t.inserts.retain(|i| i.id != id);
+            if t.instrument.as_ref().is_some_and(|i| i.id == id) {
+                t.instrument = None;
+            }
+            for c in &mut t.clips {
+                c.fx.retain(|i| i.id != id);
+            }
+        }
+    }
+
+    /// Moves an effect up or down within its rack.
+    pub fn move_insert(&mut self, id: InsertId, delta: isize) {
+        for t in self.tracks.iter_mut().chain(std::iter::once(&mut self.master)) {
+            let events = t.clips.iter_mut().map(|c| &mut c.fx);
+            for rack in std::iter::once(&mut t.inserts).chain(events) {
+                let Some(at) = rack.iter().position(|i| i.id == id) else {
+                    continue;
+                };
+                if let Some(to) = at.checked_add_signed(delta).filter(|to| *to < rack.len()) {
+                    rack.swap(at, to);
+                }
+                return;
+            }
+        }
     }
 
     pub fn alloc_insert_id(&mut self) -> InsertId {
@@ -614,11 +724,16 @@ impl Session {
     /// path through a channel's active plugins, the FX channels it feeds (output or
     /// enabled send) and the main inserts. `latency` gives each plugin's own delay.
     pub fn plugin_latency_samples(&self, latency: impl Fn(InsertId) -> u32) -> u32 {
-        let chain = |t: &Track| -> u32 {
-            t.plugin_slots()
+        let sum = |slots: &mut dyn Iterator<Item = &InsertSlot>| -> u32 {
+            slots
                 .filter(|i| i.is_running())
                 .map(|i| latency(i.id))
                 .sum()
+        };
+        // Event FX delay their event; the slowest one counts for its track
+        let chain = |t: &Track| -> u32 {
+            let event = t.clips.iter().map(|c| sum(&mut c.fx.iter())).max();
+            sum(&mut t.plugin_slots()) + event.unwrap_or(0)
         };
         // From a channel's input to the main bus; None when it never gets there
         fn to_main(s: &Session, t: &Track, chain: &dyn Fn(&Track) -> u32, depth: u8) -> Option<u32> {
@@ -648,6 +763,43 @@ impl Session {
             .max()
             .unwrap_or(0);
         longest + chain(&self.master)
+    }
+
+    /// The delay an offline render takes off its front, in samples: what every
+    /// sounding track goes through on its way out. The engine does not delay the
+    /// other tracks to match, so taking off more would make them early.
+    pub fn common_latency_samples(&self, latency: impl Fn(InsertId) -> u32) -> u32 {
+        let chain = |slots: &mut dyn Iterator<Item = &InsertSlot>| -> u32 {
+            slots
+                .filter(|i| i.is_running())
+                .map(|i| latency(i.id))
+                .sum()
+        };
+        let any_solo = self.tracks.iter().any(|t| t.solo);
+        let path = |t: &Track| {
+            let mut total = 0;
+            let mut at = t;
+            // Along the output routing (a loop ends the walk)
+            for _ in 0..32 {
+                total += chain(&mut at.plugin_slots());
+                let TrackOutputRoute::Bus(id) = at.output else {
+                    break;
+                };
+                let Some(bus) = self.find_track(id) else {
+                    break;
+                };
+                at = bus;
+            }
+            total
+        };
+        let tracks = self
+            .tracks
+            .iter()
+            .filter(|t| t.has_timeline() && !t.clips.is_empty())
+            .filter(|t| if any_solo { t.solo } else { !t.mute })
+            .map(path)
+            .min();
+        tracks.unwrap_or(0) + chain(&mut self.master.plugin_slots())
     }
 
     pub fn adopt_instrument_inserts(&mut self) {
@@ -687,6 +839,10 @@ mod tests {
                 offset_sec: 0.5,
             },
             quantized_by: 0.0,
+            gain_db: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fx: Vec::new(),
         };
         assert!(audio.split(4.0, 120.0, 2).is_none());
         assert!(audio.split(12.0, 120.0, 2).is_none());
@@ -716,6 +872,10 @@ mod tests {
                 notes: vec![note(1.0), note(3.5), note(4.0), note(6.0)],
             },
             quantized_by: 0.0,
+            gain_db: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fx: Vec::new(),
         };
         let (l, r) = part.split(4.0, 120.0, 4).unwrap();
         let starts = |c: &Clip| match &c.content {
@@ -765,6 +925,10 @@ mod tests {
                 }],
             },
             quantized_by: 0.0,
+            gain_db: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fx: Vec::new(),
         });
         let json = serde_json::to_string(&session).expect("serialize");
         let restored: Session = serde_json::from_str(&json).expect("deserialize");
@@ -959,6 +1123,10 @@ mod tests {
             shared: None,
             content: ClipContent::Midi { notes: vec![note] },
             quantized_by: 0.0,
+            gain_db: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fx: Vec::new(),
         });
         let copy = session.duplicate_events(&[id], true)[0];
         let copy2 = session.duplicate_events(&[copy], true)[0];

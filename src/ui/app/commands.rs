@@ -19,6 +19,14 @@ impl LightningDawApp {
     pub(super) fn handle_keys(&mut self, typing: bool, actions: &mut Vec<UiAction>) -> bool {
         let mut ran = false;
         for press in keys::take() {
+            // While rendering only Esc works: it stops the render
+            if self.render_job.is_some() {
+                if press.down && command::lookup(&press) == Some(Cmd::Cancel) {
+                    self.end_render(true);
+                    ran = true;
+                }
+                continue;
+            }
             // The QWERTY keyboard takes its keys before the shortcuts; releases
             // always reach it so no note hangs
             if let Some(keyboard) = self.qwerty.as_mut().filter(|_| !typing || !press.down) {
@@ -107,10 +115,7 @@ impl LightningDawApp {
                     .find_track(tid)
                     .and_then(|t| t.instrument.as_ref())
                 {
-                    actions.push(UiAction::OpenPluginEditor {
-                        track_id: tid,
-                        insert_id: ins.id,
-                    });
+                    actions.push(UiAction::OpenPluginEditor { insert_id: ins.id });
                 }
             }
             Cmd::ZoomIn
@@ -165,6 +170,18 @@ impl LightningDawApp {
             Cmd::RecordPanel => self.record_panel = !self.record_panel,
             Cmd::AllNotesOff => self.all_notes_off(),
             Cmd::QwertyKeyboard => self.set_qwerty(self.qwerty.is_none()),
+            Cmd::ExportMixdown => self.open_export(false),
+            Cmd::ExportStems => self.open_export(true),
+            Cmd::Bounce => self.bounce_selection(),
+            Cmd::BounceToNewTrack => self.bounce_to_new_track(),
+            Cmd::EventVolume { up, fine } => {
+                let step = if fine { 0.1 } else { 1.0 };
+                self.change_event_volume(if up { step } else { -step });
+            }
+            Cmd::Normalize => self.normalize_events(),
+            Cmd::Reverse => self.reverse_events(),
+            Cmd::Autofades => self.autofade_events(),
+            Cmd::EventFx => self.toggle_event_fx(),
             Cmd::NextLayer => self.step_layers(true),
             Cmd::PreviousLayer => self.step_layers(false),
             Cmd::CopyToTrack => self.copy_layer_range(),
@@ -791,6 +808,8 @@ impl LightningDawApp {
     fn cancel(&mut self) {
         if self.finder.take().is_some()
             || self.prompt.take().is_some()
+            || self.export.take().is_some()
+            || self.event_fx.take().is_some()
             || self.arrange.cancel_drag(&mut self.session)
         {
             return;

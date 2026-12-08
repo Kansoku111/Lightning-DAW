@@ -1006,6 +1006,23 @@ pub fn draw_arrange(
                     ui.close_menu();
                 }
                 ui.separator();
+                let mut item = |ui: &mut Ui, text: &str, cmd: Cmd| {
+                    if ui.button(command::label(text, cmd)).clicked() {
+                        actions.push(UiAction::Cmd(cmd));
+                        ui.close_menu();
+                    }
+                };
+                item(ui, "バウンス", Cmd::Bounce);
+                item(ui, "新しいトラックにバウンス", Cmd::BounceToNewTrack);
+                if !is_midi {
+                    ui.menu_button("オーディオ", |ui| {
+                        item(ui, "ノーマライズ", Cmd::Normalize);
+                        item(ui, "リバース", Cmd::Reverse);
+                        item(ui, "自動フェード", Cmd::Autofades);
+                        item(ui, "Event FX", Cmd::EventFx);
+                    });
+                }
+                ui.separator();
                 let delete = command::label("削除", Cmd::Edit(EditCmd::Delete));
                 if ui.button(delete).clicked() {
                     actions.push(UiAction::Edit(EditCmd::Delete, Some(EditArea::Arrange)));
@@ -2151,6 +2168,15 @@ fn paint_clip(
     if c.shared.is_some() && r.width() > 16.0 {
         paint_ghost(p, Pos2::new(r.right() - 7.0, head.center().y), text_on(base), base);
     }
+    if !c.fx.is_empty() && r.width() > 24.0 {
+        p.with_clip_rect(head.intersect(clip_area)).text(
+            Pos2::new(r.right() - 3.0, head.center().y),
+            Align2::RIGHT_CENTER,
+            "FX",
+            FontId::proportional(9.0),
+            text_on(base),
+        );
+    }
 
     let content = Rect::from_min_max(
         Pos2::new(r.left(), head.bottom() + 1.0),
@@ -2166,6 +2192,8 @@ fn paint_clip(
                 let half = content.height() * 0.5 - 1.0;
                 let sr = data.sample_rate as f64;
                 let to_frame = |b: f64| ((b - c.start) * 60.0 / bpm as f64 + offset_sec) * sr;
+                // The waveform shows the event volume
+                let gain = 10.0_f32.powf(c.gain_db / 20.0);
                 let mut shapes = Vec::with_capacity((x1 - x0).max(0) as usize);
                 for x in x0..x1 {
                     let f0 = to_frame(beat_at(x as f32));
@@ -2174,10 +2202,11 @@ fn paint_clip(
                     if hi - lo < 1e-4 {
                         continue;
                     }
+                    let (lo, hi) = ((lo * gain).clamp(-1.0, 1.0), (hi * gain).clamp(-1.0, 1.0));
                     shapes.push(Shape::line_segment(
                         [
-                            Pos2::new(x as f32 + 0.5, cy - hi.clamp(-1.0, 1.0) * half),
-                            Pos2::new(x as f32 + 0.5, cy - lo.clamp(-1.0, 1.0) * half + 0.5),
+                            Pos2::new(x as f32 + 0.5, cy - hi * half),
+                            Pos2::new(x as f32 + 0.5, cy - lo * half + 0.5),
                         ],
                         Stroke::new(1.0_f32, ink),
                     ));
@@ -2220,6 +2249,17 @@ fn paint_clip(
         }
     }
 
+    paint_fades(&p.with_clip_rect(content.intersect(clip_area)), content, c, x_of);
+    if c.gain_db != 0.0 && r.width() > 52.0 {
+        p.with_clip_rect(content.intersect(clip_area)).text(
+            Pos2::new(content.left().max(clip_area.left()) + 4.0, content.bottom() - 1.0),
+            Align2::LEFT_BOTTOM,
+            format!("{:+.1} dB", c.gain_db),
+            FontId::proportional(9.0),
+            Color32::WHITE,
+        );
+    }
+
     p.rect_stroke(
         r,
         rounding,
@@ -2230,6 +2270,29 @@ fn paint_clip(
         },
         StrokeKind::Inside,
     );
+}
+
+/// Fade in and out: a ramp over the start and the end, shaded above it.
+fn paint_fades(p: &Painter, content: Rect, c: &Clip, x_of: &impl Fn(f64) -> f32) {
+    let shade = Color32::from_black_alpha(110);
+    let line = Stroke::new(1.0_f32, Color32::from_white_alpha(170));
+    let ends = [
+        (c.fade_in, content.left(), x_of(c.start + c.fade_in)),
+        (c.fade_out, content.right(), x_of(c.end() - c.fade_out)),
+    ];
+    for (length, edge, to) in ends {
+        if length <= 0.0 {
+            continue;
+        }
+        let silent = Pos2::new(edge, content.bottom());
+        let full = Pos2::new(to, content.top());
+        p.add(Shape::convex_polygon(
+            vec![Pos2::new(edge, content.top()), full, silent],
+            shade,
+            Stroke::NONE,
+        ));
+        p.line_segment([silent, full], line);
+    }
 }
 
 fn draw_track_header(
@@ -2435,10 +2498,7 @@ fn draw_track_header(
         if resp.clicked() {
             actions.push(UiAction::SelectTrack(tid));
             if let Some(i) = inst {
-                actions.push(UiAction::OpenPluginEditor {
-                    track_id: tid,
-                    insert_id: i.id,
-                });
+                actions.push(UiAction::OpenPluginEditor { insert_id: i.id });
             }
         }
     }

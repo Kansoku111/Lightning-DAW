@@ -3,6 +3,8 @@ pub mod arrange;
 pub mod browser;
 pub mod command;
 pub mod console;
+pub mod event_fx;
+pub mod export;
 pub mod finder;
 pub mod inspector;
 pub mod keys;
@@ -193,27 +195,28 @@ pub enum UiAction {
     },
     /// Plugin dropped on the empty console area: new channel with that plugin.
     InsertPluginOnNewTrack(PluginDescriptor),
+    // The inserts of channels and of events, by id
     ToggleInsertBypass {
-        track_id: TrackId,
         insert_id: InsertId,
     },
     RemoveInsert {
-        track_id: TrackId,
         insert_id: InsertId,
     },
+    /// Up or down within its rack
     MoveInsert {
-        track_id: TrackId,
-        index: usize,
+        insert_id: InsertId,
         delta: isize,
     },
     OpenPluginEditor {
-        track_id: TrackId,
         insert_id: InsertId,
     },
     /// Deactivate (unload, keeping the settings) or activate again
     ToggleInsertActive {
-        track_id: TrackId,
         insert_id: InsertId,
+    },
+    InsertEventFx {
+        clip: ClipId,
+        plugin: PluginDescriptor,
     },
     AddSend {
         track_id: TrackId,
@@ -253,10 +256,10 @@ pub enum UiAction {
     ToggleRecord,
     /// A command picked from a menu or button
     Cmd(command::Cmd),
-    /// Select the events that play this audio file
     /// Listen tool: play this track from here while the button is held
     Listen(TrackId, f64),
     DeleteEvents(Vec<crate::model::session::ClipId>),
+    /// Select the events that play this audio file
     SelectFileEvents(PathBuf),
     /// Hide a track; on a selected track the whole selection
     HideTracks(TrackId),
@@ -343,10 +346,8 @@ pub fn rack_header(ui: &mut Ui, title: &str, add_menu: impl FnOnce(&mut Ui)) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn insert_context_menu(
     resp: &egui::Response,
-    track_id: TrackId,
     ins: &InsertSlot,
     index: usize,
     len: usize,
@@ -356,10 +357,7 @@ pub fn insert_context_menu(
     let (enabled, deactivated) = (ins.enabled, ins.deactivated);
     resp.context_menu(|ui| {
         if ui.add_enabled(!deactivated, egui::Button::new("編集...")).clicked() {
-            actions.push(UiAction::OpenPluginEditor {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::OpenPluginEditor { insert_id });
             ui.close_menu();
         }
         if ui
@@ -369,24 +367,19 @@ pub fn insert_context_menu(
             )
             .clicked()
         {
-            actions.push(UiAction::ToggleInsertBypass {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::ToggleInsertBypass { insert_id });
             ui.close_menu();
         }
         if index > 0 && ui.button("上へ移動").clicked() {
             actions.push(UiAction::MoveInsert {
-                track_id,
-                index,
+                insert_id,
                 delta: -1,
             });
             ui.close_menu();
         }
         if index + 1 < len && ui.button("下へ移動").clicked() {
             actions.push(UiAction::MoveInsert {
-                track_id,
-                index,
+                insert_id,
                 delta: 1,
             });
             ui.close_menu();
@@ -396,17 +389,11 @@ pub fn insert_context_menu(
             .button(if deactivated { "有効化" } else { "無効化" })
             .clicked()
         {
-            actions.push(UiAction::ToggleInsertActive {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::ToggleInsertActive { insert_id });
             ui.close_menu();
         }
         if ui.button("削除").clicked() {
-            actions.push(UiAction::RemoveInsert {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::RemoveInsert { insert_id });
             ui.close_menu();
         }
     });
@@ -449,32 +436,20 @@ pub fn instrument_slot(
     // (A bypass from older songs is cleared first.)
     if slot.power_clicked {
         actions.push(if !ins.deactivated && !ins.enabled {
-            UiAction::ToggleInsertBypass {
-                track_id,
-                insert_id: ins.id,
-            }
+            UiAction::ToggleInsertBypass { insert_id: ins.id }
         } else {
-            UiAction::ToggleInsertActive {
-                track_id,
-                insert_id: ins.id,
-            }
+            UiAction::ToggleInsertActive { insert_id: ins.id }
         });
     }
     let body = slot.body.on_hover_text(&ins.plugin.name);
     if body.clicked() {
         actions.push(UiAction::SelectTrack(track_id));
-        actions.push(UiAction::OpenPluginEditor {
-            track_id,
-            insert_id: ins.id,
-        });
+        actions.push(UiAction::OpenPluginEditor { insert_id: ins.id });
     }
     let (insert_id, deactivated) = (ins.id, ins.deactivated);
     body.context_menu(|ui| {
         if ui.add_enabled(!deactivated, egui::Button::new("編集...")).clicked() {
-            actions.push(UiAction::OpenPluginEditor {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::OpenPluginEditor { insert_id });
             ui.close_menu();
         }
         ui.menu_button("音源を変更", |ui| {
@@ -488,17 +463,11 @@ pub fn instrument_slot(
             .button(if deactivated { "有効化" } else { "無効化" })
             .clicked()
         {
-            actions.push(UiAction::ToggleInsertActive {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::ToggleInsertActive { insert_id });
             ui.close_menu();
         }
         if ui.button("削除").clicked() {
-            actions.push(UiAction::RemoveInsert {
-                track_id,
-                insert_id,
-            });
+            actions.push(UiAction::RemoveInsert { insert_id });
             ui.close_menu();
         }
     });

@@ -250,24 +250,15 @@ pub fn draw_inspector(
                     if slot.power_clicked {
                         // A deactivated plugin comes back with the power button
                         actions.push(if ins.deactivated {
-                            UiAction::ToggleInsertActive {
-                                track_id,
-                                insert_id: ins.id,
-                            }
+                            UiAction::ToggleInsertActive { insert_id: ins.id }
                         } else {
-                            UiAction::ToggleInsertBypass {
-                                track_id,
-                                insert_id: ins.id,
-                            }
+                            UiAction::ToggleInsertBypass { insert_id: ins.id }
                         });
                     }
                     if slot.body.clicked() {
-                        actions.push(UiAction::OpenPluginEditor {
-                            track_id,
-                            insert_id: ins.id,
-                        });
+                        actions.push(UiAction::OpenPluginEditor { insert_id: ins.id });
                     }
-                    insert_context_menu(&slot.body, track_id, ins, idx, len, actions);
+                    insert_context_menu(&slot.body, ins, idx, len, actions);
                 }
             });
 

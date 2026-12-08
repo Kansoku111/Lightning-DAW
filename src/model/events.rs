@@ -214,15 +214,21 @@ impl Session {
             if !muted {
                 parts.retain(|c| !c.muted);
             }
+            // Event volume and the outer fades carry over when the pieces rejoin
+            let mut shape = (0.0, 0.0, 0.0);
             let content = if parts.iter().all(Clip::is_midi) {
                 ClipContent::Midi {
                     notes: joined_notes(&parts, start),
                 }
             } else {
-                match rejoined_audio(&parts, self.bpm).filter(|_| {
-                    parts[0].start == start && parts[parts.len() - 1].end() == end
-                }) {
-                    Some(content) => content,
+                let (first, last) = (&parts[0], &parts[parts.len() - 1]);
+                match rejoined_audio(&parts, self.bpm)
+                    .filter(|_| first.start == start && last.end() == end)
+                {
+                    Some(content) => {
+                        shape = (first.gain_db, first.fade_in, last.fade_out);
+                        content
+                    }
                     None => ClipContent::Audio {
                         // The new file covers the whole range, muted ends included
                         path: render(&parts, start, end)?,
@@ -231,6 +237,7 @@ impl Session {
                 }
             };
             let mut merged = Clip::new(0, name, content);
+            (merged.gain_db, merged.fade_in, merged.fade_out) = shape;
             (merged.start, merged.length, merged.muted) = (start, end - start, muted);
             merges.push((track.id, old, merged));
         }
@@ -277,7 +284,14 @@ fn rejoined_audio(parts: &[Clip], bpm: f32) -> Option<ClipContent> {
     };
     for pair in parts.windows(2) {
         let (a, b) = (piece(&pair[0])?, piece(&pair[1])?);
-        let follows = (pair[0].end() - pair[1].start).abs() < 1e-6
+        // Anything that shapes one piece alone has to be rendered
+        let plain = pair[0].gain_db == pair[1].gain_db
+            && pair[0].fade_out == 0.0
+            && pair[1].fade_in == 0.0
+            && pair[0].fx.is_empty()
+            && pair[1].fx.is_empty();
+        let follows = plain
+            && (pair[0].end() - pair[1].start).abs() < 1e-6
             && (a.1 + pair[0].length * beat_sec - b.1).abs() < 1e-4;
         if a.0 != b.0 || !follows {
             return None;
@@ -340,6 +354,10 @@ mod tests {
                     shared: None,
                     content: ClipContent::Midi { notes: Vec::new() },
                     quantized_by: 0.0,
+                    gain_db: 0.0,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    fx: Vec::new(),
                 });
             }
             s.tracks.push(t);
@@ -414,6 +432,23 @@ mod tests {
         let (_, c) = s.find_clip(made[0]).unwrap();
         assert_eq!(c.length, 4.0);
         assert!(matches!(&c.content, ClipContent::Audio { offset_sec, .. } if *offset_sec == 0.0));
+
+        // Rejoined pieces keep their volume and outer fades; pieces that differ
+        // are rendered, which bakes both in
+        let cut = [add(&mut s, 20.0, 0.0), add(&mut s, 22.0, 1.0)];
+        for &id in &cut {
+            s.find_clip_mut(id).unwrap().gain_db = -3.0;
+        }
+        s.find_clip_mut(cut[0]).unwrap().fade_in = 0.5;
+        let joined = s.merge_events(&cut, |_, _, _| Err("not needed".into())).unwrap();
+        let c = s.find_clip(joined[0]).unwrap().1;
+        assert_eq!((c.gain_db, c.fade_in, c.fade_out), (-3.0, 0.5, 0.0));
+        let cut = [add(&mut s, 30.0, 0.0), add(&mut s, 32.0, 1.0)];
+        s.find_clip_mut(cut[0]).unwrap().gain_db = -3.0;
+        assert!(s.merge_events(&cut, |_, _, _| Err("render".into())).is_err());
+        for id in [joined[0], cut[0], cut[1]] {
+            s.take_clip(id);
+        }
 
         let apart = [made[0], add(&mut s, 8.0, 0.0)];
         assert!(s.merge_events(&apart, |_, _, _| Err("fail".into())).is_err());

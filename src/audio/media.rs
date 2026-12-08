@@ -165,6 +165,24 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioData, String> {
     Ok(AudioData::from_channels(sample_rate, left, right))
 }
 
+/// Resolution of a written WAV file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WavFormat {
+    Int16,
+    Int24,
+    Float32,
+}
+
+impl WavFormat {
+    fn bytes(self) -> u32 {
+        match self {
+            WavFormat::Int16 => 2,
+            WavFormat::Int24 => 3,
+            WavFormat::Float32 => 4,
+        }
+    }
+}
+
 /// Writes 32-bit float stereo WAV.
 pub fn write_wav_f32(
     path: &Path,
@@ -172,25 +190,51 @@ pub fn write_wav_f32(
     left: &[f32],
     right: &[f32],
 ) -> std::io::Result<()> {
+    write_wav(path, sample_rate, left, right, WavFormat::Float32)
+}
+
+/// Writes stereo WAV. Integer formats clip at full scale.
+pub fn write_wav(
+    path: &Path,
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    format: WavFormat,
+) -> std::io::Result<()> {
     use std::io::Write;
     let frames = left.len().min(right.len()) as u32;
-    let data_len = frames * 8;
+    let bytes = format.bytes();
+    let frame_len = bytes * 2;
+    let data_len = frames * frame_len;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    // 1: integer PCM, 3: IEEE float
+    let tag: u16 = if format == WavFormat::Float32 { 3 } else { 1 };
+    out.extend_from_slice(&tag.to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 8).to_le_bytes());
-    out.extend_from_slice(&8u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * frame_len).to_le_bytes());
+    out.extend_from_slice(&(frame_len as u16).to_le_bytes());
+    out.extend_from_slice(&(bytes as u16 * 8).to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     for i in 0..frames as usize {
-        out.extend_from_slice(&left[i].to_le_bytes());
-        out.extend_from_slice(&right[i].to_le_bytes());
+        for v in [left[i], right[i]] {
+            match format {
+                WavFormat::Float32 => out.extend_from_slice(&v.to_le_bytes()),
+                WavFormat::Int16 => {
+                    let n = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+                WavFormat::Int24 => {
+                    let n = (v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                    out.extend_from_slice(&n.to_le_bytes()[..3]);
+                }
+            }
+        }
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -275,6 +319,21 @@ mod tests {
         assert_eq!(data.sample_rate, 48_000);
         assert_eq!(data.left, vec![0.25, -0.5, 0.75]);
         assert_eq!(data.right, vec![0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn integer_wavs_clip_at_full_scale() {
+        for (format, name) in [(WavFormat::Int16, "16"), (WavFormat::Int24, "24")] {
+            let path = std::env::temp_dir().join(format!("ldaw_{}_{}.wav", name, std::process::id()));
+            write_wav(&path, 44_100, &[0.5, 2.0, -2.0], &[-0.25, 0.0, 1.0], format).unwrap();
+            let data = decode_audio_file(&path);
+            let _ = std::fs::remove_file(&path);
+            let data = data.expect("decode");
+            assert_eq!(data.sample_rate, 44_100);
+            for (got, want) in [(&data.left, [0.5, 1.0, -1.0]), (&data.right, [-0.25, 0.0, 1.0])] {
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{got:?}");
+            }
+        }
     }
 
     #[test]

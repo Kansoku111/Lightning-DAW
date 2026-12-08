@@ -1,6 +1,7 @@
 //! Making new audio from events, without waiting for playback.
 
 use crate::audio::media::{write_wav_f32, AudioData, AudioPool};
+use crate::model::render::event_level;
 use crate::model::session::{Clip, ClipContent};
 use std::path::{Path, PathBuf};
 
@@ -40,14 +41,52 @@ pub fn mix_events(
         let len = (c.length * beat_sec * rate as f64).round() as usize;
         let ratio = data.sample_rate as f64 / rate as f64;
         let offset = offset_sec * data.sample_rate as f64;
+        let gain = 10.0_f32.powf(c.gain_db / 20.0);
+        let beat_frames = beat_sec * rate as f64;
         for i in 0..len.min(frames.saturating_sub(at)) {
             let (l, r) = data.sample_at(offset + i as f64 * ratio);
             let fade = (i as f64 / FADE).min((len - i) as f64 / FADE).clamp(0.0, 1.0) as f32;
-            left[at + i] += l * fade;
-            right[at + i] += r * fade;
+            let beat = c.start + i as f64 / beat_frames;
+            let level = fade * event_level(gain, c.fade_in, c.fade_out, c.start, c.end(), beat);
+            left[at + i] += l * level;
+            right[at + i] += r * level;
         }
     }
     Ok(AudioData::from_channels(rate, left, right))
+}
+
+/// First frame and length of the material an event plays.
+fn span(data: &AudioData, offset_sec: f64, length_sec: f64) -> (usize, usize) {
+    let sr = data.sample_rate as f64;
+    (
+        (offset_sec * sr).round().max(0.0) as usize,
+        (length_sec * sr).round().max(0.0) as usize,
+    )
+}
+
+/// Highest sample of the material an event plays.
+pub fn peak_of(data: &AudioData, offset_sec: f64, length_sec: f64) -> f32 {
+    let (first, len) = span(data, offset_sec, length_sec);
+    let part = |v: &[f32]| {
+        v.iter()
+            .skip(first)
+            .take(len)
+            .fold(0.0_f32, |m, s| m.max(s.abs()))
+    };
+    part(&data.left).max(part(&data.right))
+}
+
+/// The material an event plays, backwards. Where the file has ended it is silent,
+/// so everything stays at its distance from the other end.
+pub fn reversed(data: &AudioData, offset_sec: f64, length_sec: f64) -> AudioData {
+    let (first, len) = span(data, offset_sec, length_sec);
+    let part = |v: &[f32]| -> Vec<f32> {
+        (0..len)
+            .rev()
+            .map(|i| v.get(first + i).copied().unwrap_or(0.0))
+            .collect()
+    };
+    AudioData::from_channels(data.sample_rate, part(&data.left), part(&data.right))
 }
 
 /// A file name in `dir` that is not taken: "name.wav", "name (2).wav", ...
@@ -109,6 +148,16 @@ mod tests {
         assert_eq!(mix.frames(), 3000);
         assert_eq!((mix.left[250], mix.left[750], mix.left[1250]), (0.0, 1.0, 0.0));
         assert_eq!(mix.right[1750], 0.5);
+    }
+
+    #[test]
+    fn peaks_and_reversing_use_the_played_part() {
+        let data = AudioData::from_channels(10, vec![0.9, 0.1, -0.5, 0.2], vec![0.0; 4]);
+        // 0.1 s in, 0.2 s long: the two middle frames
+        assert_eq!(peak_of(&data, 0.1, 0.2), 0.5);
+        assert_eq!(reversed(&data, 0.1, 0.2).left, [-0.5, 0.1]);
+        // Past the end of the file there is silence
+        assert_eq!(reversed(&data, 0.3, 0.3).left, [0.0, 0.0, 0.2]);
     }
 
     #[test]

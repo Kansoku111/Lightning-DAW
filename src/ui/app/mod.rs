@@ -13,6 +13,8 @@ use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::EditorState;
 use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
 use crate::ui::selection::Selection;
+use crate::ui::event_fx::draw_event_fx;
+use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
 use crate::ui::qwerty::Qwerty;
@@ -37,6 +39,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod commands;
+mod events;
+mod render;
 mod views;
 
 use views::{Activity, Float, Levels};
@@ -142,6 +146,16 @@ pub struct LightningDawApp {
     detached_typing: bool,
     /// Session plugins wait for retired instances to be released first
     instantiate_pending: bool,
+    /// The export window while it is open
+    export: Option<ExportDialog>,
+    /// Last choices of Export Mixdown and Export Stems for this song
+    export_memory: [Option<ExportSettings>; 2],
+    /// A render in progress (exporting, bouncing)
+    render_job: Option<render::RenderJob>,
+    /// Event whose Event FX window is open
+    event_fx: Option<ClipId>,
+    /// Event FX the plugins were last brought in line with
+    event_fx_ids: Vec<InsertId>,
     peak_holds: HashMap<TrackId, PeakHoldEntry>,
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
@@ -244,6 +258,11 @@ impl LightningDawApp {
             console_pointer: None,
             detached_typing: false,
             instantiate_pending: false,
+            export: None,
+            export_memory: [None, None],
+            render_job: None,
+            event_fx: None,
+            event_fx_ids: Vec::new(),
             peak_holds: HashMap::new(),
             plugin_latency: HashMap::new(),
         };
@@ -364,19 +383,11 @@ impl LightningDawApp {
         // back should not fall back to older ones.
         let kept: HashMap<InsertId, String> = self
             .session
-            .tracks
-            .iter()
-            .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.plugin_slots())
+            .all_slots()
             .filter(|i| i.deactivated)
             .filter_map(|i| i.state_hex.clone().map(|h| (i.id, h)))
             .collect();
-        for slot in snap
-            .tracks
-            .iter_mut()
-            .chain(std::iter::once(&mut snap.master))
-            .flat_map(|t| t.plugin_slots_mut())
-        {
+        for slot in snap.all_slots_mut() {
             if let Some(h) = kept.get(&slot.id) {
                 slot.state_hex = Some(h.clone());
             }
@@ -390,10 +401,9 @@ impl LightningDawApp {
 
         let wanted: HashSet<InsertId> = self
             .session
-            .tracks
-            .iter()
-            .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.plugin_slots().filter(|i| !i.deactivated).map(|i| i.id))
+            .all_slots()
+            .filter(|i| !i.deactivated)
+            .map(|i| i.id)
             .collect();
         self.engine.sync_session(&self.session);
         let stale: Vec<InsertId> = self
@@ -507,10 +517,9 @@ impl LightningDawApp {
 
         let all_inserts: Vec<InsertSlot> = self
             .session
-            .tracks
-            .iter()
-            .chain(std::iter::once(&self.session.master))
-            .flat_map(|t| t.plugin_slots().filter(|i| !i.deactivated).cloned().collect::<Vec<_>>())
+            .all_slots()
+            .filter(|i| !i.deactivated)
+            .cloned()
             .collect();
 
         for ins in all_inserts {
@@ -536,32 +545,30 @@ impl LightningDawApp {
         // Finish the pending undo step first; the plugin state itself is not an edit
         self.commit_history();
         let registry = self.engine.plugins.lock().clone();
-        for tr in self
-            .session
-            .tracks
-            .iter_mut()
-            .chain(std::iter::once(&mut self.session.master))
-        {
-            for ins in tr.plugin_slots_mut() {
-                if let Some(inst_arc) = registry.get(&ins.id) {
-                    let inst = inst_arc.lock();
-                    ins.state_hex = inst.save_state_hex();
-                }
+        let capture = |ins: &mut InsertSlot| {
+            if let Some(inst_arc) = registry.get(&ins.id) {
+                ins.state_hex = inst_arc.lock().save_state_hex();
             }
+        };
+        self.session.all_slots_mut().for_each(capture);
+        // Events waiting in a layer keep what their effects were set to
+        for track in &mut self.session.tracks {
+            track
+                .layers
+                .iter_mut()
+                .flat_map(|l| l.clips.iter_mut())
+                .flat_map(|c| c.fx.iter_mut())
+                .for_each(capture);
         }
         self.committed = self.session.clone();
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
     }
 
-    fn open_plugin_editor(&mut self, track_id: TrackId, insert_id: InsertId) {
-        let title = self
-            .session
-            .find_track(track_id)
-            .and_then(|tr| {
-                tr.plugin_slots()
-                    .find(|i| i.id == insert_id)
-                    .map(|i| format!("{} — {} | Lightning DAW", i.plugin.name, tr.name))
-            })
+    fn open_plugin_editor(&mut self, insert_id: InsertId) {
+        let plugin = self.session.all_slots().find(|i| i.id == insert_id);
+        let title = plugin
+            .zip(self.session.slot_owner(insert_id))
+            .map(|(i, owner)| format!("{} — {} | Lightning DAW", i.plugin.name, owner))
             .unwrap_or_else(|| "VST3 Editor | Lightning DAW".to_string());
 
         // Opening a window brings the ones F12 hid back with it
@@ -584,13 +591,8 @@ impl LightningDawApp {
 
     /// Studio One "無効化": unloads the plugin (no CPU, no latency) and keeps its
     /// settings in the song; activating loads it again with those settings.
-    fn toggle_plugin_active(&mut self, track_id: TrackId, insert_id: InsertId) {
-        let Some(slot) = self
-            .session
-            .find_track(track_id)
-            .and_then(|t| t.plugin_slots().find(|i| i.id == insert_id))
-            .cloned()
-        else {
+    fn toggle_plugin_active(&mut self, insert_id: InsertId) {
+        let Some(slot) = self.session.all_slots().find(|i| i.id == insert_id).cloned() else {
             return;
         };
         if slot.deactivated {
@@ -607,7 +609,7 @@ impl LightningDawApp {
                         inst.refresh_latency();
                     }
                     self.register_plugin(insert_id, inst);
-                    self.set_deactivated(track_id, insert_id, false, None);
+                    self.set_deactivated(insert_id, false, None);
                     self.status_message = format!("{} を有効化しました", slot.plugin.name);
                 }
                 Err(e) => {
@@ -618,25 +620,15 @@ impl LightningDawApp {
         } else {
             let inst = self.engine.plugins.lock().get(&insert_id).cloned();
             let state = inst.and_then(|i| i.lock().save_state_hex());
-            self.set_deactivated(track_id, insert_id, true, state);
+            self.set_deactivated(insert_id, true, state);
             self.engine.sync_session(&self.session);
             self.retire_plugins(&[insert_id]);
             self.status_message = format!("{} を無効化しました", slot.plugin.name);
         }
     }
 
-    fn set_deactivated(
-        &mut self,
-        track_id: TrackId,
-        insert_id: InsertId,
-        deactivated: bool,
-        state: Option<String>,
-    ) {
-        if let Some(slot) = self
-            .session
-            .find_track_mut(track_id)
-            .and_then(|t| t.plugin_slots_mut().find(|i| i.id == insert_id))
-        {
+    fn set_deactivated(&mut self, insert_id: InsertId, deactivated: bool, state: Option<String>) {
+        if let Some(slot) = self.session.all_slots_mut().find(|i| i.id == insert_id) {
             slot.deactivated = deactivated;
             if state.is_some() {
                 slot.state_hex = state;
@@ -769,6 +761,14 @@ impl LightningDawApp {
         false
     }
 
+    /// Windows and choices that belong to the song that is being closed.
+    fn forget_song_windows(&mut self) {
+        self.export = None;
+        self.export_memory = [None, None];
+        self.event_fx = None;
+        self.event_fx_ids.clear();
+    }
+
     fn load_session(&mut self, path: PathBuf, instantiate: bool) {
         if self.song_switch_blocked() {
             return;
@@ -793,6 +793,7 @@ impl LightningDawApp {
                 self.arm_follows = (None, None);
                 self.arrange.events.clear();
                 self.editor.clip = None;
+                self.forget_song_windows();
                 self.engine.transport_locate(0.0);
                 if instantiate {
                     self.instantiate_all_session_plugins();
@@ -856,6 +857,10 @@ impl LightningDawApp {
                         offset_sec: 0.0,
                     },
                     quantized_by: 0.0,
+                    gain_db: 0.0,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    fx: Vec::new(),
                 });
             }
             self.select_track(tid);
@@ -911,6 +916,8 @@ impl LightningDawApp {
                     .map(|(t, c)| (t.id, c.clone()))
                     .collect();
                 if let Some((first, _)) = self.session.events_span(&ids) {
+                    let mut copied = copied;
+                    self.capture_clipboard_fx(&mut copied);
                     self.clip_clipboard = copied;
                     self.clip_clipboard_at = first;
                     if cmd == EditCmd::Cut {
@@ -996,7 +1003,8 @@ impl LightningDawApp {
         match cmd {
             EditCmd::Copy | EditCmd::Cut | EditCmd::Delete => {
                 if cmd != EditCmd::Delete {
-                    let copied = self.session.copy_ranges(&ranges);
+                    let mut copied = self.session.copy_ranges(&ranges);
+                    self.capture_clipboard_fx(&mut copied);
                     if let Some((first, _)) = extent(&ranges) {
                         if !copied.is_empty() {
                             self.clip_clipboard = copied;
@@ -1076,6 +1084,7 @@ impl LightningDawApp {
         };
         self.select_track(track);
         let made: Vec<ClipId> = made.into_iter().map(|m| m.1).collect();
+        self.own_pasted_fx(&made);
         if self.session.ripple_edit {
             self.session.insert_events(&made);
         }
@@ -1156,12 +1165,41 @@ impl LightningDawApp {
     fn merge_events(&mut self, ids: &[ClipId]) {
         let dir = self.recordings_dir();
         let bpm = self.session.bpm;
-        let pool = &mut self.engine.audio_pool;
+        // Event FX are only heard through the engine, with the device stopped
+        let song = self.session.clone();
+        let with_fx = ids
+            .iter()
+            .filter_map(|id| song.find_clip(*id))
+            .any(|(_, c)| !c.fx.is_empty());
+        if with_fx && self.recorder.is_some() {
+            self.status_message = "録音中は結合できません".to_string();
+            return;
+        }
+        let restart = with_fx && self.engine.is_running();
+        if restart {
+            self.engine.transport_stop();
+            self.engine.stop();
+        }
+        let engine = &mut self.engine;
         let merged = self.session.merge_events(ids, |parts, start, end| {
-            let data = mix_events(parts, start, end, bpm, pool)?;
+            let data = if parts.iter().any(|c| !c.fx.is_empty()) {
+                let kept: Vec<ClipId> = parts.iter().map(|c| c.id).collect();
+                let (track, _) = song
+                    .find_clip(parts[0].id)
+                    .ok_or_else(|| "イベントがありません".to_string())?;
+                let alone = song.isolated(track.id, &kept, false, false);
+                engine.render_offline(&alone, start, end, 0.0)
+            } else {
+                mix_events(parts, start, end, bpm, &mut engine.audio_pool)?
+            };
             let name = format!("{} merged", parts[0].name);
-            save_new_audio(data, &dir, &name, pool)
+            save_new_audio(data, &dir, &name, &mut engine.audio_pool)
         });
+        if restart {
+            if let Err(e) = self.engine.start(&self.session.audio_config) {
+                self.status_message = format!("Audio 再起動エラー: {}", e);
+            }
+        }
         match merged {
             Ok(made) if !made.is_empty() => {
                 if self.editor.clip.is_some_and(|id| self.session.find_clip(id).is_none()) {
@@ -1190,7 +1228,16 @@ impl LightningDawApp {
             tr.sends.retain(|s| s.target_bus_id != id);
         }
         self.engine.sync_session(&self.session);
-        let retired_ids: Vec<InsertId> = removed.plugin_slots().map(|i| i.id).collect();
+        let event_fx = removed
+            .clips
+            .iter()
+            .chain(removed.layers.iter().flat_map(|l| &l.clips))
+            .flat_map(|c| &c.fx);
+        let retired_ids: Vec<InsertId> = removed
+            .plugin_slots()
+            .chain(event_fx)
+            .map(|i| i.id)
+            .collect();
         self.retire_plugins(&retired_ids);
 
         if self.selected_track_id == id {
@@ -1395,14 +1442,7 @@ impl LightningDawApp {
 
     /// Recordings go next to the song file, or to Documents when the song is unsaved.
     fn recordings_dir(&self) -> PathBuf {
-        if let Some(dir) = self.session.file_path.as_ref().and_then(|p| p.parent()) {
-            return dir.join("Recordings");
-        }
-        directories::UserDirs::new()
-            .and_then(|u| u.document_dir().map(|d| d.to_path_buf()))
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Lightning DAW")
-            .join("Recordings")
+        self.song_folder("Recordings")
     }
 
     fn poll_recording(&mut self) {
@@ -1566,53 +1606,23 @@ impl LightningDawApp {
                     self.selected_track_id = id;
                     let _ = self.insert_plugin_on_track(id, plugin);
                 }
-                UiAction::ToggleInsertBypass {
-                    track_id,
-                    insert_id,
-                } => {
-                    if let Some(tr) = self.session.find_track_mut(track_id) {
-                        if let Some(ins) = tr.plugin_slots_mut().find(|i| i.id == insert_id) {
-                            ins.enabled = !ins.enabled;
-                        }
+                UiAction::ToggleInsertBypass { insert_id } => {
+                    if let Some(ins) = self.session.all_slots_mut().find(|i| i.id == insert_id) {
+                        ins.enabled = !ins.enabled;
                     }
                 }
-                UiAction::RemoveInsert {
-                    track_id,
-                    insert_id,
-                } => {
-                    if let Some(tr) = self.session.find_track_mut(track_id) {
-                        tr.inserts.retain(|i| i.id != insert_id);
-                        if tr.instrument.as_ref().is_some_and(|i| i.id == insert_id) {
-                            tr.instrument = None;
-                        }
-                    }
+                UiAction::RemoveInsert { insert_id } => {
+                    self.session.remove_slot(insert_id);
                     self.engine.sync_session(&self.session);
                     self.retire_plugins(&[insert_id]);
                 }
-                UiAction::MoveInsert {
-                    track_id,
-                    index,
-                    delta,
-                } => {
-                    if let Some(tr) = self.session.find_track_mut(track_id) {
-                        if let Some(new_idx) = index.checked_add_signed(delta) {
-                            if index < tr.inserts.len() && new_idx < tr.inserts.len() {
-                                tr.inserts.swap(index, new_idx);
-                            }
-                        }
-                    }
+                UiAction::MoveInsert { insert_id, delta } => {
+                    self.session.move_insert(insert_id, delta);
                 }
-                UiAction::OpenPluginEditor {
-                    track_id,
-                    insert_id,
-                } => {
-                    self.open_plugin_editor(track_id, insert_id);
-                }
-                UiAction::ToggleInsertActive {
-                    track_id,
-                    insert_id,
-                } => {
-                    self.toggle_plugin_active(track_id, insert_id);
+                UiAction::InsertEventFx { clip, plugin } => self.insert_event_fx(clip, plugin),
+                UiAction::OpenPluginEditor { insert_id } => self.open_plugin_editor(insert_id),
+                UiAction::ToggleInsertActive { insert_id } => {
+                    self.toggle_plugin_active(insert_id);
                 }
                 UiAction::AddSend {
                     track_id,
@@ -1654,6 +1664,7 @@ impl LightningDawApp {
                     self.instantiate_all_session_plugins();
                     self.editor.clip = None;
                     self.arrange.events.clear();
+                    self.forget_song_windows();
                     self.engine.transport_stop();
                     self.engine.transport_locate(0.0);
                     self.reset_history();
@@ -1717,6 +1728,10 @@ impl LightningDawApp {
                             shared: None,
                             content: ClipContent::Midi { notes: Vec::new() },
                             quantized_by: 0.0,
+                            gain_db: 0.0,
+                            fade_in: 0.0,
+                            fade_out: 0.0,
+                            fx: Vec::new(),
                         };
                         self.editor.open(&clip);
                         tr.clips.push(clip);
@@ -2186,6 +2201,15 @@ impl eframe::App for LightningDawApp {
             self.picked(pick, &mut actions);
         }
         self.draw_recording_windows(ctx);
+        draw_event_fx(
+            ctx,
+            &mut self.event_fx,
+            &self.session,
+            &self.plugin_cache.plugins,
+            &open_editor_ids,
+            &mut actions,
+        );
+        self.draw_render_windows(ctx);
 
         // Floating drag-and-drop ghost pill
         let ghost = self
@@ -2277,6 +2301,7 @@ impl eframe::App for LightningDawApp {
         // Media keys reach us without an egui event
         let had_actions = had_actions || ran_key;
         if had_actions || activity.active {
+            self.adopt_event_fx();
             self.engine.sync_session(&self.session);
         }
         if had_actions || activity.edited {

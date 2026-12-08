@@ -162,6 +162,10 @@ mod tests {
                     shared: None,
                     content: ClipContent::Midi { notes: Vec::new() },
                     quantized_by: 0.0,
+                    gain_db: 0.0,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    fx: Vec::new(),
                 });
             }
             s.tracks.push(t);
