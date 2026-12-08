@@ -1,5 +1,6 @@
 use crate::model::plugin::PluginDescriptor;
 use crate::vst3_host::editor_window::EditorWindow;
+use crate::vst3_host::presets::{same_class, Preset};
 use crate::vst3_host::host_app::{
     ParamTouch,
     ComponentHandler, HostApplication, HostEventList, HostParamChanges, MemoryStream, PlugFrame,
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use vst3::Steinberg::Vst::{
-    ParameterInfo, ParameterInfo_,
+    IUnitInfo, IUnitInfoTrait, ParameterInfo, ParameterInfo_, ProgramListInfo, String128,
     AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Event, Event__type0,
     Event_::EventFlags_, Event_::EventTypes_, IAudioProcessor, IAudioProcessorTrait, IComponent,
     IComponentHandler, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController,
@@ -491,6 +492,74 @@ impl Vst3Instance {
             out.push((info.id, String::from_utf16_lossy(&title)));
         }
         out
+    }
+
+    /// The plugin's own programs: (the parameter that picks one, their names).
+    pub fn programs(&self) -> Option<(u32, Vec<String>)> {
+        let ctrl = self.controller.as_ref()?;
+        let program_change = ParameterInfo_::ParameterFlags_::kIsProgramChange as i64;
+        let (param, count) = (0..unsafe { ctrl.getParameterCount() }).find_map(|index| {
+            let mut info: ParameterInfo = unsafe { std::mem::zeroed() };
+            let ok = unsafe { ctrl.getParameterInfo(index, &mut info) } == kResultOk;
+            (ok && info.flags as i64 & program_change != 0 && info.stepCount > 0)
+                .then_some((info.id, info.stepCount as usize + 1))
+        })?;
+        let units = ctrl.cast::<IUnitInfo>();
+        let list = units.as_ref().and_then(|u| {
+            let mut info: ProgramListInfo = unsafe { std::mem::zeroed() };
+            (unsafe { u.getProgramListCount() > 0 && u.getProgramListInfo(0, &mut info) == kResultOk })
+                .then_some(info.id)
+        });
+        let names = (0..count)
+            .map(|i| {
+                units
+                    .as_ref()
+                    .zip(list)
+                    .and_then(|(u, list)| {
+                        let mut name: String128 = unsafe { std::mem::zeroed() };
+                        let ok = unsafe { u.getProgramName(list, i as i32, &mut name) };
+                        (ok == kResultOk).then(|| {
+                            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                            let wide: Vec<u16> = name[..end].iter().map(|&c| c as u16).collect();
+                            String::from_utf16_lossy(&wide)
+                        })
+                    })
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("Program {}", i + 1))
+            })
+            .collect();
+        Some((param, names))
+    }
+
+    /// Loads a preset file's settings. False when it is another plugin's.
+    pub fn apply_preset(&mut self, preset: &Preset) -> bool {
+        if !same_class(&preset.class_id, &self.descriptor.cid_hex) {
+            return false;
+        }
+        let Some(ref comp) = self.component else {
+            return false;
+        };
+        let stream = |bytes: &[u8]| ComWrapper::new(MemoryStream::new(bytes.to_vec()));
+        let state = stream(&preset.component);
+        let ok = unsafe {
+            comp.setState(state.as_com_ref::<IBStream>().unwrap().as_ptr()) == kResultOk
+        };
+        if let Some(ref ctrl) = self.controller {
+            unsafe {
+                let state = stream(&preset.component);
+                let _ = ctrl.setComponentState(state.as_com_ref::<IBStream>().unwrap().as_ptr());
+                if let Some(bytes) = &preset.controller {
+                    let own = stream(bytes);
+                    let _ = ctrl.setState(own.as_com_ref::<IBStream>().unwrap().as_ptr());
+                }
+            }
+        }
+        ok
+    }
+
+    /// The editor window, to know which plugin a key press was meant for.
+    pub fn editor_window(&self) -> Option<isize> {
+        self.editor.as_ref().map(|ed| ed.window.hwnd as isize)
     }
 
     /// Current value (0..1) of a parameter as the plugin's window has it.

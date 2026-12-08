@@ -9,6 +9,7 @@ pub mod export;
 pub mod finder;
 pub mod inspector;
 pub mod keys;
+pub mod mixer_windows;
 pub mod piano_roll;
 pub mod prompt;
 pub mod qwerty;
@@ -18,8 +19,10 @@ pub mod settings_modal;
 pub mod top_bar;
 pub mod zoom;
 
+use crate::model::mixer::GroupBadge;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::session::{ClipId, InsertId, InsertSlot, TrackId, TrackKind, BEATS_PER_BAR};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// What the lower zone shows: the console (F3) or the editor (F2), like Studio One.
@@ -271,6 +274,20 @@ pub enum UiAction {
     /// Hide a track; on a selected track the whole selection
     HideTracks(TrackId),
     ToggleTrackHidden(TrackId),
+    Scene(SceneAction),
+    /// Ask for a group's new name
+    RenameGroup(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SceneAction {
+    Recall(usize),
+    /// Keep the mixer as it is now
+    Add,
+    /// Overwrite with the mixer as it is now
+    Update(usize),
+    Rename(usize),
+    Delete(usize),
 }
 
 pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
@@ -404,6 +421,71 @@ pub fn insert_context_menu(
             ui.close_menu();
         }
     });
+}
+
+/// The group entries of a track's context menu. `can_group`: the track is one of
+/// several selected ones.
+pub fn group_menu(
+    ui: &mut Ui,
+    badge: Option<&GroupBadge>,
+    can_group: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    use command::{label, Cmd};
+    if can_group
+        && ui
+            .button(label("グループにする", Cmd::GroupTracks))
+            .clicked()
+    {
+        actions.push(UiAction::Cmd(Cmd::GroupTracks));
+        ui.close_menu();
+    }
+    let Some(badge) = badge else {
+        return;
+    };
+    if ui.button("グループ名を変更").clicked() {
+        actions.push(UiAction::RenameGroup(badge.id));
+        ui.close_menu();
+    }
+    if ui
+        .button(label("グループを解散", Cmd::DissolveGroup))
+        .clicked()
+    {
+        actions.push(UiAction::Cmd(Cmd::DissolveGroup));
+        ui.close_menu();
+    }
+}
+
+/// The insert slots of a rack, outside the console strips.
+pub fn insert_rack(
+    ui: &mut Ui,
+    inserts: &[InsertSlot],
+    open_editor_ids: &HashSet<InsertId>,
+    actions: &mut Vec<UiAction>,
+) {
+    for (index, ins) in inserts.iter().enumerate() {
+        let slot = crate::theme::s1_insert_slot(
+            ui,
+            &ins.plugin.name,
+            ins.enabled,
+            !ins.deactivated,
+            open_editor_ids.contains(&ins.id),
+            S1Colors::ACCENT_BLUE,
+        );
+        let insert_id = ins.id;
+        if slot.power_clicked {
+            // A deactivated plugin comes back with the power button
+            actions.push(if ins.deactivated {
+                UiAction::ToggleInsertActive { insert_id }
+            } else {
+                UiAction::ToggleInsertBypass { insert_id }
+            });
+        }
+        if slot.body.clicked() {
+            actions.push(UiAction::OpenPluginEditor { insert_id });
+        }
+        insert_context_menu(&slot.body, ins, index, inserts.len(), actions);
+    }
 }
 
 /// Instrument slot of an instrument track: the instrument (click for its editor),

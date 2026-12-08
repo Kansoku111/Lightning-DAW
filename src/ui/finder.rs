@@ -124,6 +124,9 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
                     Console | DetachedConsole | NarrowConsole | InstrumentEditor | FindChannel
                         | Mute | Solo | Monitor | GlobalMute | GlobalSolo | PreviousChannel
                         | NextChannel | RemoveTrack | UndoVisibility | RedoVisibility | Undo | Redo
+                        | ChannelEditor | GroupTracks | DissolveGroup | NextBank | PreviousBank
+                        | Scenes | Scene(_) | SuspendAllGroups | SuspendGroup
+                        | SuspendGroupNumber(_) | NextPreset | PreviousPreset
                 )
         }
         Place::Browser => matches!(

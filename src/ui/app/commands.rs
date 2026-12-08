@@ -47,7 +47,9 @@ impl LightningDawApp {
                 continue;
             }
             let area = self.focused_area();
+            self.key_window = press.window;
             self.run(cmd, area, actions);
+            self.key_window = 0;
             ran = true;
         }
         ran
@@ -190,6 +192,18 @@ impl LightningDawApp {
             | Cmd::TransformRange
             | Cmd::ShowCurrentParameter
             | Cmd::AssignParameter => self.automation_command(cmd),
+            Cmd::ChannelEditor
+            | Cmd::GroupTracks
+            | Cmd::DissolveGroup
+            | Cmd::NextBank
+            | Cmd::PreviousBank
+            | Cmd::Scenes
+            | Cmd::Scene(_)
+            | Cmd::SuspendAllGroups
+            | Cmd::SuspendGroup
+            | Cmd::SuspendGroupNumber(_)
+            | Cmd::NextPreset
+            | Cmd::PreviousPreset => self.mixer_command(cmd),
             Cmd::NextLayer => self.step_layers(true),
             Cmd::PreviousLayer => self.step_layers(false),
             Cmd::CopyToTrack => self.copy_layer_range(),
@@ -606,6 +620,19 @@ impl LightningDawApp {
             PromptKind::DeleteTime | PromptKind::InsertSilence => {
                 self.edit_typed_time(kind, text);
             }
+            PromptKind::SuspendGroup => self.suspend_group_named(text),
+            PromptKind::RenameGroup(id) => {
+                let group = self.session.groups.iter_mut().find(|g| g.id == id);
+                if let Some(group) = group.filter(|_| !text.trim().is_empty()) {
+                    group.name = text.trim().to_string();
+                }
+            }
+            PromptKind::RenameScene(index) => {
+                let scene = self.session.scenes.get_mut(index);
+                if let Some(scene) = scene.filter(|_| !text.trim().is_empty()) {
+                    scene.name = text.trim().to_string();
+                }
+            }
         }
     }
 
@@ -646,7 +673,7 @@ impl LightningDawApp {
         }
     }
 
-    fn report_toggle(&mut self, what: &str, on: bool) {
+    pub(super) fn report_toggle(&mut self, what: &str, on: bool) {
         self.status_message = format!("{}: {}", what, if on { "オン" } else { "オフ" });
     }
 
@@ -722,6 +749,10 @@ impl LightningDawApp {
             _ => mode,
         };
         self.arrange.events.go(&ids, to, mode);
+        if mode != NavMode::Focus && !self.modifiers.alt {
+            let all = self.session.with_group_events(self.arrange.events.items());
+            self.arrange.events.set_all(all);
+        }
         if let Some(beat) = self.session.find_clip(to).map(|(_, c)| c.start) {
             self.arrange.reveal(beat);
         }
@@ -740,6 +771,9 @@ impl LightningDawApp {
         };
         let to = order[at.saturating_add_signed(step).min(order.len() - 1)];
         self.track_sel.go(&order, to, mode);
+        if mode != NavMode::Focus {
+            self.select_group_peers();
+        }
         self.arrange.reveal_track = Some(to);
         // Keep the current track inside the selection
         if self.track_sel.contains(&to) {
@@ -777,6 +811,7 @@ impl LightningDawApp {
             Cmd::Solo => current.solo,
             _ => current.monitor,
         };
+        let linked = self.session.link_snapshot();
         for &id in self.track_sel.items() {
             let Some(tr) = self.session.find_track_mut(id) else {
                 continue;
@@ -788,6 +823,7 @@ impl LightningDawApp {
                 _ => {}
             }
         }
+        self.follow_groups(&linked);
     }
 
     /// Mutes / unmutes the selected events, following the focused one.
@@ -818,6 +854,8 @@ impl LightningDawApp {
             || self.prompt.take().is_some()
             || self.export.take().is_some()
             || self.event_fx.take().is_some()
+            || self.scenes.take().is_some()
+            || std::mem::take(&mut self.channel_editor)
             || self.arrange.lane.cancel(&mut self.session)
             || self.arrange.cancel_drag(&mut self.session)
         {

@@ -198,6 +198,7 @@ mod tests {
             mods: Mods::default(),
             down,
             repeat: false,
+            window: 0,
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::model::mixer::GroupBadge;
 use crate::audio::media::AudioPool;
 use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
@@ -15,7 +16,7 @@ use crate::ui::automation_lane::{draw_choosers, draw_lanes, LaneState, LaneView}
 use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
 use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
-use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, Tool, UiAction};
+use crate::ui::{add_track_menu, group_menu, track_color_swatches, EditArea, EditCmd, Tool, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -353,6 +354,14 @@ fn drag_range(
         uncut,
     });
     st.events.set_all(pieces);
+}
+
+/// Studio One: events of grouped tracks over the same time are selected along
+/// (Alt picks one alone).
+fn select_group(session: &Session, events: &mut Selection<ClipId>, alone: bool) {
+    if !alone && !events.is_empty() {
+        events.set_all(session.with_group_events(events.items()));
+    }
 }
 
 fn in_range(ranges: &[TimeRange], track: TrackId, beat: f64) -> bool {
@@ -870,6 +879,7 @@ pub fn draw_arrange(
             if modifiers.shift {
                 // Studio One: Shift + double-click selects the whole track
                 st.events.set_all(t.clips.iter().map(|c| c.id).collect());
+                select_group(session, &mut st.events, modifiers.alt);
             } else if t.kind == TrackKind::Instrument {
                 actions.push(UiAction::CreateMidiClip {
                     track_id: t.id,
@@ -952,6 +962,7 @@ pub fn draw_arrange(
                     } else {
                         st.events.only(c.id);
                     }
+                    select_group(session, &mut st.events, modifiers.alt);
                 }
                 let mode = if origin.x > r.right() - EDGE_GRAB {
                     DragMode::End
@@ -971,12 +982,20 @@ pub fn draw_arrange(
                 actions.push(UiAction::SelectTrack(t.id));
             }
             if resp.clicked() {
-                if modifiers.command {
-                    st.events.toggle(c.id);
-                } else if modifiers.shift {
-                    st.events.insert(c.id);
+                if modifiers.command && st.events.contains(&c.id) {
+                    let gone = if modifiers.alt {
+                        vec![c.id]
+                    } else {
+                        session.with_group_events(&[c.id])
+                    };
+                    st.events.retain(|id| !gone.contains(id));
                 } else {
-                    st.events.only(c.id);
+                    if adding {
+                        st.events.insert(c.id);
+                    } else {
+                        st.events.only(c.id);
+                    }
+                    select_group(session, &mut st.events, modifiers.alt);
                 }
                 actions.push(if adding {
                     UiAction::SelectTrack(t.id)
@@ -987,6 +1006,7 @@ pub fn draw_arrange(
             if resp.secondary_clicked() {
                 if !st.events.contains(&c.id) {
                     st.events.only(c.id);
+                    select_group(session, &mut st.events, modifiers.alt);
                 }
                 actions.push(UiAction::SelectTrack(t.id));
             }
@@ -1111,7 +1131,8 @@ pub fn draw_arrange(
                         if inside {
                             actions.push(UiAction::Cmd(Cmd::SplitRange));
                         } else if let Some(id) = event {
-                            session.split_events_at(&[id], on_grid(beat));
+                            let ids = session.with_group_events(&[id]);
+                            session.split_events_at(&ids, on_grid(beat));
                         }
                     } else if resp.clicked() && !inside {
                         if !modifiers.shift {
@@ -1132,7 +1153,7 @@ pub fn draw_arrange(
                         let ids = if st.events.contains(&id) {
                             st.events.items().to_vec()
                         } else {
-                            vec![id]
+                            session.with_group_events(&[id])
                         };
                         session.split_events_at(&ids, on_grid(beat));
                         actions.push(UiAction::SelectTrack(track));
@@ -1146,7 +1167,11 @@ pub fn draw_arrange(
                         if st.erasing.is_empty() && st.events.contains(&id) {
                             st.erasing = st.events.items().to_vec();
                         } else if !st.erasing.contains(&id) {
-                            st.erasing.push(id);
+                            for id in session.with_group_events(&[id]) {
+                                if !st.erasing.contains(&id) {
+                                    st.erasing.push(id);
+                                }
+                            }
                         }
                     }
                 }
@@ -1309,10 +1334,21 @@ pub fn draw_arrange(
             });
             let (start, end) = (drag.beat.min(beat), drag.beat.max(beat));
             let mut ranges = drag.base.clone();
+            let mut tracks = Vec::new();
             for ri in drag.row.min(row)..=drag.row.max(row).min(rows.len() - 1) {
-                let track = session.tracks[rows[ri]].id;
-                ranges.push(TimeRange { track, start, end });
+                tracks.push(session.tracks[rows[ri]].id);
             }
+            if !modifiers.alt {
+                for i in 0..tracks.len() {
+                    for peer in session.linked_tracks(tracks[i]) {
+                        let shown = rows.iter().any(|&ti| session.tracks[ti].id == peer);
+                        if shown && !tracks.contains(&peer) {
+                            tracks.push(peer);
+                        }
+                    }
+                }
+            }
+            ranges.extend(tracks.into_iter().map(|track| TimeRange { track, start, end }));
             st.ranges = ranges;
         }
     }
@@ -1334,6 +1370,7 @@ pub fn draw_arrange(
                 }
             }
             st.events.set_all(picked);
+            select_group(session, &mut st.events, modifiers.alt);
         }
     }
 
@@ -1752,8 +1789,13 @@ pub fn draw_arrange(
                 S1Colors::TEXT_SECONDARY,
             );
         }
+        let badge = session.group_badge(session.tracks[ti].id);
         let track = &mut session.tracks[ti];
         let track_selected = cx.tracks.contains(&track.id);
+        let group = HeaderGroup {
+            badge,
+            can_group: track_selected && cx.tracks.items().len() > 1,
+        };
         let focus_only = cx.tracks.focus() == Some(track.id) && !track_selected;
         draw_track_header(
             ui,
@@ -1766,6 +1808,7 @@ pub fn draw_arrange(
             &mut st.open_layers,
             st.lane.show,
             cx.open_editor_ids,
+            &group,
             actions,
         );
         if focus_only {
@@ -2345,6 +2388,13 @@ fn paint_fades(p: &Painter, content: Rect, c: &Clip, x_of: &impl Fn(f64) -> f32)
     }
 }
 
+/// What a track header shows about its group.
+struct HeaderGroup {
+    badge: Option<GroupBadge>,
+    /// The track is one of several selected ones
+    can_group: bool,
+}
+
 fn draw_track_header(
     ui: &mut Ui,
     r: Rect,
@@ -2357,6 +2407,7 @@ fn draw_track_header(
     // The automation choosers sit at the right of the box
     choosers: bool,
     open_editor_ids: &HashSet<InsertId>,
+    group: &HeaderGroup,
     actions: &mut Vec<UiAction>,
 ) {
     let resp = ui.interact(
@@ -2403,6 +2454,7 @@ fn draw_track_header(
             actions.push(UiAction::Cmd(Cmd::ShowEnvelopes));
             ui.close_menu();
         }
+        group_menu(ui, group.badge.as_ref(), group.can_group, actions);
         if ui.button("非表示").clicked() {
             actions.push(UiAction::HideTracks(tid));
             ui.close_menu();
@@ -2490,11 +2542,25 @@ fn draw_track_header(
         }
     } else {
         // On one line the name ends where Mute / Solo begin
-        let name_end = match two_lines {
+        let mut name_end = match two_lines {
             true if choosers => 60.0,
             true => 6.0,
             false => 52.0,
         };
+        // The group mark sits at the end of the name's room
+        if let Some(badge) = &group.badge {
+            let at = Pos2::new(r.right() - name_end, r.top() + name_y);
+            let color = if badge.active {
+                S1Colors::ACCENT_BLUE
+            } else {
+                S1Colors::TEXT_MUTED
+            };
+            let font = FontId::proportional(9.5);
+            let mark = p.text(at, Align2::RIGHT_CENTER, &badge.text, font, color);
+            ui.interact(mark.intersect(clip), Id::new(("arr_group", tid)), Sense::hover())
+                .on_hover_text(&badge.name);
+            name_end += mark.width() + 4.0;
+        }
         p.with_clip_rect(
             Rect::from_min_max(r.min, Pos2::new(r.right() - name_end, r.bottom())).intersect(clip),
         )

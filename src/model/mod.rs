@@ -1,6 +1,7 @@
 pub mod automation;
 pub mod events;
 pub mod markers;
+pub mod mixer;
 pub mod plugin;
 pub mod prefs;
 pub mod quantize;

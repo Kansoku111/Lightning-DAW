@@ -1,6 +1,7 @@
 pub mod editor_window;
 pub mod host_app;
 pub mod instance;
+pub mod presets;
 pub mod scanner;
 
 pub use host_app::ParamTouch;

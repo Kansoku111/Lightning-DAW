@@ -16,6 +16,7 @@ use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
 use crate::ui::selection::Selection;
 use crate::ui::event_fx::draw_event_fx;
 use crate::ui::export::{ExportDialog, ExportSettings};
+use crate::ui::mixer_windows::ScenesWindow;
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
 use crate::ui::qwerty::Qwerty;
@@ -42,6 +43,7 @@ use std::time::{Duration, Instant};
 mod automation;
 mod commands;
 mod events;
+mod mixer;
 mod render;
 mod views;
 
@@ -160,6 +162,18 @@ pub struct LightningDawApp {
     event_fx_ids: Vec<InsertId>,
     peak_holds: HashMap<TrackId, PeakHoldEntry>,
     automation: automation::Automation,
+    /// The Channel Editor window is open
+    channel_editor: bool,
+    /// The scenes window while it is open
+    scenes: Option<ScenesWindow>,
+    /// Pages the console should move by
+    console_page: i32,
+    /// Fader levels from when the mouse went down, for grouped faders
+    group_held: HashMap<TrackId, f32>,
+    /// The plugin window the running key came from (0: our own windows)
+    key_window: isize,
+    /// The preset file each plugin was last set from
+    preset_at: HashMap<InsertId, PathBuf>,
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
 }
@@ -268,6 +282,12 @@ impl LightningDawApp {
             event_fx_ids: Vec::new(),
             peak_holds: HashMap::new(),
             automation: Default::default(),
+            channel_editor: false,
+            scenes: None,
+            console_page: 0,
+            group_held: HashMap::new(),
+            key_window: 0,
+            preset_at: HashMap::new(),
             plugin_latency: HashMap::new(),
         };
 
@@ -471,6 +491,7 @@ impl LightningDawApp {
                 self.open_editors.remove(id);
                 self.plugin_latency.remove(id);
                 self.automation.touches.remove(id);
+                self.preset_at.remove(id);
                 if let Some(arc) = reg.remove(id) {
                     removed.push(arc);
                 }
@@ -782,6 +803,10 @@ impl LightningDawApp {
         self.automation.reset();
         self.engine.held_params.clear();
         self.arrange.lane = Default::default();
+        self.channel_editor = false;
+        self.scenes = None;
+        self.console_page = 0;
+        self.group_held.clear();
     }
 
     fn load_session(&mut self, path: PathBuf, instantiate: bool) {
@@ -1249,6 +1274,7 @@ impl LightningDawApp {
             return;
         };
         let removed = self.session.tracks.remove(pos);
+        self.session.leave_groups(id);
         for tr in &mut self.session.tracks {
             if tr.output == TrackOutputRoute::Bus(id) {
                 tr.output = TrackOutputRoute::Master;
@@ -1273,16 +1299,39 @@ impl LightningDawApp {
         }
     }
 
-    /// Selects one track only.
+    /// Selects one track (with the rest of its group).
     fn select_track(&mut self, id: TrackId) {
         self.selected_track_id = id;
         self.track_sel.only(id);
+        self.select_group_peers();
+    }
+
+    /// Studio One: selecting a grouped track selects the group (Alt: the one
+    /// track alone).
+    fn select_group_peers(&mut self) {
+        if self.modifiers.alt {
+            return;
+        }
+        let peers: Vec<TrackId> = self
+            .track_sel
+            .iter()
+            .flat_map(|&id| self.session.linked_tracks(id))
+            .filter(|&id| !self.session.is_hidden(id))
+            .collect();
+        self.track_sel.add_all(peers);
     }
 
     /// A click on a track: Ctrl adds / removes it, Shift selects a range.
     fn click_track(&mut self, id: TrackId) {
         if id != 0 && self.modifiers.command {
             self.track_sel.toggle(id);
+            if self.track_sel.contains(&id) {
+                self.select_group_peers();
+            } else if !self.modifiers.alt {
+                for peer in self.session.linked_tracks(id) {
+                    self.track_sel.remove(&peer);
+                }
+            }
             if self.track_sel.contains(&id) {
                 self.selected_track_id = id;
             } else if let Some(&other) = self.track_sel.items().first() {
@@ -1294,6 +1343,7 @@ impl LightningDawApp {
             let order = self.shown_tracks();
             self.track_sel.go(&order, id, NavMode::Extend);
             self.selected_track_id = id;
+            self.select_group_peers();
         } else {
             self.select_track(id);
         }
@@ -1306,6 +1356,7 @@ impl LightningDawApp {
             .retain(|id| session.find_track(*id).is_some());
         if !self.track_sel.contains(&self.selected_track_id) {
             self.track_sel.only(self.selected_track_id);
+            self.select_group_peers();
         }
     }
 
@@ -1572,9 +1623,10 @@ impl LightningDawApp {
         for action in actions {
             match action {
                 UiAction::SelectTrack(id) => {
-                    self.selected_track_id = id;
-                    if !self.track_sel.contains(&id) {
-                        self.track_sel.only(id);
+                    if self.track_sel.contains(&id) {
+                        self.selected_track_id = id;
+                    } else {
+                        self.select_track(id);
                     }
                 }
                 UiAction::ClickTrack(id) => self.click_track(id),
@@ -1796,6 +1848,13 @@ impl LightningDawApp {
                         self.prompt = Some(Prompt::new(PromptKind::RenameMarker(id), m.name.clone()));
                     }
                 }
+                UiAction::Scene(action) => self.scene_action(action),
+                UiAction::RenameGroup(id) => {
+                    if let Some(g) = self.session.groups.iter().find(|g| g.id == id) {
+                        self.prompt =
+                            Some(Prompt::new(PromptKind::RenameGroup(id), g.name.clone()));
+                    }
+                }
                 UiAction::Undo => self.undo(),
                 UiAction::Redo => self.redo(),
                 UiAction::Edit(cmd, area) => {
@@ -1995,6 +2054,9 @@ impl eframe::App for LightningDawApp {
         }
         // Until `automation_end` the faders show what the envelopes play
         self.automation_begin();
+        // What the widgets change on a grouped track goes to its group
+        self.hold_group_faders(ctx.input(|i| i.pointer.any_down()));
+        let linked = self.session.link_snapshot();
         if self.editor.focused {
             self.last_area = EditArea::Editor;
         } else if self.arrange.focused {
@@ -2251,6 +2313,7 @@ impl eframe::App for LightningDawApp {
             &mut actions,
         );
         self.draw_render_windows(ctx);
+        self.draw_mixer_windows(ctx, &open_editor_ids, &mut actions);
 
         // Floating drag-and-drop ghost pill
         let ghost = self
@@ -2318,6 +2381,7 @@ impl eframe::App for LightningDawApp {
         let activity = Activity::of(ctx).merge(detached);
 
         let had_actions = !actions.is_empty();
+        self.follow_groups(&linked);
         let automated = self.automation_end(activity.down);
         self.handle_actions(actions);
         if !activity.down {

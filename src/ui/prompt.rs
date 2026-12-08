@@ -12,6 +12,10 @@ pub enum PromptKind {
     /// "start end" of the time to remove / to insert, without a range selection
     DeleteTime,
     InsertSilence,
+    /// A group number, or the start of its name
+    SuspendGroup,
+    RenameGroup(u32),
+    RenameScene(usize),
 }
 
 pub struct Prompt {
@@ -41,6 +45,9 @@ pub fn draw_prompt(ctx: &Context, prompt: &mut Option<Prompt>) -> Option<(Prompt
         PromptKind::GotoTime => "移動先（小節.拍 / 分:秒）",
         PromptKind::DeleteTime => "時間を削除（開始 終了）",
         PromptKind::InsertSilence => "無音を挿入（開始 終了）",
+        PromptKind::SuspendGroup => "グループ番号 / 名前",
+        PromptKind::RenameGroup(_) => "グループ名",
+        PromptKind::RenameScene(_) => "シーン名",
     };
     let mut open = true;
     let mut done = false;

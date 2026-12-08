@@ -3,11 +3,11 @@ use crate::model::session::{
     AudioInputRoute, InsertId, Session, TrackId, TrackKind, TrackOutputRoute,
 };
 use crate::theme::{
-    pan_label, s1_db_drag, s1_icon_button, s1_insert_slot, s1_pan_bar, s1_send_bar,
-    s1_toggle_button, S1Colors, S1Icon,
+    pan_label, s1_db_drag, s1_icon_button, s1_pan_bar, s1_send_bar, s1_toggle_button, S1Colors,
+    S1Icon,
 };
 use crate::ui::{
-    insert_context_menu, instrument_slot, plugin_pick_menu, rack_header, track_color_swatches,
+    insert_rack, instrument_slot, plugin_pick_menu, rack_header, track_color_swatches,
     PickKind, UiAction,
 };
 use egui::{
@@ -236,30 +236,7 @@ pub fn draw_inspector(
                         ui.close_menu();
                     }
                 });
-                let len = track.inserts.len();
-                for (idx, ins) in track.inserts.iter().enumerate() {
-                    let accent = S1Colors::ACCENT_BLUE;
-                    let slot = s1_insert_slot(
-                        ui,
-                        &ins.plugin.name,
-                        ins.enabled,
-                        !ins.deactivated,
-                        open_editor_ids.contains(&ins.id),
-                        accent,
-                    );
-                    if slot.power_clicked {
-                        // A deactivated plugin comes back with the power button
-                        actions.push(if ins.deactivated {
-                            UiAction::ToggleInsertActive { insert_id: ins.id }
-                        } else {
-                            UiAction::ToggleInsertBypass { insert_id: ins.id }
-                        });
-                    }
-                    if slot.body.clicked() {
-                        actions.push(UiAction::OpenPluginEditor { insert_id: ins.id });
-                    }
-                    insert_context_menu(&slot.body, ins, idx, len, actions);
-                }
+                insert_rack(ui, &track.inserts, open_editor_ids, actions);
             });
 
             // Sends

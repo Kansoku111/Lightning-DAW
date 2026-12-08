@@ -2,8 +2,7 @@
 
 use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{ClipId, InsertId, Session};
-use crate::theme::{s1_insert_slot, S1Colors};
-use crate::ui::{insert_context_menu, plugin_pick_menu, rack_header, PickKind, UiAction};
+use crate::ui::{insert_rack, plugin_pick_menu, rack_header, PickKind, UiAction};
 use egui::{Align2, Context};
 use std::collections::HashSet;
 
@@ -38,29 +37,7 @@ pub fn draw_event_fx(
                     ui.close_menu();
                 }
             });
-            let len = event.fx.len();
-            for (index, ins) in event.fx.iter().enumerate() {
-                let slot = s1_insert_slot(
-                    ui,
-                    &ins.plugin.name,
-                    ins.enabled,
-                    !ins.deactivated,
-                    open_editor_ids.contains(&ins.id),
-                    S1Colors::ACCENT_BLUE,
-                );
-                let insert_id = ins.id;
-                if slot.power_clicked {
-                    actions.push(if ins.deactivated {
-                        UiAction::ToggleInsertActive { insert_id }
-                    } else {
-                        UiAction::ToggleInsertBypass { insert_id }
-                    });
-                }
-                if slot.body.clicked() {
-                    actions.push(UiAction::OpenPluginEditor { insert_id });
-                }
-                insert_context_menu(&slot.body, ins, index, len, actions);
-            }
+            insert_rack(ui, &event.fx, open_editor_ids, actions);
         });
     if !shown {
         *open = None;

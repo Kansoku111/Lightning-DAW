@@ -1,5 +1,6 @@
 use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
 use crate::model::markers::Marker;
+use crate::model::mixer::{Group, Scene, SceneRecall};
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::quantize::Quantize;
 use crate::model::takes::{Layer, RecordSettings};
@@ -402,6 +403,20 @@ pub struct Session {
     /// MIDI controllers assigned to parameters (a setting, not part of undo)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cc_links: Vec<CcLink>,
+    /// Edit groups, numbered in this order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    /// Suspended groups, and all of them at once (settings, not part of undo)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspended_groups: Vec<u32>,
+    #[serde(default)]
+    pub groups_suspended: bool,
+    /// Mixer scenes, numbered in this order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<Scene>,
+    /// What recalling a scene brings back (a setting, not part of undo)
+    #[serde(default)]
+    pub scene_recall: SceneRecall,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -436,6 +451,11 @@ impl Session {
             ripple_edit: false,
             record: RecordSettings::default(),
             cc_links: Vec::new(),
+            groups: Vec::new(),
+            suspended_groups: Vec::new(),
+            groups_suspended: false,
+            scenes: Vec::new(),
+            scene_recall: SceneRecall::default(),
             file_path: None,
         }
     }
@@ -640,6 +660,9 @@ impl Session {
             || self.ripple_edit != from.ripple_edit
             || self.record != from.record
             || self.cc_links != from.cc_links
+            || self.suspended_groups != from.suspended_groups
+            || self.groups_suspended != from.groups_suspended
+            || self.scene_recall != from.scene_recall
             || self.return_on_stop != from.return_on_stop
             || self.loop_follows_selection != from.loop_follows_selection;
         if differs {
@@ -648,6 +671,9 @@ impl Session {
             self.ripple_edit = from.ripple_edit;
             self.record = from.record;
             self.cc_links = from.cc_links.clone();
+            self.suspended_groups = from.suspended_groups.clone();
+            self.groups_suspended = from.groups_suspended;
+            self.scene_recall = from.scene_recall;
             self.return_on_stop = from.return_on_stop;
             self.loop_follows_selection = from.loop_follows_selection;
         }

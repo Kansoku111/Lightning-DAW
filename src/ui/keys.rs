@@ -17,6 +17,10 @@ pub const VK_CAPITAL: u16 = 0x14;
 pub const VK_ESCAPE: u16 = 0x1B;
 #[cfg(windows)]
 const VK_F12: u16 = 0x7B;
+#[cfg(windows)]
+const VK_PRIOR: u16 = 0x21;
+#[cfg(windows)]
+const VK_NEXT: u16 = 0x22;
 /// The 英数 key of Japanese keyboards sits where Caps Lock is
 pub const VK_OEM_ATTN: u16 = 0xF0;
 
@@ -36,6 +40,8 @@ pub struct KeyPress {
     pub down: bool,
     /// The key is held down and repeating
     pub repeat: bool,
+    /// The plugin editor the key was pressed in; 0 for the app's own windows
+    pub window: isize,
 }
 
 /// Presses since the previous frame.
@@ -48,7 +54,7 @@ pub fn take() -> Vec<KeyPress> {
 
 /// Window message hook (winit `with_msg_hook`): notes the keys pressed in the
 /// app's own windows and lets every message through. In plugin editors only F12
-/// is taken, so the key that hides them also works from inside one.
+/// (hide them) and Alt+Page Up / Down (their presets) are taken.
 #[cfg(windows)]
 pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -66,14 +72,16 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
         return false;
     }
-    let class = root_class(msg.hwnd);
-    let ours = class == "Window Class";
-    let hide_key = msg.wParam as u16 == VK_F12 && class == PLUGIN_WINDOW_CLASS;
-    if !ours && !hide_key {
-        return false;
-    }
     // SAFETY: GetKeyState has no preconditions.
     let held = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    let (root, class) = root_class(msg.hwnd);
+    let ours = class == "Window Class";
+    let key = msg.wParam as u16;
+    let preset_key = matches!(key, VK_PRIOR | VK_NEXT) && held(0x12);
+    let in_plugin = class == PLUGIN_WINDOW_CLASS && (key == VK_F12 || preset_key);
+    if !ours && !in_plugin {
+        return false;
+    }
     let press = KeyPress {
         vk: msg.wParam as u16,
         mods: Mods {
@@ -83,6 +91,7 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
         },
         down,
         repeat: down && msg.lParam & (1 << 30) != 0,
+        window: if in_plugin { root } else { 0 },
     };
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if queue.len() < 256 {
@@ -107,15 +116,16 @@ pub fn scripted() -> bool {
 
 /// Class of the top window: egui windows come from winit, plugin editors do not.
 #[cfg(windows)]
-fn root_class(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+fn root_class(hwnd: windows_sys::Win32::Foundation::HWND) -> (isize, String) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT};
     let mut name = [0u16; 64];
     // SAFETY: the buffer length passed matches the buffer.
-    let len = unsafe {
+    let (root, len) = unsafe {
         let root = GetAncestor(hwnd, GA_ROOT);
-        GetClassNameW(root, name.as_mut_ptr(), name.len() as i32)
+        let len = GetClassNameW(root, name.as_mut_ptr(), name.len() as i32);
+        (root as isize, len)
     };
-    String::from_utf16_lossy(&name[..len.max(0) as usize])
+    (root, String::from_utf16_lossy(&name[..len.max(0) as usize]))
 }
 
 /// The key that types `c` on the current keyboard layout, and whether it needs Shift.
@@ -264,6 +274,7 @@ mod tests {
             mods: Mods { ctrl, shift, alt },
             down: true,
             repeat: false,
+            window: 0,
         }
     }
 

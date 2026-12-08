@@ -1,8 +1,10 @@
 use crate::audio::MeterLevels;
+use crate::model::mixer::GroupBadge;
 use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
     AudioInputRoute, InsertId, Session, Track, TrackId, TrackKind, TrackOutputRoute,
 };
+use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_insert_slot, s1_pan_bar,
@@ -10,8 +12,8 @@ use crate::theme::{
     S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
-    add_track_menu, insert_context_menu, instrument_slot, plugin_pick_menu, rack_header,
-    track_color_swatches, PickKind, UiAction,
+    add_track_menu, group_menu, insert_context_menu, instrument_slot, plugin_pick_menu,
+    rack_header, track_color_swatches, PickKind, UiAction,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
@@ -47,6 +49,8 @@ pub struct ConsoleState<'a> {
     pub show_instruments: &'a mut bool,
     /// Channel to scroll into view
     pub reveal: &'a mut Option<TrackId>,
+    /// Pages to move the strips by (Next / Previous Bank)
+    pub page: &'a mut i32,
     pub allow_drop: bool,
 }
 
@@ -57,6 +61,8 @@ struct StripCtx<'a> {
     allow_drop: bool,
     strip_h: f32,
     narrow: bool,
+    badges: HashMap<TrackId, GroupBadge>,
+    selection: &'a Selection<TrackId>,
 }
 
 pub fn draw_console(
@@ -104,6 +110,12 @@ pub fn draw_console(
             allow_drop: state.allow_drop,
             strip_h: h,
             narrow: *state.narrow_mode,
+            badges: session
+                .tracks
+                .iter()
+                .filter_map(|t| Some((t.id, session.group_badge(t.id)?)))
+                .collect(),
+            selection: state.tracks,
         };
         let selected_tracks = state.tracks;
         let meters = state.meters;
@@ -118,6 +130,9 @@ pub fn draw_console(
                     .id_salt("console_tracks_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // The racks inside the strips are scroll areas too and would
+                        // take a scroll request: ask only after drawing them
+                        let mut reveal = None;
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
                             let hidden = session.hidden_tracks.clone();
@@ -145,12 +160,20 @@ pub fn draw_console(
                                         Pos2::new(left, ui.min_rect().top()),
                                         Pos2::new(ui.cursor().left(), ui.min_rect().bottom()),
                                     );
-                                    ui.scroll_to_rect(strip, Some(Align::Center));
+                                    reveal = Some(strip);
                                     *state.reveal = None;
                                 }
                             }
                             draw_empty_area(ui, h, state.dragging_plugin, cx.allow_drop, actions);
                         });
+                        if let Some(strip) = reveal {
+                            ui.scroll_to_rect(strip, Some(Align::Center));
+                        }
+                        let page = std::mem::take(state.page);
+                        if page != 0 {
+                            let width = ui.clip_rect().width();
+                            ui.scroll_with_delta(Vec2::new(-(page as f32) * width, 0.0));
+                        }
                     });
             },
         );
@@ -224,6 +247,12 @@ fn draw_nav_column(
         .clicked()
     {
         *show_instruments = !*show_instruments;
+    }
+    if s1_toggle_button(ui, "▣", false, S1Colors::BG_BUTTON_HOVER, b)
+        .on_hover_text(command::label("ミキサーシーン", Cmd::Scenes))
+        .clicked()
+    {
+        actions.push(UiAction::Cmd(Cmd::Scenes));
     }
 
     ui.add_space(6.0);
@@ -612,7 +641,7 @@ fn draw_channel_strip(
         Pos2::new(bottom.left(), bottom.bottom() - NAME_H),
         bottom.max,
     );
-    draw_nameplate(ui, name_rect, track, selected, renaming_track, actions);
+    draw_nameplate(ui, name_rect, track, selected, cx, renaming_track, actions);
 
     // ---- I/O, pan, buttons, fader ----
     let flow = Rect::from_min_max(bottom.min, Pos2::new(bottom.right(), name_rect.top() - 2.0));
@@ -713,6 +742,14 @@ fn draw_channel_strip(
                 .size(9.0)
                 .color(S1Colors::TEXT_MUTED),
         );
+        if let Some(badge) = cx.badges.get(&track_id) {
+            ui.label(RichText::new(&badge.text).size(9.0).color(if badge.active {
+                S1Colors::ACCENT_BLUE
+            } else {
+                S1Colors::TEXT_MUTED
+            }))
+            .on_hover_text(&badge.name);
+        }
         let peak = peak_hold.0.max(peak_hold.1);
         if peak > 1e-3 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -848,6 +885,7 @@ fn draw_nameplate(
     rect: Rect,
     track: &mut Track,
     selected: bool,
+    cx: &StripCtx<'_>,
     renaming_track: &mut Option<TrackId>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -911,7 +949,12 @@ fn draw_nameplate(
         actions.push(UiAction::ClickTrack(track_id));
     }
 
+    if resp.secondary_clicked() {
+        actions.push(UiAction::SelectTrack(track_id));
+    }
     if !is_master {
+        let badge = cx.badges.get(&track_id);
+        let can_group = cx.selection.items().len() > 1 && cx.selection.contains(&track_id);
         resp.context_menu(|ui| {
             if ui.button("名前を変更").clicked() {
                 *renaming_track = Some(track_id);
@@ -922,6 +965,7 @@ fn draw_nameplate(
                 ui.close_menu();
             }
             ui.separator();
+            group_menu(ui, badge, can_group, actions);
             if ui.button("非表示").clicked() {
                 actions.push(UiAction::HideTracks(track_id));
                 ui.close_menu();

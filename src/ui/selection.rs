@@ -65,6 +65,15 @@ impl<T: Copy + PartialEq> Selection<T> {
         self.anchor = Some(item);
     }
 
+    /// Selects these too, leaving the focus where it is.
+    pub fn add_all(&mut self, items: impl IntoIterator<Item = T>) {
+        for item in items {
+            if !self.contains(&item) {
+                self.items.push(item);
+            }
+        }
+    }
+
     /// Returns true when `item` was selected.
     pub fn remove(&mut self, item: &T) -> bool {
         let before = self.items.len();
@@ -204,6 +213,9 @@ mod tests {
         s.toggle(12);
         s.toggle(11);
         assert_eq!(sorted(&s), [12]);
+        s.add_all([12, 14]);
+        assert_eq!((sorted(&s), s.focus()), (vec![12, 14], Some(11)));
+        s.remove(&14);
         s.retain(|x| *x != 12);
         assert!(s.is_empty());
     }

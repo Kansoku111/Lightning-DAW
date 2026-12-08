@@ -416,6 +416,7 @@ impl LightningDawApp {
             show_channel_list: &mut self.console_channel_list,
             show_instruments: &mut self.console_instruments,
             reveal: &mut self.console_reveal,
+            page: &mut self.console_page,
             allow_drop,
         };
         draw_console(ui, &mut self.session, &mut state, actions);
