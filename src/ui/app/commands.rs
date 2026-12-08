@@ -8,7 +8,7 @@ use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
 use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::selection::step_target;
-use crate::ui::top_bar::toggle_lower;
+use crate::ui::finder::FinderKind;
 use crate::ui::{format_bbt, BrowserTab, EditArea, EditCmd, LowerView, UiAction};
 
 impl LightningDawApp {
@@ -32,7 +32,7 @@ impl LightningDawApp {
     }
 
     fn focused_area(&self) -> Option<EditArea> {
-        if self.editor.focused && self.lower == Some(LowerView::Editor) {
+        if self.editor.focused && self.editor_shown() {
             Some(EditArea::Editor)
         } else if self.arrange.focused {
             Some(EditArea::Arrange)
@@ -43,7 +43,7 @@ impl LightningDawApp {
 
     /// `area`: where the user is working. Edit commands need one.
     pub(super) fn run(&mut self, cmd: Cmd, area: Option<EditArea>, actions: &mut Vec<UiAction>) {
-        let in_editor = area == Some(EditArea::Editor) && self.lower == Some(LowerView::Editor);
+        let in_editor = area == Some(EditArea::Editor) && self.editor_shown();
         let pos = self.engine.transport_position();
         let selected_range = self.session.events_span(self.arrange.events.items());
         match cmd {
@@ -56,8 +56,30 @@ impl LightningDawApp {
             Cmd::Quit => self.quit_requested = true,
 
             // ---- View ----
-            Cmd::Editor => toggle_lower(&mut self.lower, LowerView::Editor),
-            Cmd::Console => toggle_lower(&mut self.lower, LowerView::Console),
+            Cmd::Editor => self.toggle_view(LowerView::Editor),
+            Cmd::Console => self.toggle_view(LowerView::Console),
+            Cmd::DetachedEditor => self.toggle_detached(LowerView::Editor),
+            Cmd::DetachedConsole => self.toggle_detached(LowerView::Console),
+            Cmd::FloatingWindows => self.toggle_floating(),
+            Cmd::OptionalViews => self.toggle_optional_views(),
+            Cmd::Fullscreen => self.fullscreen_requested = true,
+            Cmd::ShowLoops => self.show_browser_tab(BrowserTab::Loops),
+            Cmd::ShowFiles => self.show_browser_tab(BrowserTab::Files),
+            Cmd::ShowPool => self.show_browser_tab(BrowserTab::Pool),
+            Cmd::Search => {
+                self.show_browser = true;
+                self.browser.focus_search = true;
+            }
+            Cmd::FindCommand => self.open_finder(FinderKind::Commands),
+            Cmd::FindTrack => self.open_finder(FinderKind::Tracks),
+            Cmd::FindChannel => self.open_finder(FinderKind::Channels),
+            Cmd::Shortcuts => self.open_finder(FinderKind::Shortcuts),
+            Cmd::ContextHelp => {
+                let place = self.place();
+                self.open_finder(FinderKind::Help(place));
+            }
+            Cmd::UndoVisibility => self.step_visibility(true),
+            Cmd::RedoVisibility => self.step_visibility(false),
             Cmd::NarrowConsole => self.console_narrow = !self.console_narrow,
             Cmd::Inspector => self.show_inspector = !self.show_inspector,
             Cmd::Browser => self.show_browser = !self.show_browser,
@@ -76,26 +98,18 @@ impl LightningDawApp {
                     });
                 }
             }
-            Cmd::ZoomIn | Cmd::ZoomOut => {
-                let zoom = if cmd == Cmd::ZoomIn { 1.25 } else { 0.8 };
-                if in_editor {
-                    self.editor.px_per_beat = (self.editor.px_per_beat * zoom).clamp(8.0, 600.0);
-                } else {
-                    self.arrange.px_per_beat = (self.arrange.px_per_beat * zoom).clamp(1.5, 400.0);
-                }
-            }
-            Cmd::ZoomFull => {
-                if in_editor {
-                    let part = self.editor.clip.and_then(|id| self.session.find_clip(id));
-                    if let Some((_, c)) = part {
-                        let (start, len) = (c.start, c.length);
-                        self.editor.zoom_full(start, len);
-                    }
-                } else {
-                    let end = self.session.content_end();
-                    self.arrange.zoom_full(end);
-                }
-            }
+            Cmd::ZoomIn
+            | Cmd::ZoomOut
+            | Cmd::ZoomFull
+            | Cmd::ZoomInV
+            | Cmd::ZoomOutV
+            | Cmd::ZoomLoop
+            | Cmd::ZoomSelection
+            | Cmd::ZoomSelectionH
+            | Cmd::UndoZoom
+            | Cmd::RedoZoom
+            | Cmd::ToggleZoom
+            | Cmd::StoreZoom => self.zoom(cmd, in_editor),
             Cmd::Snap => {
                 if in_editor {
                     self.editor.snap = !self.editor.snap;
@@ -171,7 +185,7 @@ impl LightningDawApp {
                 self.prompt = Some(Prompt::new(PromptKind::GotoTime, format_bbt(pos)));
             }
             Cmd::LocateMouse => {
-                if let Some(beat) = self.pointer.and_then(|p| self.beat_at_pointer(p)) {
+                if let Some(beat) = self.pointer_beat() {
                     self.engine.transport_locate(beat);
                 }
             }
@@ -359,11 +373,16 @@ impl LightningDawApp {
     }
 
     /// The song position under the mouse, in the arrangement or the editor.
-    fn beat_at_pointer(&self, pos: egui::Pos2) -> Option<f64> {
-        let editor = (self.lower == Some(LowerView::Editor))
-            .then(|| self.editor.beat_at_pointer(pos))
-            .flatten();
-        editor.or_else(|| self.arrange.beat_at_pointer(pos))
+    fn pointer_beat(&self) -> Option<f64> {
+        let in_editor = if self.editor_float.detached {
+            self.editor_pointer
+        } else {
+            self.pointer
+        };
+        let editor = in_editor
+            .filter(|_| self.editor_shown())
+            .and_then(|p| self.editor.beat_at_pointer(p));
+        editor.or_else(|| self.pointer.and_then(|p| self.arrange.beat_at_pointer(p)))
     }
 
     pub(super) fn answer_prompt(&mut self, kind: PromptKind, text: &str) {
@@ -416,11 +435,6 @@ impl LightningDawApp {
             }
             _ => {}
         }
-    }
-
-    fn show_browser_tab(&mut self, tab: BrowserTab) {
-        self.show_browser = true;
-        self.browser.tab = tab;
     }
 
     /// Arrow, Home / End and Page keys. Without a modifier Home / End / Page move
@@ -480,13 +494,14 @@ impl LightningDawApp {
             self.step_channel(step, false);
             return;
         }
-        let order: Vec<TrackId> = self.session.tracks.iter().map(|t| t.id).collect();
+        let order = self.shown_tracks();
         let from = self.track_sel.focus().unwrap_or(self.selected_track_id);
         let Some(at) = order.iter().position(|id| *id == from) else {
             return;
         };
         let to = order[at.saturating_add_signed(step).min(order.len() - 1)];
         self.track_sel.go(&order, to, mode);
+        self.arrange.reveal_track = Some(to);
         // Keep the current track inside the selection
         if self.track_sel.contains(&to) {
             self.selected_track_id = to;
@@ -495,16 +510,22 @@ impl LightningDawApp {
 
     /// Selects the previous / next track; `with_main`: Main comes after the last one.
     fn step_channel(&mut self, step: isize, with_main: bool) {
-        let mut order: Vec<TrackId> = self.session.tracks.iter().map(|t| t.id).collect();
+        let mut order = self.shown_tracks();
         if with_main {
             order.push(0);
         }
         if let Some(pos) = order.iter().position(|id| *id == self.selected_track_id) {
             let next = (pos as isize + step).clamp(0, order.len() as isize - 1);
             self.select_track(order[next as usize]);
+            self.arrange.reveal_track = Some(order[next as usize]);
         } else if let Some(&first) = order.first() {
             self.select_track(first);
         }
+    }
+
+    pub(super) fn shown_tracks(&self) -> Vec<TrackId> {
+        let ids = self.session.tracks.iter().map(|t| t.id);
+        ids.filter(|id| !self.session.is_hidden(*id)).collect()
     }
 
     /// M / S / U on every selected track, following the current one.
@@ -554,7 +575,10 @@ impl LightningDawApp {
 
     /// Esc: give up a drag, or close the window that is open.
     fn cancel(&mut self) {
-        if self.prompt.take().is_some() || self.arrange.cancel_drag(&mut self.session) {
+        if self.finder.take().is_some()
+            || self.prompt.take().is_some()
+            || self.arrange.cancel_drag(&mut self.session)
+        {
             return;
         }
         if self.editor.is_dragging() {

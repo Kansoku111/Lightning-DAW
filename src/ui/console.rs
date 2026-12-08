@@ -45,6 +45,8 @@ pub struct ConsoleState<'a> {
     /// Studio One's channel list and instrument panel, left of the strips
     pub show_channel_list: &'a mut bool,
     pub show_instruments: &'a mut bool,
+    /// Channel to scroll into view
+    pub reveal: &'a mut Option<TrackId>,
     pub allow_drop: bool,
 }
 
@@ -118,7 +120,12 @@ pub fn draw_console(
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
+                            let hidden = session.hidden_tracks.clone();
                             for (idx, track) in session.tracks.iter_mut().enumerate() {
+                                if hidden.contains(&track.id) {
+                                    continue;
+                                }
+                                let left = ui.cursor().left();
                                 let lv = meters.get(&track.id).copied().unwrap_or_default();
                                 let hold = holds.get(&track.id).copied().unwrap_or((0.0, 0.0));
                                 draw_channel_strip(
@@ -133,6 +140,14 @@ pub fn draw_console(
                                     state.renaming_track,
                                     actions,
                                 );
+                                if *state.reveal == Some(track.id) {
+                                    let strip = Rect::from_min_max(
+                                        Pos2::new(left, ui.min_rect().top()),
+                                        Pos2::new(ui.cursor().left(), ui.min_rect().bottom()),
+                                    );
+                                    ui.scroll_to_rect(strip, Some(Align::Center));
+                                    *state.reveal = None;
+                                }
                             }
                             draw_empty_area(ui, h, state.dragging_plugin, cx.allow_drop, actions);
                         });
@@ -282,6 +297,15 @@ fn draw_channel_list(
                 if resp.clicked() {
                     actions.push(UiAction::ClickTrack(t.id));
                 }
+                // Dot at the right: show / hide the channel
+                let hidden = session.is_hidden(t.id);
+                let dot = Rect::from_min_max(Pos2::new(r.right() - 16.0, r.top()), r.max);
+                let dot_resp = (t.id != 0).then(|| {
+                    ui.interact(dot, ui.id().with(("visible", t.id)), Sense::click())
+                });
+                if dot_resp.as_ref().is_some_and(|d| d.clicked()) {
+                    actions.push(UiAction::ToggleTrackHidden(t.id));
+                }
                 if !ui.is_rect_visible(r) {
                     continue;
                 }
@@ -307,13 +331,25 @@ fn draw_channel_list(
                     CornerRadius::ZERO,
                     color,
                 );
-                p.text(
-                    Pos2::new(r.left() + 31.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &t.name,
-                    FontId::proportional(10.5),
-                    S1Colors::TEXT_PRIMARY,
-                );
+                p.with_clip_rect(Rect::from_min_max(r.min, Pos2::new(dot.left(), r.bottom())))
+                    .text(
+                        Pos2::new(r.left() + 31.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &t.name,
+                        FontId::proportional(10.5),
+                        if hidden {
+                            S1Colors::TEXT_MUTED
+                        } else {
+                            S1Colors::TEXT_PRIMARY
+                        },
+                    );
+                if t.id != 0 {
+                    if hidden {
+                        p.circle_stroke(dot.center(), 3.0, Stroke::new(1.0_f32, S1Colors::TEXT_MUTED));
+                    } else {
+                        p.circle_filled(dot.center(), 3.0, S1Colors::TEXT_SECONDARY);
+                    }
+                }
             }
         });
 }
@@ -895,6 +931,10 @@ fn draw_nameplate(
                 ui.close_menu();
             }
             ui.separator();
+            if ui.button("非表示").clicked() {
+                actions.push(UiAction::HideTracks(track_id));
+                ui.close_menu();
+            }
             if ui.button("トラックを削除").clicked() {
                 actions.push(UiAction::DeleteTrack(track_id));
                 ui.close_menu();

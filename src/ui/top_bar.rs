@@ -28,7 +28,8 @@ pub fn draw_top_bar(
     console_channel_list: &mut bool,
     console_instruments: &mut bool,
     show_settings: &mut bool,
-    lower: &mut Option<LowerView>,
+    editor_shown: bool,
+    console_shown: bool,
     can_undo: bool,
     can_redo: bool,
     edit_area: EditArea,
@@ -162,19 +163,13 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 let editor = command::label("Editor", Cmd::Editor);
-                if ui
-                    .button(check(*lower == Some(LowerView::Editor), &editor))
-                    .clicked()
-                {
-                    toggle_lower(lower, LowerView::Editor);
+                if ui.button(check(editor_shown, &editor)).clicked() {
+                    actions.push(UiAction::Cmd(Cmd::Editor));
                     ui.close_menu();
                 }
                 let console = command::label("Console", Cmd::Console);
-                if ui
-                    .button(check(*lower == Some(LowerView::Console), &console))
-                    .clicked()
-                {
-                    toggle_lower(lower, LowerView::Console);
+                if ui.button(check(console_shown, &console)).clicked() {
+                    actions.push(UiAction::Cmd(Cmd::Console));
                     ui.close_menu();
                 }
                 ui.separator();
@@ -190,6 +185,19 @@ pub fn draw_top_bar(
                 if ui.button(check(*console_instruments, "インストゥルメント")).clicked() {
                     *console_instruments = !*console_instruments;
                     ui.close_menu();
+                }
+                ui.separator();
+                for (text, cmd) in [
+                    ("エディタを別ウィンドウに", Cmd::DetachedEditor),
+                    ("コンソールを別ウィンドウに", Cmd::DetachedConsole),
+                    ("全画面表示", Cmd::Fullscreen),
+                    ("コマンドを探す…", Cmd::FindCommand),
+                    ("ショートカット一覧", Cmd::Shortcuts),
+                ] {
+                    if ui.button(command::label(text, cmd)).clicked() {
+                        actions.push(UiAction::Cmd(cmd));
+                        ui.close_menu();
+                    }
                 }
             });
         });
@@ -221,7 +229,8 @@ pub fn draw_bottom_transport(
     plugin_latency_ms: f32,
     status_message: &str,
     show_browser: &mut bool,
-    lower: &mut Option<LowerView>,
+    editor_shown: bool,
+    console_shown: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
@@ -302,17 +311,17 @@ pub fn draw_bottom_transport(
             {
                 *show_browser = !*show_browser;
             }
-            if s1_tab_button(ui, "Mix", *lower == Some(LowerView::Console), Vec2::new(32.0, 22.0))
+            if s1_tab_button(ui, "Mix", console_shown, Vec2::new(32.0, 22.0))
                 .on_hover_text(command::key_of(Cmd::Console))
                 .clicked()
             {
-                toggle_lower(lower, LowerView::Console);
+                actions.push(UiAction::Cmd(Cmd::Console));
             }
-            if s1_tab_button(ui, "Edit", *lower == Some(LowerView::Editor), Vec2::new(32.0, 22.0))
+            if s1_tab_button(ui, "Edit", editor_shown, Vec2::new(32.0, 22.0))
                 .on_hover_text(command::key_of(Cmd::Editor))
                 .clicked()
             {
-                toggle_lower(lower, LowerView::Editor);
+                actions.push(UiAction::Cmd(Cmd::Editor));
             }
         });
     });

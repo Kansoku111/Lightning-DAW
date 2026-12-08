@@ -1,8 +1,25 @@
 //! Editing several events at once.
 
-use crate::model::session::{Clip, ClipId, Session, TrackId, TrackKind};
+use crate::model::session::{Clip, ClipContent, ClipId, Session, TrackId, TrackKind};
+use std::path::PathBuf;
 
 impl Session {
+    /// Audio files the song's events use (Studio One's Pool), with how many events
+    /// use each.
+    pub fn pool(&self) -> Vec<(PathBuf, usize)> {
+        let mut files: Vec<(PathBuf, usize)> = Vec::new();
+        for c in self.tracks.iter().flat_map(|t| &t.clips) {
+            if let ClipContent::Audio { path, .. } = &c.content {
+                match files.iter_mut().find(|f| f.0 == *path) {
+                    Some(f) => f.1 += 1,
+                    None => files.push((path.clone(), 1)),
+                }
+            }
+        }
+        files.sort_by_key(|f| f.0.file_name().map(|n| n.to_ascii_lowercase()));
+        files
+    }
+
     /// First start and last end of the events.
     pub fn events_span(&self, ids: &[ClipId]) -> Option<(f64, f64)> {
         ids.iter()
@@ -111,7 +128,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::session::ClipContent;
 
     /// Tracks: instrument (events at 0 and 4), instrument (event at 6), audio.
     fn song() -> (Session, Vec<ClipId>) {
@@ -162,6 +178,19 @@ mod tests {
         let shared = s.duplicate_events(&ids[..1], true);
         assert_eq!(s.find_clip(shared[0]).unwrap().1.shared, Some(ids[0]));
         assert_eq!(s.find_clip(ids[0]).unwrap().1.shared, Some(ids[0]));
+    }
+
+    #[test]
+    fn pool_lists_each_file_once() {
+        let (mut s, ids) = song();
+        for (id, name) in [(ids[0], "b.wav"), (ids[1], "A.wav"), (ids[2], "b.wav")] {
+            s.find_clip_mut(id).unwrap().content = ClipContent::Audio {
+                path: PathBuf::from(name),
+                offset_sec: 0.0,
+            };
+        }
+        let pool = s.pool();
+        assert_eq!(pool, [(PathBuf::from("A.wav"), 1), (PathBuf::from("b.wav"), 2)]);
     }
 
     #[test]

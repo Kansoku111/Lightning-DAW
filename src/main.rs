@@ -69,11 +69,16 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let _com_guard = ComGuard::init_sta();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Lightning DAW")
+        .with_inner_size([1360.0, 820.0])
+        .with_min_inner_size([1024.0, 620.0]);
+    // Scripted UI checks stay off the user's screen and never take the focus
+    if crate::ui::keys::scripted() {
+        viewport = viewport.with_active(false).with_position([-5000.0, 100.0]);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Lightning DAW")
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([1024.0, 620.0]),
+        viewport,
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows;

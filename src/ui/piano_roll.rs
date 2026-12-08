@@ -4,6 +4,7 @@ use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::command::{self, Cmd, NavMode};
 use crate::ui::selection::{step_target, Selection};
+use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
 use crate::ui::{EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
@@ -15,13 +16,19 @@ const TOOLBAR_H: f32 = 26.0;
 const RULER_H: f32 = 18.0;
 const KEYS_W: f32 = 46.0;
 const VEL_H: f32 = 58.0;
-const ROW_H: f32 = 12.0;
+/// Note row height: the default and the limits of the vertical zoom
+const DEFAULT_ROW_H: f32 = 12.0;
+const ROW_H_RANGE: (f32, f32) = (7.0, 32.0);
+const PPB_RANGE: (f32, f32) = (8.0, 600.0);
 
 pub struct EditorState {
     pub clip: Option<ClipId>,
     pub px_per_beat: f32,
     pub scroll_beats: f64,
     pub scroll_y: f32,
+    /// Height of a note row
+    pub row_h: f32,
+    zooms: ZoomHistory,
     /// Quantize grid in beats
     pub grid: f64,
     /// Snap notes to the grid (N); Shift while dragging still moves freely
@@ -56,6 +63,8 @@ impl Default for EditorState {
             px_per_beat: 64.0,
             scroll_beats: 0.0,
             scroll_y: 0.0,
+            row_h: DEFAULT_ROW_H,
+            zooms: ZoomHistory::default(),
             grid: 0.25,
             snap: true,
             focused: false,
@@ -71,6 +80,28 @@ impl Default for EditorState {
             pending: Vec::new(),
             clipboard: Vec::new(),
         }
+    }
+}
+
+impl Zoomable for EditorState {
+    fn zoom(&self) -> Zoom {
+        Zoom {
+            px_per_beat: self.px_per_beat,
+            scroll_beats: self.scroll_beats,
+            row_h: self.row_h,
+            scroll_y: self.scroll_y,
+        }
+    }
+
+    fn set_zoom(&mut self, z: Zoom) {
+        self.px_per_beat = z.px_per_beat;
+        self.scroll_beats = z.scroll_beats;
+        self.row_h = z.row_h;
+        self.scroll_y = z.scroll_y;
+    }
+
+    fn zooms(&mut self) -> &mut ZoomHistory {
+        &mut self.zooms
     }
 }
 
@@ -90,12 +121,64 @@ impl EditorState {
         }
     }
 
+    /// Height of the note area (`view` also holds the ruler).
+    fn grid_height(&self) -> f32 {
+        self.view.map_or(0.0, |v| v.height() - RULER_H)
+    }
+
+    /// Zooms in time and note height by the factors, as one step of the history.
+    /// The pitch in the middle stays in the middle.
+    pub fn scale(&mut self, time: f32, height: f32) {
+        self.zooms.record(self.zoom());
+        self.px_per_beat = (self.px_per_beat * time).clamp(PPB_RANGE.0, PPB_RANGE.1);
+        let old = self.row_h;
+        self.row_h = (old * height).clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
+        let half = self.grid_height() / 2.0;
+        self.scroll_y = ((self.scroll_y + half) * self.row_h / old - half).max(0.0);
+    }
+
     /// Zoom so the part (`start`, `length` in beats) fills the view.
     pub fn zoom_full(&mut self, start: f64, length: f64) {
         if let Some(view) = self.view {
-            self.px_per_beat = (view.width() / length.max(1.0) as f32).clamp(8.0, 600.0);
+            self.zooms.record(self.zoom());
+            self.px_per_beat =
+                (view.width() / length.max(1.0) as f32).clamp(PPB_RANGE.0, PPB_RANGE.1);
             self.scroll_beats = start;
         }
+    }
+
+    /// The zoom that shows `start..end` and, with `pitches` (lowest, highest), makes
+    /// those rows fill the height.
+    pub fn fit_target(&self, start: f64, end: f64, pitches: Option<(u8, u8)>) -> Option<Zoom> {
+        let view = self.view?;
+        let span = (end - start).max(0.25);
+        let margin = span * 0.02;
+        let mut z = self.zoom();
+        z.px_per_beat =
+            (view.width() / (span + margin * 2.0) as f32).clamp(PPB_RANGE.0, PPB_RANGE.1);
+        z.scroll_beats = (start - margin).max(0.0);
+        if let Some((low, high)) = pitches {
+            let rows = (high - low) as f32 + 3.0;
+            z.row_h = (self.grid_height() / rows).clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
+            let middle = (127.5 - (low as f32 + high as f32) / 2.0) * z.row_h;
+            z.scroll_y = (middle - self.grid_height() / 2.0).max(0.0);
+        }
+        Some(z)
+    }
+
+    /// Song range and pitch range of the selected notes of `clip`.
+    pub fn selection_span(&self, clip: &Clip) -> Option<(f64, f64, u8, u8)> {
+        let ClipContent::Midi { notes } = &clip.content else {
+            return None;
+        };
+        self.selected
+            .iter()
+            .filter_map(|&i| notes.get(i))
+            .map(|n| {
+                let start = clip.start + n.start;
+                (start, start + n.length, n.pitch, n.pitch)
+            })
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)))
     }
 
     /// Beats the editor shows from left to right.
@@ -125,8 +208,8 @@ impl EditorState {
         if beat < self.scroll_beats || beat > self.scroll_beats + view * 0.95 {
             self.scroll_beats = (beat - view * 0.1).max(0.0);
         }
-        let y = (127 - pitch as i32) as f32 * ROW_H;
-        if y < self.scroll_y || y + ROW_H > self.scroll_y + grid.height() {
+        let y = (127 - pitch as i32) as f32 * self.row_h;
+        if y < self.scroll_y || y + self.row_h > self.scroll_y + grid.height() {
             self.center_pitch = Some(pitch);
         }
     }
@@ -307,20 +390,22 @@ pub fn draw_piano_roll(
     {
         let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
         if zoom != 1.0 {
+            st.zooms.record_gesture(st.zoom(), Instant::now());
             let anchor = st.scroll_beats + ((hover.x - grid.left()) / st.px_per_beat) as f64;
-            st.px_per_beat = (st.px_per_beat * zoom).clamp(8.0, 600.0);
+            st.px_per_beat = (st.px_per_beat * zoom).clamp(PPB_RANGE.0, PPB_RANGE.1);
             st.scroll_beats = anchor - ((hover.x - grid.left()) / st.px_per_beat) as f64;
         } else {
             st.scroll_y -= delta.y;
             st.scroll_beats -= (delta.x / st.px_per_beat) as f64;
         }
     }
+    let row_h = st.row_h;
     if let Some(p) = st.center_pitch.take() {
-        st.scroll_y = (127 - p as i32) as f32 * ROW_H - grid.height() / 2.0;
+        st.scroll_y = (127 - p as i32) as f32 * row_h - grid.height() / 2.0;
     }
     st.scroll_y = st
         .scroll_y
-        .clamp(0.0, (128.0 * ROW_H - grid.height()).max(0.0));
+        .clamp(0.0, (128.0 * row_h - grid.height()).max(0.0));
     st.scroll_beats = st.scroll_beats.max(0.0);
 
     let ppb = st.px_per_beat;
@@ -329,8 +414,8 @@ pub fn draw_piano_roll(
     let view_beats = (grid.width() / ppb) as f64;
     let x_of = |b: f64| grid.left() + ((b - scroll) as f32) * ppb;
     let beat_at = |x: f32| scroll + ((x - grid.left()) / ppb) as f64;
-    let y_of = |pitch: u8| grid.top() + (127 - pitch as i32) as f32 * ROW_H - scroll_y;
-    let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / ROW_H).floor() as i32 };
+    let y_of = |pitch: u8| grid.top() + (127 - pitch as i32) as f32 * row_h - scroll_y;
+    let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / row_h).floor() as i32 };
     let grid_len = st.grid;
     let free = modifiers.shift || !st.snap;
     st.view = Some(Rect::from_min_max(ruler.min, grid.max));
@@ -340,7 +425,7 @@ pub fn draw_piano_roll(
             Pos2::new(x0, y_of(n.pitch) + 1.0),
             Pos2::new(
                 (x0 + n.length as f32 * ppb).max(x0 + 3.0),
-                y_of(n.pitch) + ROW_H - 1.0,
+                y_of(n.pitch) + row_h - 1.0,
             ),
         )
     };
@@ -741,7 +826,7 @@ pub fn draw_piano_roll(
     let gp = ui.painter_at(grid);
     for pitch in first_pitch..=last_pitch {
         let y = y_of(pitch);
-        let r = Rect::from_min_size(Pos2::new(grid.left(), y), Vec2::new(grid.width(), ROW_H));
+        let r = Rect::from_min_size(Pos2::new(grid.left(), y), Vec2::new(grid.width(), row_h));
         gp.rect_filled(
             r,
             CornerRadius::ZERO,
@@ -850,11 +935,11 @@ pub fn draw_piano_roll(
     kp.rect_filled(keys, CornerRadius::ZERO, Color32::from_rgb(210, 213, 218));
     for pitch in first_pitch..=last_pitch {
         let y = y_of(pitch);
-        let r = Rect::from_min_size(Pos2::new(keys.left(), y), Vec2::new(keys.width(), ROW_H));
+        let r = Rect::from_min_size(Pos2::new(keys.left(), y), Vec2::new(keys.width(), row_h));
         let down = st.key_preview.map(|(_, p)| p) == Some(pitch);
         if is_black(pitch) {
             kp.rect_filled(
-                Rect::from_min_size(r.min, Vec2::new(keys.width() * 0.62, ROW_H)),
+                Rect::from_min_size(r.min, Vec2::new(keys.width() * 0.62, row_h)),
                 CornerRadius::ZERO,
                 if down {
                     S1Colors::ACCENT_BLUE
@@ -875,7 +960,7 @@ pub fn draw_piano_roll(
         }
         if pitch % 12 == 0 {
             kp.text(
-                Pos2::new(keys.right() - 3.0, y + ROW_H / 2.0),
+                Pos2::new(keys.right() - 3.0, y + row_h / 2.0),
                 Align2::RIGHT_CENTER,
                 note_name(pitch),
                 FontId::proportional(8.5),

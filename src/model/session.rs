@@ -318,6 +318,9 @@ pub struct Session {
     /// Selecting events moves the loop range onto them
     #[serde(default)]
     pub loop_follows_selection: bool,
+    /// Tracks hidden from the arrangement and the console (not part of undo)
+    #[serde(default)]
+    pub hidden_tracks: Vec<TrackId>,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -347,6 +350,7 @@ impl Session {
             play_start_enabled: false,
             return_on_stop: false,
             loop_follows_selection: false,
+            hidden_tracks: Vec::new(),
             file_path: None,
         }
     }
@@ -447,6 +451,10 @@ impl Session {
         } else {
             self.tracks.iter_mut().find(|t| t.id == id)
         }
+    }
+
+    pub fn is_hidden(&self, id: TrackId) -> bool {
+        self.hidden_tracks.contains(&id)
     }
 
     pub fn buses(&self) -> Vec<(TrackId, String, TrackKind)> {

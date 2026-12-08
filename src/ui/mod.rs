@@ -3,6 +3,7 @@ pub mod arrange;
 pub mod browser;
 pub mod command;
 pub mod console;
+pub mod finder;
 pub mod inspector;
 pub mod keys;
 pub mod piano_roll;
@@ -10,6 +11,7 @@ pub mod prompt;
 pub mod selection;
 pub mod settings_modal;
 pub mod top_bar;
+pub mod zoom;
 
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::session::{ClipId, InsertId, InsertSlot, TrackId, TrackKind, BEATS_PER_BAR};
@@ -100,6 +102,9 @@ use egui::{RichText, Ui};
 pub enum BrowserTab {
     Instruments,
     Effects,
+    Loops,
+    Files,
+    Pool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,6 +118,21 @@ pub struct BrowserState {
     pub tab: BrowserTab,
     pub sort: BrowserSort,
     pub search: String,
+    /// Put the cursor into the search box on the next frame (Ctrl+F)
+    pub focus_search: bool,
+    /// Entries of the folder the Files tab shows (None: the drives)
+    listing: Option<(Option<PathBuf>, Vec<(PathBuf, bool)>)>,
+    /// Audio files found under each loop folder
+    loops: Option<Vec<(PathBuf, Vec<PathBuf>)>>,
+}
+
+impl BrowserState {
+    /// Opens a tab; folder contents are read again.
+    pub fn show(&mut self, tab: BrowserTab) {
+        self.tab = tab;
+        self.listing = None;
+        self.loops = None;
+    }
 }
 
 impl Default for BrowserState {
@@ -121,6 +141,9 @@ impl Default for BrowserState {
             tab: BrowserTab::Instruments,
             sort: BrowserSort::Flat,
             search: String::new(),
+            focus_search: false,
+            listing: None,
+            loops: None,
         }
     }
 }
@@ -201,6 +224,11 @@ pub enum UiAction {
     ToggleRecord,
     /// A command picked from a menu or button
     Cmd(command::Cmd),
+    /// Select the events that play this audio file
+    SelectFileEvents(PathBuf),
+    /// Hide a track; on a selected track the whole selection
+    HideTracks(TrackId),
+    ToggleTrackHidden(TrackId),
 }
 
 pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {

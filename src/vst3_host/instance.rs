@@ -719,6 +719,12 @@ impl Vst3Instance {
         }
     }
 
+    pub fn set_editor_visible(&mut self, visible: bool) {
+        if let Some(ed) = &self.editor {
+            ed.window.set_visible(visible);
+        }
+    }
+
     pub fn close_editor(&mut self) {
         if let Some(ed) = self.editor.take() {
             let OpenEditor {

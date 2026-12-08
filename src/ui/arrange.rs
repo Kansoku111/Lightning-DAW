@@ -4,11 +4,13 @@ use crate::model::session::{
     Clip, ClipContent, ClipId, InsertId, MidiNote, Session, TrackId, TrackKind, BEATS_PER_BAR,
 };
 use std::collections::HashSet;
+use std::time::Instant;
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
 use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
+use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
 use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
@@ -18,7 +20,12 @@ use egui::{
 pub const TRACK_HEAD_W: f32 = 200.0;
 const RULER_H: f32 = 26.0;
 const LOOP_BAND_H: f32 = 9.0;
-const ROW_H: f32 = 48.0;
+/// Track height: the default and the limits of the vertical zoom
+const DEFAULT_ROW_H: f32 = 48.0;
+const ROW_H_RANGE: (f32, f32) = (24.0, 240.0);
+/// Lower tracks show Mute / Solo beside the name instead of a second line
+const TWO_LINE_H: f32 = 44.0;
+const PPB_RANGE: (f32, f32) = (1.5, 400.0);
 /// Marker lane under the ruler, shown while the song has markers
 const MARKER_H: f32 = 15.0;
 const SCROLLBAR_H: f32 = 10.0;
@@ -29,6 +36,11 @@ pub struct ArrangeState {
     pub px_per_beat: f32,
     pub scroll_beats: f64,
     pub scroll_y: f32,
+    /// Height of a track
+    pub row_h: f32,
+    zooms: ZoomHistory,
+    /// Scroll this track into view on the next frame
+    pub reveal_track: Option<TrackId>,
     pub events: Selection<ClipId>,
     rubber: Option<Rubber>,
     /// Last pointer press landed in the arrangement (keyboard shortcuts go here)
@@ -273,6 +285,9 @@ impl Default for ArrangeState {
             px_per_beat: 22.0,
             scroll_beats: 0.0,
             scroll_y: 0.0,
+            row_h: DEFAULT_ROW_H,
+            zooms: ZoomHistory::default(),
+            reveal_track: None,
             events: Selection::default(),
             rubber: None,
             focused: false,
@@ -286,6 +301,28 @@ impl Default for ArrangeState {
             scrubbing: false,
             geom: None,
         }
+    }
+}
+
+impl Zoomable for ArrangeState {
+    fn zoom(&self) -> Zoom {
+        Zoom {
+            px_per_beat: self.px_per_beat,
+            scroll_beats: self.scroll_beats,
+            row_h: self.row_h,
+            scroll_y: self.scroll_y,
+        }
+    }
+
+    fn set_zoom(&mut self, z: Zoom) {
+        self.px_per_beat = z.px_per_beat;
+        self.scroll_beats = z.scroll_beats;
+        self.row_h = z.row_h;
+        self.scroll_y = z.scroll_y;
+    }
+
+    fn zooms(&mut self) -> &mut ZoomHistory {
+        &mut self.zooms
     }
 }
 
@@ -346,12 +383,44 @@ impl ArrangeState {
         }
     }
 
+    /// Zooms in time and track height by the factors, as one step of the history.
+    pub fn scale(&mut self, time: f32, height: f32) {
+        self.zooms.record(self.zoom());
+        self.px_per_beat = (self.px_per_beat * time).clamp(PPB_RANGE.0, PPB_RANGE.1);
+        let old = self.row_h;
+        self.row_h = (old * height).clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
+        self.scroll_y *= self.row_h / old;
+    }
+
     /// Zoom so the song (`end` beats) fills the view (Studio One "Zoom Full").
     pub fn zoom_full(&mut self, end: f64) {
         if let Some(g) = &self.geom {
-            self.px_per_beat = (g.lanes.width() / end.max(BEATS_PER_BAR) as f32).clamp(1.5, 400.0);
+            let ppb = g.lanes.width() / end.max(BEATS_PER_BAR) as f32;
+            self.zooms.record(self.zoom());
+            self.px_per_beat = ppb.clamp(PPB_RANGE.0, PPB_RANGE.1);
             self.scroll_beats = 0.0;
         }
+    }
+
+    /// The zoom that shows `start..end` and, with `tracks`, makes exactly those
+    /// tracks (first to last) fill the height.
+    pub fn fit_target(&self, start: f64, end: f64, tracks: Option<&[TrackId]>) -> Option<Zoom> {
+        let g = self.geom.as_ref()?;
+        let span = (end - start).max(0.25);
+        let margin = span * 0.02;
+        let mut z = self.zoom();
+        z.px_per_beat =
+            (g.lanes.width() / (span + margin * 2.0) as f32).clamp(PPB_RANGE.0, PPB_RANGE.1);
+        z.scroll_beats = (start - margin).max(0.0);
+        let wanted: Vec<usize> = (0..g.rows.len())
+            .filter(|&i| tracks.is_some_and(|t| t.contains(&g.rows[i].0)))
+            .collect();
+        if let (Some(&first), Some(&last)) = (wanted.first(), wanted.last()) {
+            z.row_h = (g.lanes.height() / (last - first + 1) as f32)
+                .clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
+            z.scroll_y = first as f32 * z.row_h;
+        }
+        Some(z)
     }
 
     /// Where a file dropped at \`pos\` should go (beats snapped to the beat).
@@ -449,10 +518,9 @@ pub fn draw_arrange(
         .tracks
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.has_timeline())
+        .filter(|(_, t)| t.has_timeline() && !session.is_hidden(t.id))
         .map(|(i, _)| i)
         .collect();
-    let content_h = rows.len() as f32 * ROW_H;
 
     // Wheel: scroll vertically, Shift = horizontal, Ctrl = zoom around the pointer
     if let Some(hover) = ui
@@ -461,15 +529,25 @@ pub fn draw_arrange(
     {
         let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
         if zoom != 1.0 {
+            st.zooms.record_gesture(st.zoom(), Instant::now());
             let anchor = st.scroll_beats + ((hover.x - lanes.left()) / st.px_per_beat) as f64;
-            st.px_per_beat = (st.px_per_beat * zoom).clamp(1.5, 400.0);
+            st.px_per_beat = (st.px_per_beat * zoom).clamp(PPB_RANGE.0, PPB_RANGE.1);
             st.scroll_beats = anchor - ((hover.x - lanes.left()) / st.px_per_beat) as f64;
         } else {
             st.scroll_y -= delta.y;
             st.scroll_beats -= (delta.x / st.px_per_beat) as f64;
         }
     }
-    let max_scroll_y = (content_h + ROW_H - lanes.height()).max(0.0);
+    let row_h = st.row_h;
+    let content_h = rows.len() as f32 * row_h;
+    if let Some(id) = st.reveal_track.take() {
+        if let Some(ri) = rows.iter().position(|&ti| session.tracks[ti].id == id) {
+            let top = ri as f32 * row_h;
+            let lowest = top + row_h - lanes.height();
+            st.scroll_y = st.scroll_y.max(lowest).min(top);
+        }
+    }
+    let max_scroll_y = (content_h + row_h - lanes.height()).max(0.0);
     st.scroll_y = st.scroll_y.clamp(0.0, max_scroll_y);
 
     let ppb = st.px_per_beat;
@@ -500,12 +578,12 @@ pub fn draw_arrange(
         }
     };
     let scroll_y = st.scroll_y;
-    let row_top = |ri: usize| lanes.top() - scroll_y + ri as f32 * ROW_H;
+    let row_top = |ri: usize| lanes.top() - scroll_y + ri as f32 * row_h;
     let row_at = |y: f32| -> Option<usize> {
         if y < lanes.top() {
             return None;
         }
-        let ri = ((y - lanes.top() + scroll_y) / ROW_H).floor() as usize;
+        let ri = ((y - lanes.top() + scroll_y) / row_h).floor() as usize;
         (ri < rows.len()).then_some(ri)
     };
 
@@ -539,7 +617,7 @@ pub fn draw_arrange(
         let t = &session.tracks[ti];
         let r = Rect::from_min_size(
             Pos2::new(lanes.left(), row_top(ri)),
-            Vec2::new(lanes.width(), ROW_H),
+            Vec2::new(lanes.width(), row_h),
         )
         .intersect(lanes);
         if r.height() <= 0.0 {
@@ -618,7 +696,7 @@ pub fn draw_arrange(
         let t = &session.tracks[ti];
         let y0 = row_top(ri);
         for c in &t.clips {
-            let r = clip_rect(c, y0, &x_of);
+            let r = clip_rect(c, y0, row_h, &x_of);
             let vis = r.intersect(lanes);
             let dragging_this = st.drag.as_ref().is_some_and(|d| d.anchor == c.id);
             if (vis.width() <= 0.0 || vis.height() <= 0.0) && !dragging_this {
@@ -766,7 +844,7 @@ pub fn draw_arrange(
             let mut picked = rubber.base.clone();
             for (ri, &ti) in rows.iter().enumerate() {
                 for c in &session.tracks[ti].clips {
-                    if clip_rect(c, row_top(ri), &x_of).intersects(band) && !picked.contains(&c.id)
+                    if clip_rect(c, row_top(ri), row_h, &x_of).intersects(band) && !picked.contains(&c.id)
                     {
                         picked.push(c.id);
                     }
@@ -855,7 +933,7 @@ pub fn draw_arrange(
     for (ri, &ti) in rows.iter().enumerate() {
         let r = Rect::from_min_size(
             Pos2::new(lanes.left(), row_top(ri)),
-            Vec2::new(lanes.width(), ROW_H),
+            Vec2::new(lanes.width(), row_h),
         );
         let selected = cx.tracks.contains(&session.tracks[ti].id);
         lp.rect_filled(
@@ -885,12 +963,12 @@ pub fn draw_arrange(
     for (ri, &ti) in rows.iter().enumerate() {
         let t = &session.tracks[ti];
         let y0 = row_top(ri);
-        if y0 > lanes.bottom() || y0 + ROW_H < lanes.top() {
+        if y0 > lanes.bottom() || y0 + row_h < lanes.top() {
             continue;
         }
         let col = track_color(t.color);
         for c in &t.clips {
-            let r = clip_rect(c, y0, &x_of);
+            let r = clip_rect(c, y0, row_h, &x_of);
             if r.right() < lanes.left() || r.left() > lanes.right() {
                 continue;
             }
@@ -913,7 +991,7 @@ pub fn draw_arrange(
     if let Some(focus) = st.events.focus().filter(|f| !st.events.contains(f)) {
         for (ri, &ti) in rows.iter().enumerate() {
             if let Some(c) = session.tracks[ti].clips.iter().find(|c| c.id == focus) {
-                dashed_outline(&lp, clip_rect(c, row_top(ri), &x_of));
+                dashed_outline(&lp, clip_rect(c, row_top(ri), row_h, &x_of));
             }
         }
     }
@@ -941,7 +1019,7 @@ pub fn draw_arrange(
             let y0 = row_top(ri);
             let r = Rect::from_min_max(
                 Pos2::new(x_of(from), y0 + 2.0),
-                Pos2::new(x_of(cx.playhead).max(x_of(from) + 2.0), y0 + ROW_H - 2.0),
+                Pos2::new(x_of(cx.playhead).max(x_of(from) + 2.0), y0 + row_h - 2.0),
             );
             lp.rect_filled(
                 r,
@@ -966,7 +1044,7 @@ pub fn draw_arrange(
             let r = match row_at(p.y) {
                 Some(ri) => Rect::from_min_size(
                     Pos2::new(full.left(), row_top(ri)),
-                    Vec2::new(full.width(), ROW_H),
+                    Vec2::new(full.width(), row_h),
                 ),
                 None => below,
             };
@@ -1054,7 +1132,7 @@ pub fn draw_arrange(
     hp.rect_filled(heads, CornerRadius::ZERO, S1Colors::BG_PANEL);
     for (ri, &ti) in rows.iter().enumerate() {
         let y0 = row_top(ri);
-        let r = Rect::from_min_size(Pos2::new(heads.left(), y0), Vec2::new(TRACK_HEAD_W, ROW_H));
+        let r = Rect::from_min_size(Pos2::new(heads.left(), y0), Vec2::new(TRACK_HEAD_W, row_h));
         if r.bottom() < heads.top() || r.top() > heads.bottom() {
             continue;
         }
@@ -1097,6 +1175,35 @@ pub fn draw_arrange(
     })
     .response
     .on_hover_text("トラックを追加");
+    let all: Vec<(TrackId, String)> = session
+        .tracks
+        .iter()
+        .filter(|t| t.has_timeline())
+        .map(|t| (t.id, t.name.clone()))
+        .collect();
+    let list = egui::menu::menu_custom_button(
+        &mut cui,
+        egui::Button::new("").min_size(Vec2::new(20.0, 18.0)),
+        |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (id, name) in &all {
+                    let mut shown = !session.is_hidden(*id);
+                    if ui.checkbox(&mut shown, name).changed() {
+                        actions.push(UiAction::ToggleTrackHidden(*id));
+                    }
+                }
+            });
+        },
+    )
+    .response
+    .on_hover_text("トラックの表示");
+    for dy in [-4.0, 0.0, 4.0] {
+        let c = list.rect.center() + Vec2::new(0.0, dy);
+        cui.painter().line_segment(
+            [c - Vec2::new(5.0, 0.0), c + Vec2::new(5.0, 0.0)],
+            Stroke::new(1.5_f32, S1Colors::TEXT_SECONDARY),
+        );
+    }
     cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("スナップ", Cmd::Snap))
@@ -1149,7 +1256,7 @@ pub fn draw_arrange(
             .enumerate()
             .map(|(ri, &ti)| {
                 let t = &session.tracks[ti];
-                (t.id, t.kind, row_top(ri), row_top(ri) + ROW_H)
+                (t.id, t.kind, row_top(ri), row_top(ri) + row_h)
             })
             .collect(),
         scroll_beats: scroll,
@@ -1329,10 +1436,10 @@ pub(crate) fn dashed_outline(p: &Painter, r: Rect) {
     ));
 }
 
-fn clip_rect(c: &Clip, row_y: f32, x_of: &impl Fn(f64) -> f32) -> Rect {
+fn clip_rect(c: &Clip, row_y: f32, row_h: f32, x_of: &impl Fn(f64) -> f32) -> Rect {
     Rect::from_min_max(
         Pos2::new(x_of(c.start), row_y + 2.0),
-        Pos2::new(x_of(c.end()).max(x_of(c.start) + 4.0), row_y + ROW_H - 2.0),
+        Pos2::new(x_of(c.end()).max(x_of(c.start) + 4.0), row_y + row_h - 2.0),
     )
 }
 
@@ -1552,6 +1659,8 @@ fn draw_track_header(
         Sense::click(),
     );
     let tid = track.id;
+    let two_lines = r.height() >= TWO_LINE_H;
+    let name_y = if two_lines { 13.0 } else { r.height() / 2.0 };
     // Same as the console name label: double-click renames, right-click for name / color / delete
     if resp.double_clicked() {
         *renaming = Some(tid);
@@ -1571,6 +1680,10 @@ fn draw_track_header(
             ui.close_menu();
         }
         ui.separator();
+        if ui.button("非表示").clicked() {
+            actions.push(UiAction::HideTracks(tid));
+            ui.close_menu();
+        }
         if ui.button("トラックを削除").clicked() {
             actions.push(UiAction::DeleteTrack(tid));
             ui.close_menu();
@@ -1594,7 +1707,7 @@ fn draw_track_header(
         col,
     );
     p.text(
-        Pos2::new(r.left() + 16.0, r.top() + 13.0),
+        Pos2::new(r.left() + 16.0, r.top() + name_y),
         Align2::CENTER_CENTER,
         format!("{}", number),
         FontId::proportional(9.5),
@@ -1602,7 +1715,7 @@ fn draw_track_header(
     );
     if *renaming == Some(tid) {
         let name_rect = Rect::from_min_size(
-            Pos2::new(r.left() + 24.0, r.top() + 3.0),
+            Pos2::new(r.left() + 24.0, r.top() + name_y - 10.0),
             Vec2::new(r.width() - 32.0, 20.0),
         );
         let mut nui = ui.new_child(
@@ -1623,11 +1736,13 @@ fn draw_track_header(
             te.request_focus();
         }
     } else {
+        // On one line the name ends where Mute / Solo begin
+        let name_end = if two_lines { 6.0 } else { 52.0 };
         p.with_clip_rect(
-            Rect::from_min_max(r.min, Pos2::new(r.right() - 6.0, r.bottom())).intersect(clip),
+            Rect::from_min_max(r.min, Pos2::new(r.right() - name_end, r.bottom())).intersect(clip),
         )
         .text(
-            Pos2::new(r.left() + 28.0, r.top() + 13.0),
+            Pos2::new(r.left() + 28.0, r.top() + name_y),
             Align2::LEFT_CENTER,
             &track.name,
             FontId::proportional(11.5),
@@ -1635,10 +1750,17 @@ fn draw_track_header(
         );
     }
 
-    let btn_row = Rect::from_min_size(
-        Pos2::new(r.left() + 28.0, r.top() + 25.0),
-        Vec2::new(r.width() - 34.0, 18.0),
-    );
+    let btn_row = if two_lines {
+        Rect::from_min_size(
+            Pos2::new(r.left() + 28.0, r.top() + 25.0),
+            Vec2::new(r.width() - 34.0, 18.0),
+        )
+    } else {
+        Rect::from_min_size(
+            Pos2::new(r.right() - 49.0, r.center().y - 9.0),
+            Vec2::new(45.0, 18.0),
+        )
+    };
     let mut bui = ui.new_child(
         UiBuilder::new()
             .id_salt(("arr_head_btns", track.id))
@@ -1653,6 +1775,9 @@ fn draw_track_header(
     }
     if s1_toggle_button(&mut bui, "S", track.solo, S1Colors::SOLO_YELLOW, b).clicked() {
         track.solo = !track.solo;
+    }
+    if !two_lines {
+        return;
     }
     if s1_icon_button(&mut bui, S1Icon::Record, track.arm, S1Colors::ARM_RED, b).clicked() {
         track.arm = !track.arm;

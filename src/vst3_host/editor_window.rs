@@ -13,12 +13,12 @@ mod win {
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
         LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SWP_NOMOVE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_NCDESTROY, WNDCLASSEXW, WS_CAPTION,
+        SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CLOSE, WM_NCDESTROY, WNDCLASSEXW, WS_CAPTION,
         WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     };
 
     static REGISTER_ONCE: Once = Once::new();
-    const CLASS_NAME: &str = "LightningDAW_VST3_PluginWindow";
+    pub const PLUGIN_WINDOW_CLASS: &str = "LightningDAW_VST3_PluginWindow";
     pub const MIN_EDITOR_W: i32 = 240;
     pub const MIN_EDITOR_H: i32 = 160;
 
@@ -61,7 +61,7 @@ mod win {
 
     fn ensure_class_registered() {
         REGISTER_ONCE.call_once(|| unsafe {
-            let class_name = to_wide(CLASS_NAME);
+            let class_name = to_wide(PLUGIN_WINDOW_CLASS);
             let hinstance = GetModuleHandleW(std::ptr::null());
             let bg_brush: HBRUSH = CreateSolidBrush(0x0020_1B18);
             let wc = WNDCLASSEXW {
@@ -91,7 +91,7 @@ mod win {
     impl EditorWindow {
         pub fn create(title: &str, client_w: i32, client_h: i32) -> Result<Self, String> {
             ensure_class_registered();
-            let class_name = to_wide(CLASS_NAME);
+            let class_name = to_wide(PLUGIN_WINDOW_CLASS);
             let title_w = to_wide(title);
 
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -148,6 +148,15 @@ mod win {
 
         pub fn is_closed(&self) -> bool {
             self.closed_flag.load(Ordering::SeqCst)
+        }
+
+        /// Hides or shows the window without taking the focus (F12).
+        pub fn set_visible(&self, visible: bool) {
+            if self.hwnd != 0 && !self.destroyed {
+                unsafe {
+                    ShowWindow(self.hwnd as HWND, if visible { SW_SHOWNA } else { SW_HIDE });
+                }
+            }
         }
 
         pub fn destroy(&mut self) {
@@ -210,6 +219,7 @@ mod win {
             Err("Native VST3 editor window is currently supported on Windows".to_string())
         }
         pub fn bring_to_front(&self) {}
+        pub fn set_visible(&self, _visible: bool) {}
         pub fn is_closed(&self) -> bool {
             true
         }
@@ -221,3 +231,5 @@ mod win {
 }
 
 pub use win::{resize_editor_hwnd, EditorWindow};
+#[cfg(windows)]
+pub use win::PLUGIN_WINDOW_CLASS;

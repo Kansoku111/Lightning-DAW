@@ -7,11 +7,16 @@
 
 use std::sync::Mutex;
 
+#[cfg(windows)]
+use crate::vst3_host::editor_window::PLUGIN_WINDOW_CLASS;
+
 pub const VK_BACK: u16 = 0x08;
 pub const VK_TAB: u16 = 0x09;
 pub const VK_RETURN: u16 = 0x0D;
 pub const VK_CAPITAL: u16 = 0x14;
 pub const VK_ESCAPE: u16 = 0x1B;
+#[cfg(windows)]
+const VK_F12: u16 = 0x7B;
 /// The 英数 key of Japanese keyboards sits where Caps Lock is
 pub const VK_OEM_ATTN: u16 = 0xF0;
 
@@ -42,7 +47,8 @@ pub fn take() -> Vec<KeyPress> {
 }
 
 /// Window message hook (winit `with_msg_hook`): notes the keys pressed in the
-/// app's own windows (not in plugin editors) and lets every message through.
+/// app's own windows and lets every message through. In plugin editors only F12
+/// is taken, so the key that hides them also works from inside one.
 #[cfg(windows)]
 pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -60,7 +66,10 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
         return false;
     }
-    if !is_app_window(msg.hwnd) {
+    let class = root_class(msg.hwnd);
+    let ours = class == "Window Class";
+    let hide_key = msg.wParam as u16 == VK_F12 && class == PLUGIN_WINDOW_CLASS;
+    if !ours && !hide_key {
         return false;
     }
     // SAFETY: GetKeyState has no preconditions.
@@ -84,24 +93,29 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
 
 /// `LIGHTNING_DAW_UI_ONLY=script`: mouse input comes from a test script.
 #[cfg(windows)]
-fn scripted() -> bool {
+pub fn scripted() -> bool {
     static SCRIPTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SCRIPTED.get_or_init(|| {
         std::env::var("LIGHTNING_DAW_UI_ONLY").is_ok_and(|v| v.contains("script"))
     })
 }
 
-/// egui windows come from winit; plugin editors (and what they open) do not.
+#[cfg(not(windows))]
+pub fn scripted() -> bool {
+    false
+}
+
+/// Class of the top window: egui windows come from winit, plugin editors do not.
 #[cfg(windows)]
-fn is_app_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+fn root_class(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT};
-    let mut name = [0u16; 32];
+    let mut name = [0u16; 64];
     // SAFETY: the buffer length passed matches the buffer.
     let len = unsafe {
         let root = GetAncestor(hwnd, GA_ROOT);
         GetClassNameW(root, name.as_mut_ptr(), name.len() as i32)
     };
-    String::from_utf16_lossy(&name[..len.max(0) as usize]) == "Window Class"
+    String::from_utf16_lossy(&name[..len.max(0) as usize])
 }
 
 /// The key that types `c` on the current keyboard layout, and whether it needs Shift.
