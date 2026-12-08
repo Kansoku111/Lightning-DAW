@@ -1,20 +1,22 @@
 use crate::audio::bounce::{mix_events, save_new_audio};
 use crate::audio::media::is_audio_file;
-use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager};
+use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager, RetroEvent};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
 use crate::model::prefs::Prefs;
 use crate::model::range::extent;
 use crate::model::ripple::Origin;
 use crate::model::session::{
-    Clip, ClipContent, ClipId, InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute,
-    BEATS_PER_BAR,
+    AudioInputRoute, Clip, ClipContent, ClipId, InsertId, InsertSlot, Session, TrackId, TrackKind,
+    TrackOutputRoute, BEATS_PER_BAR,
 };
 use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::EditorState;
 use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
 use crate::ui::selection::Selection;
 use crate::ui::command::NavMode;
-use crate::audio::recorder::Recorder;
+use crate::audio::recorder::{retro_parts, Recorder};
+use crate::ui::qwerty::Qwerty;
+use crate::ui::record_panel::{draw_record_panel, free_space, ArmedTrack};
 use crate::ui::{EditArea, EditCmd, LowerView, Tool};
 use std::path::PathBuf;
 use crate::theme::{apply_studio_one_theme, S1Colors};
@@ -29,7 +31,7 @@ use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -100,6 +102,15 @@ pub struct LightningDawApp {
     play_origin: f64,
     prompt: Option<Prompt>,
     recorder: Option<Recorder>,
+    /// Notes played without recording, for Retrospective Record
+    retro: Vec<RetroEvent>,
+    /// The QWERTY keyboard while it is open
+    qwerty: Option<Qwerty>,
+    record_panel: bool,
+    /// Free disk space for recordings, and when it was last read
+    disk_free: Option<(Instant, Option<u64>)>,
+    /// Whether the window had the keyboard last frame
+    had_focus: bool,
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
     status_message: String,
@@ -204,6 +215,11 @@ impl LightningDawApp {
             play_origin: 0.0,
             prompt: None,
             recorder: None,
+            retro: Vec::new(),
+            qwerty: None,
+            record_panel: false,
+            disk_free: None,
+            had_focus: false,
             dragging_plugin: None,
             new_scan_path_input: String::new(),
             status_message: status,
@@ -1237,7 +1253,7 @@ impl LightningDawApp {
 
     fn toggle_record(&mut self) {
         if self.engine.transport_recording() {
-            self.engine.set_recording(false);
+            self.engine.end_recording();
             return;
         }
         if !self.engine.is_running() {
@@ -1270,9 +1286,111 @@ impl LightningDawApp {
         }
         let _ = self.engine.drain_recorded();
         self.play_origin = self.engine.transport_position();
-        self.recorder = Some(Recorder::new(self.play_origin));
-        self.engine.set_recording(true);
+        let playing = self.engine.transport_playing();
+        let plan = self.session.record_plan(self.play_origin, playing);
+        if !playing && (plan.start_at - self.play_origin).abs() > 1e-9 {
+            self.engine.transport_locate(plan.start_at);
+        }
+        let samples_per_beat = self.engine.actual_sample_rate as f64 * 60.0
+            / self.session.bpm.clamp(30.0, 300.0) as f64;
+        self.recorder = Some(Recorder::new(plan, samples_per_beat));
+        self.engine.arm_recording(plan.count_in, plan.loops.is_some());
         self.engine.transport_play();
+    }
+
+    /// Recall Retrospective Recording: what was just played becomes a part.
+    fn recall_retrospective(&mut self) {
+        if self.recorder.is_some() {
+            return;
+        }
+        let parts = retro_parts(&self.retro, self.engine.transport_position(), self.session.bpm);
+        if parts.is_empty() {
+            self.status_message = "取り出せる演奏がありません".to_string();
+            return;
+        }
+        self.retro.clear();
+        let keep = self.session.record.takes_to_layers;
+        for part in parts {
+            let Some(name) = self.session.find_track(part.track).map(|t| t.name.clone()) else {
+                continue;
+            };
+            let mut clip = Clip::new(0, name, ClipContent::Midi { notes: part.notes });
+            (clip.start, clip.length) = (part.start, part.length);
+            self.session.add_takes(part.track, vec![clip], keep);
+        }
+        self.history_dirty = true;
+        self.engine.sync_session(&self.session);
+    }
+
+    fn send_midi(&self, events: Vec<MidiEvent>) {
+        for ev in events {
+            let _ = self.engine.midi_tx.try_send(ev);
+        }
+    }
+
+    fn set_qwerty(&mut self, on: bool) {
+        if on {
+            self.qwerty.get_or_insert_with(Qwerty::default);
+        } else if let Some(mut keyboard) = self.qwerty.take() {
+            self.send_midi(keyboard.release_all());
+        }
+    }
+
+    fn all_notes_off(&mut self) {
+        if let Some(keyboard) = &mut self.qwerty {
+            let released = keyboard.release_all();
+            self.send_midi(released);
+        }
+        self.engine.all_notes_off();
+    }
+
+    /// Record panel and QWERTY keyboard windows.
+    fn draw_recording_windows(&mut self, ctx: &egui::Context) {
+        let mut open = self.qwerty.is_some();
+        if let Some(keyboard) = &mut self.qwerty {
+            let played = keyboard.draw(ctx, &mut open);
+            self.send_midi(played);
+            if !open {
+                self.set_qwerty(false);
+            }
+        }
+        if !self.record_panel {
+            return;
+        }
+        let [left, right] = self.engine.input_peaks();
+        let armed: Vec<ArmedTrack> = self
+            .session
+            .tracks
+            .iter()
+            .filter(|t| t.arm && t.has_timeline())
+            .map(|t| ArmedTrack {
+                name: t.name.clone(),
+                level: (t.kind == TrackKind::Audio).then_some(match t.input {
+                    AudioInputRoute::None => 0.0,
+                    AudioInputRoute::Mono(ch) => [left, right][ch % 2],
+                    AudioInputRoute::StereoPair(_) => left.max(right),
+                }),
+            })
+            .collect();
+        // Asking the disk every frame is wasteful
+        let free = match self.disk_free {
+            Some((at, free)) if at.elapsed() < Duration::from_secs(2) => free,
+            _ => {
+                let free = free_space(&self.recordings_dir());
+                self.disk_free = Some((Instant::now(), free));
+                free
+            }
+        };
+        // 32-bit float stereo for every armed audio track
+        let tracks = armed.iter().filter(|a| a.level.is_some()).count().max(1) as u64;
+        let per_sec = self.engine.actual_sample_rate.max(1) as u64 * 8 * tracks;
+        draw_record_panel(
+            ctx,
+            &mut self.record_panel,
+            &mut self.session.record,
+            &armed,
+            free.map(|bytes| bytes / per_sec),
+        );
     }
 
     /// Recordings go next to the song file, or to Documents when the song is unsaved.
@@ -1318,8 +1436,9 @@ impl LightningDawApp {
         let bpm = self.session.bpm.max(1.0) as f64;
         let sr = self.engine.actual_sample_rate.max(1);
         let dir = self.recordings_dir();
-        let mut made = 0;
         let mut errors = Vec::new();
+        // Per track, in the order played: loop recording gives several takes
+        let mut takes: BTreeMap<TrackId, Vec<Clip>> = BTreeMap::new();
         for take in audio {
             let Some(name) = self.session.find_track(take.track).map(|t| t.name.clone()) else {
                 continue;
@@ -1345,39 +1464,28 @@ impl LightningDawApp {
                 path.clone(),
                 crate::audio::media::AudioData::from_channels(sr, take.left, take.right),
             );
-            let clip_id = self.session.alloc_clip_id();
-            if let Some(tr) = self.session.find_track_mut(take.track) {
-                tr.clips.push(Clip {
-                    id: clip_id,
-                    name: format!("{} {}", name, n),
-                    start: take.start,
-                    length: frames as f64 / sr as f64 * bpm / 60.0,
-                    muted: false,
-                    shared: None,
-                    content: ClipContent::Audio {
-                        path,
-                        offset_sec: 0.0,
-                    },
-                    quantized_by: 0.0,
-                });
-                made += 1;
-            }
+            let content = ClipContent::Audio {
+                path,
+                offset_sec: 0.0,
+            };
+            let mut clip = Clip::new(0, format!("{} {}", name, n), content);
+            clip.start = take.start;
+            clip.length = frames as f64 / sr as f64 * bpm / 60.0;
+            takes.entry(take.track).or_default().push(clip);
         }
         for part in parts {
-            let clip_id = self.session.alloc_clip_id();
-            if let Some(tr) = self.session.find_track_mut(part.track) {
-                tr.clips.push(Clip {
-                    id: clip_id,
-                    name: tr.name.clone(),
-                    start: part.start,
-                    length: part.length,
-                    muted: false,
-                    shared: None,
-                    content: ClipContent::Midi { notes: part.notes },
-                    quantized_by: 0.0,
-                });
-                made += 1;
-            }
+            let Some(name) = self.session.find_track(part.track).map(|t| t.name.clone()) else {
+                continue;
+            };
+            let mut clip = Clip::new(0, name, ClipContent::Midi { notes: part.notes });
+            (clip.start, clip.length) = (part.start, part.length);
+            takes.entry(part.track).or_default().push(clip);
+        }
+        let keep = self.session.record.takes_to_layers;
+        let mut made = 0;
+        for (track, clips) in takes {
+            made += clips.len();
+            self.session.add_takes(track, clips, keep);
         }
         self.history_dirty = true;
         self.engine.sync_session(&self.session);
@@ -1658,7 +1766,7 @@ impl LightningDawApp {
                 }
                 UiAction::ToggleAudioEngine => {
                     if self.engine.is_running() {
-                        self.engine.set_recording(false);
+                        self.engine.end_recording();
                         self.engine.stop();
                         self.test_note_off_at = None;
                         self.status_message = "Audio Engine 停止".to_string();
@@ -1676,7 +1784,7 @@ impl LightningDawApp {
                 }
                 UiAction::ApplyAudioMidiSettings => {
                     // The restarted stream cannot continue a take
-                    self.engine.set_recording(false);
+                    self.engine.end_recording();
                     let prev_sr = self.engine.actual_sample_rate;
                     self.devices = AudioEngine::list_devices();
                     self.midi_ports = MidiManager::list_input_ports();
@@ -2027,7 +2135,7 @@ impl eframe::App for LightningDawApp {
                         dragging_plugin: &mut self.dragging_plugin,
                         file_hover,
                         allow_drop,
-                        recording_from: self.recorder.as_ref().map(|r| r.start),
+                        recording_from: self.recorder.as_ref().map(|r| r.shown_from()),
                         open_editor_ids: &open_editor_ids,
                     },
                     &mut actions,
@@ -2077,6 +2185,7 @@ impl eframe::App for LightningDawApp {
         if let Some(pick) = draw_finder(ctx, &mut self.finder, &self.session) {
             self.picked(pick, &mut actions);
         }
+        self.draw_recording_windows(ctx);
 
         // Floating drag-and-drop ghost pill
         let ghost = self
@@ -2152,6 +2261,17 @@ impl eframe::App for LightningDawApp {
         self.follow_selection_arm();
         self.follow_selection_loop();
         self.poll_recording();
+        self.retro.extend(self.engine.drain_retro());
+        let old = self.retro.len().saturating_sub(4096);
+        self.retro.drain(..old);
+        // Keys released while another window has the keyboard never arrive
+        let focused = ctx.input(|i| i.focused);
+        if std::mem::replace(&mut self.had_focus, focused) && !focused {
+            if let Some(keyboard) = &mut self.qwerty {
+                let released = keyboard.release_all();
+                self.send_midi(released);
+            }
+        }
         let editor_shown = self.editor_shown() && self.editor.clip.is_some();
         self.editor.release_previews(&self.engine, editor_shown);
         // Media keys reach us without an egui event

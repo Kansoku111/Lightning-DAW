@@ -170,6 +170,7 @@ impl Session {
                         }
                     }
                 }
+                self.shift_layers(track, start, end, false);
             }
         }
         if song_wide {
@@ -206,6 +207,7 @@ impl Session {
                         }
                     }
                 }
+                self.shift_layers(track, start, end, true);
             }
         }
         if song_wide {

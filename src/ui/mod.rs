@@ -8,6 +8,8 @@ pub mod inspector;
 pub mod keys;
 pub mod piano_roll;
 pub mod prompt;
+pub mod qwerty;
+pub mod record_panel;
 pub mod selection;
 pub mod settings_modal;
 pub mod top_bar;

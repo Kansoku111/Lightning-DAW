@@ -18,7 +18,19 @@ impl LightningDawApp {
     /// Returns true when there was one.
     pub(super) fn handle_keys(&mut self, typing: bool, actions: &mut Vec<UiAction>) -> bool {
         let mut ran = false;
-        for press in keys::take().into_iter().filter(|p| p.down) {
+        for press in keys::take() {
+            // The QWERTY keyboard takes its keys before the shortcuts; releases
+            // always reach it so no note hangs
+            if let Some(keyboard) = self.qwerty.as_mut().filter(|_| !typing || !press.down) {
+                if let Some(events) = keyboard.key(&press) {
+                    self.send_midi(events);
+                    ran = true;
+                    continue;
+                }
+            }
+            if !press.down {
+                continue;
+            }
             let Some(cmd) = command::lookup(&press) else {
                 continue;
             };
@@ -137,6 +149,25 @@ impl LightningDawApp {
             Cmd::Play => self.play(),
             Cmd::Stop => self.stop(),
             Cmd::Record => actions.push(UiAction::ToggleRecord),
+            Cmd::RetrospectiveRecord => self.recall_retrospective(),
+            Cmd::Autopunch => {
+                self.session.record.autopunch = !self.session.record.autopunch;
+                self.report_toggle("オートパンチ", self.session.record.autopunch);
+            }
+            Cmd::Preroll => {
+                self.session.record.preroll = !self.session.record.preroll;
+                self.report_toggle("プリロール", self.session.record.preroll);
+            }
+            Cmd::Precount => {
+                self.session.record.precount = !self.session.record.precount;
+                self.report_toggle("プリカウント", self.session.record.precount);
+            }
+            Cmd::RecordPanel => self.record_panel = !self.record_panel,
+            Cmd::AllNotesOff => self.all_notes_off(),
+            Cmd::QwertyKeyboard => self.set_qwerty(self.qwerty.is_none()),
+            Cmd::NextLayer => self.step_layers(true),
+            Cmd::PreviousLayer => self.step_layers(false),
+            Cmd::CopyToTrack => self.copy_layer_range(),
             Cmd::Rewind | Cmd::RewindBar => {
                 self.engine.transport_locate((pos - BEATS_PER_BAR).max(0.0))
             }
@@ -550,6 +581,43 @@ impl LightningDawApp {
             PromptKind::DeleteTime | PromptKind::InsertSilence => {
                 self.edit_typed_time(kind, text);
             }
+        }
+    }
+
+    /// Replace Event With Next / Previous Layer, for the selected events (or
+    /// what is inside the ranges).
+    fn step_layers(&mut self, forward: bool) {
+        let ids = if self.arrange.ranges.is_empty() {
+            self.arrange.events.items().to_vec()
+        } else {
+            self.session.split_ranges(&self.arrange.ranges)
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut now = Vec::new();
+        let mut stepped = false;
+        for id in ids {
+            match self.session.step_layer(id, forward) {
+                Some(made) => {
+                    stepped = true;
+                    now.extend(made);
+                }
+                None => now.push(id),
+            }
+        }
+        if !stepped {
+            self.status_message = "差し替えられるテイクがありません".to_string();
+        }
+        if self.arrange.ranges.is_empty() {
+            self.arrange.events.set_all(now);
+        }
+    }
+
+    /// Copy Ranges to Track: the stretch selected on a layer.
+    fn copy_layer_range(&mut self) {
+        if let Some(r) = self.arrange.layer_range {
+            self.session.take_from_layer(r.track, r.layer, r.start, r.end);
         }
     }
 

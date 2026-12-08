@@ -1,6 +1,7 @@
 use crate::model::markers::Marker;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::quantize::Quantize;
+use crate::model::takes::{Layer, RecordSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -226,6 +227,9 @@ pub struct Track {
     pub sends: Vec<SendSlot>,
     #[serde(default)]
     pub clips: Vec<Clip>,
+    /// Takes kept under the track; they do not play
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
 }
 
 impl Track {
@@ -290,6 +294,7 @@ impl Track {
             inserts: Vec::new(),
             sends: Vec::new(),
             clips: Vec::new(),
+            layers: Vec::new(),
         }
     }
 }
@@ -364,6 +369,9 @@ pub struct Session {
     /// Ripple Edit mode (a setting, not part of undo)
     #[serde(default)]
     pub ripple_edit: bool,
+    /// Precount, preroll, autopunch (settings, not part of undo)
+    #[serde(default)]
+    pub record: RecordSettings,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -396,6 +404,7 @@ impl Session {
             hidden_tracks: Vec::new(),
             quantize: Quantize::default(),
             ripple_edit: false,
+            record: RecordSettings::default(),
             file_path: None,
         }
     }
@@ -444,7 +453,8 @@ impl Session {
         let max_existing = self
             .tracks
             .iter()
-            .flat_map(|t| t.clips.iter().map(|c| c.id))
+            .flat_map(|t| t.clips.iter().chain(t.layers.iter().flat_map(|l| &l.clips)))
+            .map(|c| c.id)
             .max()
             .unwrap_or(0);
         let id = self.next_clip_id.max(max_existing + 1);
@@ -504,12 +514,14 @@ impl Session {
         let differs = self.hidden_tracks != from.hidden_tracks
             || self.quantize != from.quantize
             || self.ripple_edit != from.ripple_edit
+            || self.record != from.record
             || self.return_on_stop != from.return_on_stop
             || self.loop_follows_selection != from.loop_follows_selection;
         if differs {
             self.hidden_tracks = from.hidden_tracks.clone();
             self.quantize = from.quantize.clone();
             self.ripple_edit = from.ripple_edit;
+            self.record = from.record;
             self.return_on_stop = from.return_on_stop;
             self.loop_follows_selection = from.loop_follows_selection;
         }

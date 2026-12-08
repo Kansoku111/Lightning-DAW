@@ -103,6 +103,7 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
     let transport = matches!(
         cmd,
         TogglePlay | Play | Stop | Record | Loop | Click | Rewind | Forward | ReturnToZero
+            | Autopunch | Preroll | Precount | AllNotesOff | QwertyKeyboard
     );
     match place {
         Place::Editor => {

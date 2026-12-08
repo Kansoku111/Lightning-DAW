@@ -191,6 +191,8 @@ pub fn draw_top_bar(
                 for (text, cmd) in [
                     ("エディタを別ウィンドウに", Cmd::DetachedEditor),
                     ("コンソールを別ウィンドウに", Cmd::DetachedConsole),
+                    ("録音パネル", Cmd::RecordPanel),
+                    ("QWERTY キーボード", Cmd::QwertyKeyboard),
                     ("全画面表示", Cmd::Fullscreen),
                     ("コマンドを探す…", Cmd::FindCommand),
                     ("ショートカット一覧", Cmd::Shortcuts),

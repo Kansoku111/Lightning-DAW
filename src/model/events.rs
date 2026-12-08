@@ -10,7 +10,11 @@ impl Session {
     /// use each.
     pub fn pool(&self) -> Vec<(PathBuf, usize)> {
         let mut files: Vec<(PathBuf, usize)> = Vec::new();
-        for c in self.tracks.iter().flat_map(|t| &t.clips) {
+        let all = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().chain(t.layers.iter().flat_map(|l| &l.clips)));
+        for c in all {
             if let ClipContent::Audio { path, .. } = &c.content {
                 match files.iter_mut().find(|f| f.0 == *path) {
                     Some(f) => f.1 += 1,

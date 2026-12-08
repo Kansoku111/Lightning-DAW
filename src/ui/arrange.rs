@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 use crate::model::range::TimeRange;
 use crate::model::ripple::Origin;
+use crate::model::takes::{pieces, same_material};
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
@@ -64,6 +65,25 @@ pub struct ArrangeState {
     loop_drag: Option<LoopDrag>,
     scrubbing: bool,
     geom: Option<Geometry>,
+    /// Tracks that show their layers
+    open_layers: HashSet<TrackId>,
+    /// The stretch selected on a layer (Copy Ranges to Track takes it)
+    pub layer_range: Option<LayerRange>,
+    /// Being dragged out: (track, layer, where it started)
+    layer_drag: Option<(TrackId, u32, f64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LayerRange {
+    pub track: TrackId,
+    pub layer: u32,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Height of one layer under a track.
+fn layer_height(row_h: f32) -> f32 {
+    (row_h * 0.6).clamp(22.0, 90.0)
 }
 
 /// Dragging the selected events with the mouse.
@@ -358,6 +378,8 @@ struct Geometry {
     lanes: Rect,
     heads_left: f32,
     rows: Vec<(TrackId, TrackKind, f32, f32)>,
+    /// Layers shown under each of those rows
+    layers: Vec<usize>,
     scroll_beats: f64,
     px_per_beat: f32,
 }
@@ -392,6 +414,9 @@ impl Default for ArrangeState {
             loop_drag: None,
             scrubbing: false,
             geom: None,
+            open_layers: HashSet::new(),
+            layer_range: None,
+            layer_drag: None,
         }
     }
 }
@@ -463,6 +488,10 @@ impl ArrangeState {
     /// Esc: undoes a running drag. Returns false when there was none.
     pub fn cancel_drag(&mut self, session: &mut Session) -> bool {
         self.erasing.clear();
+        if self.layer_drag.take().is_some() {
+            self.layer_range = None;
+            return true;
+        }
         if let Some(range) = self.range_drag.take() {
             self.ranges = range.base;
             return true;
@@ -515,7 +544,8 @@ impl ArrangeState {
         if let (Some(&first), Some(&last)) = (wanted.first(), wanted.last()) {
             z.row_h = (g.lanes.height() / (last - first + 1) as f32)
                 .clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
-            z.scroll_y = first as f32 * z.row_h;
+            let layers: usize = g.layers[..first].iter().sum();
+            z.scroll_y = first as f32 * z.row_h + layers as f32 * layer_height(z.row_h);
         }
         Some(z)
     }
@@ -637,10 +667,27 @@ pub fn draw_arrange(
         }
     }
     let row_h = st.row_h;
-    let content_h = rows.len() as f32 * row_h;
+    let layer_h = layer_height(row_h);
+    // Layers shown under each row, and where each row starts (the last entry: the end)
+    let shown: Vec<usize> = rows
+        .iter()
+        .map(|&ti| {
+            let t = &session.tracks[ti];
+            if st.open_layers.contains(&t.id) {
+                t.layers.len()
+            } else {
+                0
+            }
+        })
+        .collect();
+    let mut offs = vec![0.0_f32];
+    for &n in &shown {
+        offs.push(offs[offs.len() - 1] + row_h + n as f32 * layer_h);
+    }
+    let content_h = offs[rows.len()];
     if let Some(id) = st.reveal_track.take() {
         if let Some(ri) = rows.iter().position(|&ti| session.tracks[ti].id == id) {
-            let top = ri as f32 * row_h;
+            let top = offs[ri];
             let lowest = top + row_h - lanes.height();
             st.scroll_y = st.scroll_y.max(lowest).min(top);
         }
@@ -676,13 +723,14 @@ pub fn draw_arrange(
         }
     };
     let scroll_y = st.scroll_y;
-    let row_top = |ri: usize| lanes.top() - scroll_y + ri as f32 * row_h;
+    let row_top = |ri: usize| lanes.top() - scroll_y + offs[ri];
+    // The track a height belongs to, its layers included
     let row_at = |y: f32| -> Option<usize> {
         if y < lanes.top() {
             return None;
         }
-        let ri = ((y - lanes.top() + scroll_y) / row_h).floor() as usize;
-        (ri < rows.len()).then_some(ri)
+        let at = y - lanes.top() + scroll_y;
+        offs.windows(2).position(|w| at >= w[0] && at < w[1])
     };
 
     // Deleted events leave the selection
@@ -697,6 +745,16 @@ pub fn draw_arrange(
     if !st.events.is_empty() && st.range_drag.is_none() {
         st.ranges.clear();
     }
+    // One selection at a time; a closed or removed layer loses its range
+    if !st.events.is_empty() || !st.ranges.is_empty() {
+        st.layer_range = None;
+    }
+    st.layer_range = st.layer_range.filter(|r| {
+        st.open_layers.contains(&r.track)
+            && session
+                .find_track(r.track)
+                .is_some_and(|t| t.layers.iter().any(|l| l.id == r.layer))
+    });
     st.ranges
         .retain(|r| rows.iter().any(|&ti| session.tracks[ti].id == r.track));
     let adding = modifiers.command || modifiers.shift;
@@ -967,7 +1025,8 @@ pub fn draw_arrange(
     if !arrow {
         let resp = ui.interact(lanes, Id::new("arr_tool"), Sense::click_and_drag());
         let spot = |p: Pos2, session: &Session| {
-            let ri = row_at(p.y)?;
+            // Layers have their own handling
+            let ri = row_at(p.y).filter(|&ri| p.y < row_top(ri) + row_h)?;
             let t = &session.tracks[rows[ri]];
             let beat = beat_at(p.x);
             let event = t
@@ -1060,6 +1119,94 @@ pub fn draw_arrange(
     }
     if !st.erasing.is_empty() && !ui.input(|i| i.pointer.primary_down()) {
         actions.push(UiAction::DeleteEvents(std::mem::take(&mut st.erasing)));
+    }
+
+    // ---------- Interaction: layers ----------
+    let mut from_layer = None;
+    let mut delete_layer = None;
+    for (ri, &ti) in rows.iter().enumerate() {
+        let t = &session.tracks[ti];
+        let tid = t.id;
+        for (k, layer) in t.layers.iter().enumerate().take(shown[ri]) {
+            let top = row_top(ri) + row_h + k as f32 * layer_h;
+            let r = Rect::from_min_size(
+                Pos2::new(lanes.left(), top),
+                Vec2::new(lanes.width(), layer_h),
+            )
+            .intersect(lanes);
+            if r.height() <= 0.0 {
+                continue;
+            }
+            let lid = layer.id;
+            let resp = ui.interact(r, Id::new(("arr_layer", tid, lid)), Sense::click_and_drag());
+            let at = resp.interact_pointer_pos().map_or(0.0, |p| beat_at(p.x));
+            let under = layer
+                .clips
+                .iter()
+                .find(|c| c.start <= at && at < c.end())
+                .map(|c| (c.start, c.end()));
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                let origin = press_origin.unwrap_or(r.center());
+                st.events.clear();
+                st.ranges.clear();
+                st.layer_range = None;
+                st.layer_drag = Some((tid, lid, on_grid(beat_at(origin.x)).max(0.0)));
+                actions.push(UiAction::SelectTrack(tid));
+            }
+            if resp.double_clicked() {
+                // The take under the pointer goes onto the track
+                from_layer = under.map(|(start, end)| (tid, lid, start, end));
+            } else if resp.clicked() {
+                st.layer_range = None;
+                actions.push(UiAction::SelectTrack(tid));
+            }
+            if resp.secondary_clicked() {
+                let inside = st.layer_range.is_some_and(|g| {
+                    g.track == tid && g.layer == lid && g.start <= at && at < g.end
+                });
+                if !inside {
+                    st.events.clear();
+                    st.ranges.clear();
+                    st.layer_range = under.map(|(start, end)| LayerRange {
+                        track: tid,
+                        layer: lid,
+                        start,
+                        end,
+                    });
+                }
+            }
+            let picked = st.layer_range.filter(|g| g.track == tid && g.layer == lid);
+            resp.context_menu(|ui| {
+                let copy = egui::Button::new(command::label("トラックにコピー", Cmd::CopyToTrack));
+                if ui.add_enabled(picked.is_some(), copy).clicked() {
+                    actions.push(UiAction::Cmd(Cmd::CopyToTrack));
+                    ui.close_menu();
+                }
+                if ui.button("レイヤーを削除").clicked() {
+                    delete_layer = Some((tid, lid));
+                    ui.close_menu();
+                }
+            });
+        }
+    }
+    if let Some((track, layer, start, end)) = from_layer {
+        session.take_from_layer(track, layer, start, end);
+    }
+    if let Some((track, layer)) = delete_layer {
+        session.delete_layer(track, layer);
+    }
+    if let Some((track, layer, anchor)) = st.layer_drag {
+        if !ui.input(|i| i.pointer.primary_down()) {
+            st.layer_drag = None;
+        } else if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let beat = on_grid(beat_at(p.x)).max(0.0);
+            st.layer_range = (beat != anchor).then_some(LayerRange {
+                track,
+                layer,
+                start: anchor.min(beat),
+                end: anchor.max(beat),
+            });
+        }
     }
 
     if st.drag.as_ref().is_some_and(|d| d.mode != DragMode::Move) {
@@ -1281,6 +1428,55 @@ pub fn draw_arrange(
         }
     }
 
+    // Layers: the takes, those now on the track outlined
+    for (ri, &ti) in rows.iter().enumerate() {
+        let t = &session.tracks[ti];
+        let col = mix_color(track_color(t.color), S1Colors::BG_DEEP, 0.45);
+        for (k, layer) in t.layers.iter().enumerate().take(shown[ri]) {
+            let top = row_top(ri) + row_h + k as f32 * layer_h;
+            if top > lanes.bottom() || top + layer_h < lanes.top() {
+                continue;
+            }
+            let lane = Rect::from_min_size(
+                Pos2::new(lanes.left(), top),
+                Vec2::new(lanes.width(), layer_h),
+            );
+            lp.rect_filled(
+                lane.shrink2(Vec2::new(0.0, 0.5)),
+                CornerRadius::ZERO,
+                Color32::from_rgb(25, 27, 32),
+            );
+            for c in &layer.clips {
+                let r = clip_rect(c, top, layer_h, &x_of);
+                if r.right() < lanes.left() || r.left() > lanes.right() {
+                    continue;
+                }
+                paint_clip(&lp, r, lanes, c, col, false, cx.pool, session.bpm, &x_of, &beat_at);
+            }
+            for c in &t.clips {
+                let there = pieces(&layer.clips, session.bpm, c.start, c.end());
+                let here = pieces(std::slice::from_ref(c), session.bpm, c.start, c.end());
+                if same_material(&there, &here) {
+                    lp.rect_stroke(
+                        clip_rect(c, top, layer_h, &x_of),
+                        CornerRadius::same(2),
+                        Stroke::new(1.5_f32, S1Colors::ACCENT_BLUE),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            let range = st
+                .layer_range
+                .filter(|g| g.track == t.id && g.layer == layer.id);
+            if let Some(g) = range {
+                paint_range(
+                    &lp,
+                    Rect::from_x_y_ranges(x_of(g.start)..=x_of(g.end), lane.y_range()),
+                );
+            }
+        }
+    }
+
     // Keyboard focus moved off the selection (Ctrl + arrows): dashed outline
     if let Some(focus) = st.events.focus().filter(|f| !st.events.contains(f)) {
         for (ri, &ti) in rows.iter().enumerate() {
@@ -1311,13 +1507,7 @@ pub fn draw_arrange(
                 Pos2::new(x_of(r.start), row_top(ri)),
                 Pos2::new(x_of(r.end), row_top(ri) + row_h),
             );
-            lp.rect_filled(
-                area,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(200, 215, 235, 55),
-            );
-            lp.vline(area.left(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
-            lp.vline(area.right(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
+            paint_range(&lp, area);
         }
     }
     // What the eraser is about to remove
@@ -1339,7 +1529,7 @@ pub fn draw_arrange(
     }
 
     // Recording in progress on armed tracks
-    if let Some(from) = cx.recording_from {
+    if let Some(from) = cx.recording_from.filter(|from| cx.playhead >= *from) {
         for (ri, &ti) in rows.iter().enumerate() {
             if !session.tracks[ti].arm {
                 continue;
@@ -1405,17 +1595,30 @@ pub fn draw_arrange(
         x_of(session.loop_start)..=x_of(session.loop_end),
         band.y_range(),
     );
+    // With autopunch the range is where recording happens: red
+    let punch = session.record.autopunch;
     if session.loop_enabled {
         rp.rect_filled(
             lr.shrink2(Vec2::new(0.0, 1.0)),
             CornerRadius::same(1),
-            S1Colors::ACCENT_BLUE,
+            if punch {
+                S1Colors::ARM_RED
+            } else {
+                S1Colors::ACCENT_BLUE
+            },
         );
     } else {
         rp.rect_stroke(
             lr.shrink2(Vec2::new(0.0, 1.5)),
             CornerRadius::same(1),
-            Stroke::new(1.0_f32, S1Colors::TEXT_MUTED),
+            Stroke::new(
+                1.0_f32,
+                if punch {
+                    S1Colors::ARM_RED
+                } else {
+                    S1Colors::TEXT_MUTED
+                },
+            ),
             StrokeKind::Inside,
         );
     }
@@ -1461,8 +1664,28 @@ pub fn draw_arrange(
     for (ri, &ti) in rows.iter().enumerate() {
         let y0 = row_top(ri);
         let r = Rect::from_min_size(Pos2::new(heads.left(), y0), Vec2::new(TRACK_HEAD_W, row_h));
-        if r.bottom() < heads.top() || r.top() > heads.bottom() {
+        let all = r.with_max_y(row_top(ri + 1));
+        if all.bottom() < heads.top() || all.top() > heads.bottom() {
             continue;
+        }
+        for (k, layer) in session.tracks[ti].layers.iter().enumerate().take(shown[ri]) {
+            let top = y0 + row_h + k as f32 * layer_h;
+            let lane = Rect::from_min_size(
+                Pos2::new(heads.left(), top),
+                Vec2::new(TRACK_HEAD_W, layer_h),
+            );
+            hp.rect_filled(
+                lane.shrink2(Vec2::new(0.0, 0.5)),
+                CornerRadius::ZERO,
+                S1Colors::BG_DEEP,
+            );
+            hp.text(
+                Pos2::new(lane.left() + 28.0, lane.center().y),
+                Align2::LEFT_CENTER,
+                &layer.name,
+                FontId::proportional(10.5),
+                S1Colors::TEXT_SECONDARY,
+            );
         }
         let track = &mut session.tracks[ti];
         let track_selected = cx.tracks.contains(&track.id);
@@ -1475,6 +1698,7 @@ pub fn draw_arrange(
             track,
             track_selected,
             &mut st.renaming,
+            &mut st.open_layers,
             cx.open_editor_ids,
             actions,
         );
@@ -1591,9 +1815,10 @@ pub fn draw_arrange(
             .enumerate()
             .map(|(ri, &ti)| {
                 let t = &session.tracks[ti];
-                (t.id, t.kind, row_top(ri), row_top(ri) + row_h)
+                (t.id, t.kind, row_top(ri), row_top(ri + 1))
             })
             .collect(),
+        layers: shown.clone(),
         scroll_beats: scroll,
         px_per_beat: ppb,
     });
@@ -1853,6 +2078,17 @@ pub(crate) fn paint_ruler_numbers(
     }
 }
 
+/// A range selection.
+fn paint_range(p: &Painter, area: Rect) {
+    p.rect_filled(
+        area,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(200, 215, 235, 55),
+    );
+    p.vline(area.left(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
+    p.vline(area.right(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
+}
+
 /// Studio One's mark on shared parts.
 fn paint_ghost(p: &Painter, c: Pos2, ink: Color32, back: Color32) {
     p.circle_filled(c - Vec2::new(0.0, 0.5), 3.5, ink);
@@ -2004,6 +2240,7 @@ fn draw_track_header(
     track: &mut crate::model::session::Track,
     selected: bool,
     renaming: &mut Option<TrackId>,
+    open_layers: &mut HashSet<TrackId>,
     open_editor_ids: &HashSet<InsertId>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -2034,6 +2271,18 @@ fn draw_track_header(
             ui.close_menu();
         }
         ui.separator();
+        if !track.layers.is_empty() {
+            let open = open_layers.contains(&tid);
+            let text = if open { "レイヤーを隠す" } else { "レイヤーを表示" };
+            if ui.button(text).clicked() {
+                if open {
+                    open_layers.remove(&tid);
+                } else {
+                    open_layers.insert(tid);
+                }
+                ui.close_menu();
+            }
+        }
         if ui.button("非表示").clicked() {
             actions.push(UiAction::HideTracks(tid));
             ui.close_menu();
@@ -2067,6 +2316,36 @@ fn draw_track_header(
         FontId::proportional(9.5),
         S1Colors::TEXT_MUTED,
     );
+    // Under the number: opens the layers of a track that has takes
+    if two_lines && !track.layers.is_empty() {
+        let at = Pos2::new(r.left() + 16.0, r.top() + 34.0);
+        let hit = Rect::from_center_size(at, Vec2::splat(16.0));
+        let toggle = ui
+            .interact(hit.intersect(clip), Id::new(("arr_layers", tid)), Sense::click())
+            .on_hover_text("レイヤー");
+        let open = open_layers.contains(&tid);
+        let tri = |a: f32, b: f32| at + Vec2::new(a, b);
+        p.add(Shape::convex_polygon(
+            if open {
+                vec![tri(-4.0, -2.0), tri(4.0, -2.0), tri(0.0, 3.0)]
+            } else {
+                vec![tri(-2.0, -4.0), tri(3.0, 0.0), tri(-2.0, 4.0)]
+            },
+            if toggle.hovered() {
+                S1Colors::TEXT_PRIMARY
+            } else {
+                S1Colors::TEXT_SECONDARY
+            },
+            Stroke::NONE,
+        ));
+        if toggle.clicked() {
+            if open {
+                open_layers.remove(&tid);
+            } else {
+                open_layers.insert(tid);
+            }
+        }
+    }
     if *renaming == Some(tid) {
         let name_rect = Rect::from_min_size(
             Pos2::new(r.left() + 24.0, r.top() + name_y - 10.0),

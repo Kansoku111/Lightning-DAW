@@ -1,23 +1,28 @@
-use crate::audio::RecMsg;
+use crate::audio::{RecMsg, RetroEvent};
 use crate::model::session::{MidiNote, TrackId, BEATS_PER_BAR};
+use crate::model::takes::RecordPlan;
 use crate::vst3_host::MidiEvent;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-/// Collects what the engine captured during one record pass.
+/// A note struck this much before punch-in still counts, as played on it
+const EARLY_NOTE: f64 = 0.125;
+/// A last loop round shorter than this (beats) is only the player stopping
+const SHORTEST_TAKE: f64 = 1.0;
+
+/// Collects what the engine captured during one record pass. With loop
+/// recording each round of the loop is a take of its own (`pass`).
 pub struct Recorder {
-    pub start: f64,
-    /// (song position, first frame index, interleaved samples)
-    audio: HashMap<TrackId, (f64, u64, Vec<f32>)>,
+    plan: RecordPlan,
+    samples_per_beat: f64,
+    /// (track, pass) -> (song position, first frame index, interleaved samples)
+    audio: BTreeMap<(TrackId, u32), (f64, u64, Vec<f32>)>,
     /// Frames filled with silence because blocks never arrived
     pub lost_frames: u64,
-    midi: HashMap<TrackId, MidiTake>,
-}
-
-#[derive(Default)]
-struct MidiTake {
-    notes: Vec<MidiNote>,
-    /// pitch -> (start beat, velocity)
-    open: HashMap<u8, (f64, u8)>,
+    midi: BTreeMap<(TrackId, u32), Vec<MidiNote>>,
+    /// (track, pitch) -> (pass, start beat, velocity)
+    open: HashMap<(TrackId, u8), (u32, f64, u8)>,
+    first_pass: Option<u32>,
+    last_pass: u32,
 }
 
 pub struct AudioTake {
@@ -36,26 +41,48 @@ pub struct MidiPart {
 }
 
 impl Recorder {
-    pub fn new(start: f64) -> Self {
+    pub fn new(plan: RecordPlan, samples_per_beat: f64) -> Self {
         Self {
-            start,
-            audio: HashMap::new(),
-            midi: HashMap::new(),
+            plan,
+            samples_per_beat,
+            audio: BTreeMap::new(),
+            midi: BTreeMap::new(),
+            open: HashMap::new(),
             lost_frames: 0,
+            first_pass: None,
+            last_pass: 0,
+        }
+    }
+
+    /// Where the take now being recorded started (for the arrangement).
+    pub fn shown_from(&self) -> f64 {
+        match self.plan.loops {
+            Some((start, _)) if self.first_pass.is_some_and(|p| self.last_pass > p) => start,
+            _ => self.plan.from,
         }
     }
 
     pub fn feed(&mut self, msg: RecMsg) {
+        let pass = match msg {
+            RecMsg::Audio { pass, .. } | RecMsg::Midi { pass, .. } | RecMsg::Round { pass } => pass,
+        };
+        // A round counts even when nothing was played in it
+        if !matches!(msg, RecMsg::Round { .. }) {
+            self.first_pass = Some(self.first_pass.map_or(pass, |p| p.min(pass)));
+        }
+        self.last_pass = self.last_pass.max(pass);
         match msg {
+            RecMsg::Round { .. } => {}
             RecMsg::Audio {
                 track,
+                pass,
                 beat,
                 frame,
                 samples,
             } => {
                 let (_, base, buf) = self
                     .audio
-                    .entry(track)
+                    .entry((track, pass))
                     .or_insert_with(|| (beat, frame, Vec::new()));
                 // Keep every block at its own position: a lost block becomes silence
                 let at = (frame.saturating_sub(*base) * 2) as usize;
@@ -66,30 +93,48 @@ impl Recorder {
                 buf.truncate(at);
                 buf.extend_from_slice(&samples);
             }
-            RecMsg::Midi { track, beat, event } => {
-                let take = self.midi.entry(track).or_default();
-                match event {
-                    MidiEvent::NoteOn { note, velocity, .. } => {
-                        if let Some((s, v)) = take.open.remove(&note) {
-                            take.notes.push(note_of(note, s, beat, v));
-                        }
-                        let vel = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
-                        take.open.insert(note, (beat, vel));
-                    }
-                    MidiEvent::NoteOff { note, .. } => {
-                        if let Some((s, v)) = take.open.remove(&note) {
-                            take.notes.push(note_of(note, s, beat, v));
-                        }
-                    }
-                    _ => {}
+            RecMsg::Midi {
+                track,
+                pass,
+                beat,
+                event,
+            } => match event {
+                MidiEvent::NoteOn { note, velocity, .. } => {
+                    self.close_note(track, note, pass, beat);
+                    let vel = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
+                    self.open.insert((track, note), (pass, beat, vel));
                 }
-            }
+                MidiEvent::NoteOff { note, .. } => self.close_note(track, note, pass, beat),
+                _ => {}
+            },
         }
+    }
+
+    fn close_note(&mut self, track: TrackId, pitch: u8, pass: u32, beat: f64) {
+        let Some((on_pass, start, velocity)) = self.open.remove(&(track, pitch)) else {
+            return;
+        };
+        // Held over the loop end: it ends there
+        let end = match self.plan.loops {
+            Some((_, end)) if pass > on_pass => end,
+            _ => beat,
+        };
+        self.midi
+            .entry((track, on_pass))
+            .or_default()
+            .push(note_of(pitch, start, end, velocity));
     }
 
     /// Fills blocks lost at the end of the take, so each take spans the whole pass.
     pub fn pad_to(&mut self, total_frames: u64) {
-        for (_, base, buf) in self.audio.values_mut() {
+        let mut last: HashMap<TrackId, u32> = HashMap::new();
+        for &(track, pass) in self.audio.keys() {
+            last.insert(track, pass);
+        }
+        for (key, (_, base, buf)) in &mut self.audio {
+            if last.get(&key.0) != Some(&key.1) {
+                continue;
+            }
             let want = (total_frames.saturating_sub(*base) * 2) as usize;
             if buf.len() < want {
                 self.lost_frames += ((want - buf.len()) / 2) as u64;
@@ -98,58 +143,112 @@ impl Recorder {
         }
     }
 
-    /// Closes held notes at `stop` and returns audio takes and parts (bar-aligned).
-    pub fn finish(self, stop: f64) -> (Vec<AudioTake>, Vec<MidiPart>) {
-        let audio = self
-            .audio
-            .into_iter()
-            .filter(|(_, (_, _, s))| s.len() >= 2)
-            .map(|(track, (start, _, samples))| {
-                let left = samples.iter().step_by(2).copied().collect();
-                let right = samples.iter().skip(1).step_by(2).copied().collect();
-                AudioTake {
-                    track,
-                    start,
-                    left,
-                    right,
-                }
-            })
-            .collect();
+    /// Closes held notes at `stop` and returns audio takes and parts, each in
+    /// the order they were played.
+    pub fn finish(mut self, stop: f64) -> (Vec<AudioTake>, Vec<MidiPart>) {
+        let held: Vec<(TrackId, u8)> = self.open.keys().copied().collect();
+        let last_pass = self.last_pass;
+        for (track, pitch) in held {
+            let at = self.open[&(track, pitch)].1;
+            self.close_note(track, pitch, last_pass, stop.max(at));
+        }
+        let first_pass = self.first_pass.unwrap_or(0);
+        let RecordPlan {
+            from, to, loops, ..
+        } = self.plan;
+        let spb = self.samples_per_beat.max(1.0);
 
-        let mut parts = Vec::new();
-        for (track, mut take) in self.midi {
-            for (pitch, (s, v)) in take.open.drain() {
-                take.notes.push(note_of(pitch, s, stop.max(s), v));
-            }
-            if take.notes.is_empty() {
+        // The rounds each track has, to tell a cut-off last one
+        let mut rounds: HashMap<TrackId, usize> = HashMap::new();
+        for &(track, _) in self.audio.keys().chain(self.midi.keys()) {
+            *rounds.entry(track).or_default() += 1;
+        }
+        let cut_off = |track: TrackId, pass: u32| {
+            loops.is_some_and(|(start, _)| {
+                pass == last_pass && rounds[&track] > 1 && stop - start < SHORTEST_TAKE
+            })
+        };
+
+        let mut audio = Vec::new();
+        for (&(track, pass), (start, _, samples)) in &self.audio {
+            if cut_off(track, pass) {
                 continue;
             }
-            let first = take
-                .notes
+            let mut start = *start;
+            let mut samples = &samples[..];
+            // Before punch-in (only the first round has a lead-in)
+            if pass == first_pass && from > start {
+                let skip = ((from - start) * spb).round() as usize * 2;
+                samples = &samples[skip.min(samples.len())..];
+                start = from;
+            }
+            if let Some(to) = to {
+                let keep = ((to - start).max(0.0) * spb).round() as usize * 2;
+                samples = &samples[..keep.min(samples.len())];
+            }
+            if samples.len() < 2 {
+                continue;
+            }
+            audio.push(AudioTake {
+                track,
+                start,
+                left: samples.iter().step_by(2).copied().collect(),
+                right: samples.iter().skip(1).step_by(2).copied().collect(),
+            });
+        }
+
+        let mut parts = Vec::new();
+        for (&(track, pass), notes) in &self.midi {
+            if cut_off(track, pass) {
+                continue;
+            }
+            let lead_in = pass == first_pass;
+            let mut kept: Vec<MidiNote> = notes
                 .iter()
-                .map(|n| n.start)
-                .fold(self.start, f64::min);
-            let last = take
-                .notes
-                .iter()
-                .map(|n| n.start + n.length)
-                .fold(stop, f64::max);
-            let start = (first / BEATS_PER_BAR).floor() * BEATS_PER_BAR;
-            let end = ((last / BEATS_PER_BAR).ceil() * BEATS_PER_BAR).max(start + BEATS_PER_BAR);
-            take.notes.sort_by(|a, b| a.start.total_cmp(&b.start));
-            let notes = take
-                .notes
-                .into_iter()
-                .map(|n| MidiNote {
-                    start: n.start - start,
-                    ..n
+                .filter(|n| !lead_in || n.start >= from - EARLY_NOTE)
+                .filter(|n| to.is_none_or(|to| n.start < to))
+                .map(|n| {
+                    let mut n = *n;
+                    let end = (n.start + n.length).min(to.unwrap_or(f64::MAX));
+                    if lead_in {
+                        n.start = n.start.max(from);
+                    }
+                    n.length = (end - n.start).max(1.0 / 64.0);
+                    n
                 })
                 .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            kept.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let bar_before = |b: f64| (b / BEATS_PER_BAR).floor() * BEATS_PER_BAR;
+            let bar_after = |b: f64| (b / BEATS_PER_BAR).ceil() * BEATS_PER_BAR;
+            let first = kept[0].start;
+            let last = kept.iter().map(|n| n.start + n.length).fold(0.0, f64::max);
+            let (start, end) = match loops {
+                // Takes of a loop cover the loop
+                Some((ls, le)) => (
+                    if lead_in {
+                        bar_before(first.min(from))
+                    } else {
+                        ls
+                    },
+                    le.max(bar_after(last)),
+                ),
+                None => {
+                    let start = bar_before(first.min(from));
+                    let stop = to.map_or(stop, |to| stop.min(to));
+                    (start, bar_after(last.max(stop)).max(start + BEATS_PER_BAR))
+                }
+            };
+            for n in &mut kept {
+                n.start -= start;
+            }
             parts.push(MidiPart {
                 track,
                 start,
                 length: end - start,
-                notes,
+                notes: kept,
             });
         }
         (audio, parts)
@@ -160,40 +259,102 @@ fn note_of(pitch: u8, start: f64, end: f64, velocity: u8) -> MidiNote {
     MidiNote::new(pitch, start, (end - start).max(1.0 / 64.0), velocity)
 }
 
+/// Recall Retrospective Recording: parts from what was played last without
+/// recording. Played along the song, the notes keep their places; played while
+/// stopped, the first one goes to `cursor`.
+pub fn retro_parts(events: &[RetroEvent], cursor: f64, bpm: f32) -> Vec<MidiPart> {
+    let struck = |e: &RetroEvent| matches!(e.event, MidiEvent::NoteOn { .. });
+    let Some(last) = events.iter().rev().find(|e| struck(e)) else {
+        return Vec::new();
+    };
+    let run: Vec<&RetroEvent> = events.iter().filter(|e| e.run == last.run).collect();
+    let first = run.iter().find(|e| struck(e)).map_or(0.0, |e| e.seconds);
+    let at = |e: &RetroEvent| {
+        if last.playing {
+            e.beat
+        } else {
+            cursor + (e.seconds - first).max(0.0) * bpm as f64 / 60.0
+        }
+    };
+    let stop = run.last().map_or(cursor, |e| at(e));
+    let plan = RecordPlan {
+        start_at: 0.0,
+        from: run.iter().find(|e| struck(e)).map_or(cursor, |e| at(e)),
+        to: None,
+        count_in: 0.0,
+        loops: None,
+    };
+    let mut take = Recorder::new(plan, 1.0);
+    for e in &run {
+        take.feed(RecMsg::Midi {
+            track: e.track,
+            pass: 0,
+            beat: at(e),
+            event: e.event,
+        });
+    }
+    take.finish(stop).1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn on(note: u8, beat: f64) -> RecMsg {
-        RecMsg::Midi {
-            track: 7,
-            beat,
-            event: MidiEvent::NoteOn {
-                channel: 0,
-                note,
-                velocity: 1.0,
-            },
+    fn plan(from: f64) -> RecordPlan {
+        RecordPlan {
+            start_at: from,
+            from,
+            to: None,
+            count_in: 0.0,
+            loops: None,
         }
     }
 
-    fn off(note: u8, beat: f64) -> RecMsg {
-        RecMsg::Midi {
-            track: 7,
-            beat,
-            event: MidiEvent::NoteOff {
+    fn note(pass: u32, beat: f64, on: bool, note: u8) -> RecMsg {
+        let event = if on {
+            MidiEvent::NoteOn {
+                channel: 0,
+                note,
+                velocity: 1.0,
+            }
+        } else {
+            MidiEvent::NoteOff {
                 channel: 0,
                 note,
                 velocity: 0.0,
-            },
+            }
+        };
+        RecMsg::Midi {
+            track: 7,
+            pass,
+            beat,
+            event,
         }
+    }
+
+    fn audio(pass: u32, beat: f64, frame: u64, samples: Vec<f32>) -> RecMsg {
+        RecMsg::Audio {
+            track: 3,
+            pass,
+            beat,
+            frame,
+            samples,
+        }
+    }
+
+    fn spans(parts: &[MidiPart]) -> Vec<(f64, f64, usize)> {
+        parts
+            .iter()
+            .map(|p| (p.start, p.length, p.notes.len()))
+            .collect()
     }
 
     #[test]
     fn midi_take_becomes_bar_aligned_part() {
-        let mut r = Recorder::new(5.0);
-        r.feed(on(60, 5.5));
-        r.feed(off(60, 6.0));
-        r.feed(on(64, 7.0)); // still held at stop
+        let mut r = Recorder::new(plan(5.0), 1.0);
+        r.feed(note(0, 5.5, true, 60));
+        r.feed(note(0, 6.0, false, 60));
+        r.feed(note(0, 7.0, true, 64)); // still held at stop
         let (audio, parts) = r.finish(9.0);
         assert!(audio.is_empty());
         assert_eq!(parts.len(), 1);
@@ -213,19 +374,9 @@ mod tests {
 
     #[test]
     fn audio_take_keeps_first_block_position() {
-        let mut r = Recorder::new(2.0);
-        r.feed(RecMsg::Audio {
-            track: 3,
-            beat: 2.0,
-            frame: 0,
-            samples: vec![0.1, 0.2, 0.3, 0.4],
-        });
-        r.feed(RecMsg::Audio {
-            track: 3,
-            beat: 2.1,
-            frame: 2,
-            samples: vec![0.5, 0.6],
-        });
+        let mut r = Recorder::new(plan(2.0), 10.0);
+        r.feed(audio(0, 2.0, 0, vec![0.1, 0.2, 0.3, 0.4]));
+        r.feed(audio(0, 2.1, 2, vec![0.5, 0.6]));
         let (audio, parts) = r.finish(3.0);
         assert!(parts.is_empty());
         assert_eq!(audio[0].start, 2.0);
@@ -235,25 +386,97 @@ mod tests {
 
     #[test]
     fn lost_block_becomes_silence_not_a_shift() {
-        let mut r = Recorder::new(0.0);
-        r.feed(RecMsg::Audio {
-            track: 1,
-            beat: 0.0,
-            frame: 0,
-            samples: vec![1.0, 1.0],
-        });
+        let mut r = Recorder::new(plan(0.0), 10.0);
+        r.feed(audio(0, 0.0, 0, vec![1.0, 1.0]));
         // frames 1..3 never arrived
-        r.feed(RecMsg::Audio {
-            track: 1,
-            beat: 0.1,
-            frame: 3,
-            samples: vec![0.5, 0.5],
-        });
+        r.feed(audio(0, 0.1, 3, vec![0.5, 0.5]));
         assert_eq!(r.lost_frames, 2);
         // and the last block never arrived either
         r.pad_to(5);
         assert_eq!(r.lost_frames, 3);
         let (audio, _) = r.finish(1.0);
         assert_eq!(audio[0].left, vec![1.0, 0.0, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn punch_range_trims_audio_and_notes() {
+        let mut p = plan(2.0);
+        p.to = Some(4.0);
+        // One frame per beat, playing from beat 0 to 6
+        let mut r = Recorder::new(p, 1.0);
+        let frames: Vec<f32> = (0..6).flat_map(|i| [i as f32, i as f32]).collect();
+        r.feed(audio(0, 0.0, 0, frames));
+        r.feed(note(0, 1.0, true, 50)); // before punch-in
+        r.feed(note(0, 1.5, false, 50));
+        r.feed(note(0, 1.9, true, 60)); // a hair early
+        r.feed(note(0, 5.0, false, 60)); // held past punch-out
+        r.feed(note(0, 4.5, true, 70)); // after punch-out
+        let (audio, parts) = r.finish(6.0);
+        assert_eq!((audio[0].start, audio[0].left.as_slice()), (2.0, &[2.0, 3.0][..]));
+        let n = &parts[0].notes;
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].pitch, n[0].start, n[0].length), (60, 2.0, 2.0));
+    }
+
+    #[test]
+    fn loop_recording_makes_one_take_per_round() {
+        let mut p = plan(4.0);
+        p.loops = Some((4.0, 8.0));
+        let mut r = Recorder::new(p, 1.0);
+        r.feed(audio(0, 4.0, 0, vec![0.1; 8]));
+        r.feed(note(0, 7.0, true, 60)); // held over the loop end
+        r.feed(audio(1, 4.0, 4, vec![0.2; 8]));
+        r.feed(note(1, 5.0, false, 60));
+        r.feed(note(1, 6.0, true, 62));
+        assert_eq!(r.shown_from(), 4.0);
+        // The third round is barely started when the player stops
+        r.feed(RecMsg::Round { pass: 2 });
+        r.feed(audio(2, 4.0, 8, vec![0.3; 1]));
+        let (audio, parts) = r.finish(4.5);
+        assert_eq!(audio.len(), 2);
+        assert_eq!(audio[1].left, vec![0.2; 4]);
+        assert_eq!(spans(&parts), [(4.0, 4.0, 1), (4.0, 4.0, 1)]);
+        assert_eq!(parts[0].notes[0].length, 1.0);
+
+        // Stopping early in a silent round does not drop the take before it
+        let mut r = Recorder::new(p, 1.0);
+        r.feed(note(0, 5.0, true, 60));
+        r.feed(note(0, 6.0, false, 60));
+        r.feed(RecMsg::Round { pass: 1 });
+        r.feed(note(1, 5.0, true, 62));
+        r.feed(note(1, 6.0, false, 62));
+        r.feed(RecMsg::Round { pass: 2 });
+        assert_eq!(r.finish(4.5).1.len(), 2);
+    }
+
+    #[test]
+    fn retrospective_take() {
+        let event = |run, playing, beat, seconds, on, pitch: u8| RetroEvent {
+            track: 7,
+            run,
+            playing,
+            beat,
+            seconds,
+            event: match note(0, 0.0, on, pitch) {
+                RecMsg::Midi { event, .. } => event,
+                _ => unreachable!(),
+            },
+        };
+        // Played while the song ran: the notes keep their places
+        let played = [
+            event(1, true, 9.0, 1.0, true, 60),
+            event(1, true, 9.5, 1.2, false, 60),
+        ];
+        let parts = retro_parts(&played, 0.0, 120.0);
+        assert_eq!(spans(&parts), [(8.0, 4.0, 1)]);
+        assert_eq!(parts[0].notes[0].start, 1.0);
+        // Played later while stopped: only that, starting at the cursor
+        let mut both = played.to_vec();
+        both.push(event(2, false, 0.0, 5.0, true, 64));
+        both.push(event(2, false, 0.0, 5.5, false, 64));
+        let parts = retro_parts(&both, 16.0, 120.0);
+        assert_eq!(spans(&parts), [(16.0, 4.0, 1)]);
+        assert_eq!(parts[0].notes[0].length, 1.0);
+        assert!(retro_parts(&[], 0.0, 120.0).is_empty());
     }
 }
