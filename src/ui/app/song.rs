@@ -8,7 +8,7 @@ use crate::model::song::{next_version, version_path, NewTracks};
 use crate::ui::format_bbt;
 use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::song_windows::{
-    draw_song_window, new_tracks_defaults, SongImport, SongRequest, SongSetup, SongWindow,
+    draw_song_window, new_tracks_defaults, Leave, SongImport, SongRequest, SongSetup, SongWindow,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -37,22 +37,39 @@ impl LightningDawApp {
         self.melodyne.saved = self.session.melodyne_data.clone();
     }
 
-    /// Ctrl+W: asks about unsaved changes, then leaves an empty song.
-    pub(super) fn close_song(&mut self) {
-        if self.song_switch_blocked() {
+    /// Closing, a new song, opening another or quitting: asks about unsaved
+    /// changes first.
+    pub(super) fn leave_song(&mut self, next: Leave) {
+        if !matches!(next, Leave::Quit) && self.song_switch_blocked() {
             return;
         }
-        self.capture_all_plugin_states();
-        if fingerprint(&self.session) != self.saved || self.melodyne_unsaved() {
-            self.song_window = Some(SongWindow::Close);
+        if self.song_changed() {
+            self.song_window = Some(SongWindow::Close(next));
         } else {
-            self.finish_close();
+            self.finish_leave(next);
         }
     }
 
-    fn finish_close(&mut self) {
-        if self.new_song() {
-            self.status_message = "ソングを閉じました".to_string();
+    pub(super) fn song_changed(&mut self) -> bool {
+        self.capture_all_plugin_states();
+        fingerprint(&self.session) != self.saved || self.melodyne_unsaved()
+    }
+
+    fn finish_leave(&mut self, next: Leave) {
+        match next {
+            Leave::Close => {
+                if self.new_song() {
+                    self.status_message = "ソングを閉じました".to_string();
+                }
+            }
+            Leave::New => {
+                self.new_song();
+            }
+            Leave::Open(path) => self.load_session(path, true),
+            Leave::Quit => {
+                self.quit_confirmed = true;
+                self.quit_requested = true;
+            }
         }
     }
 
@@ -317,9 +334,9 @@ impl LightningDawApp {
                 self.arrange.selected_lyric = made.first().copied();
                 self.session.show_lyrics = true;
             }
-            SongRequest::Close { save } => {
+            SongRequest::Close { save, next } => {
                 if !save || self.save_current() {
-                    self.finish_close();
+                    self.finish_leave(next);
                 }
                 return;
             }

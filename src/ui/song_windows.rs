@@ -11,8 +11,8 @@ pub enum SongWindow {
     AddTracks { new: NewTracks, fresh: bool },
     Setup(SongSetup),
     Import(Box<SongImport>),
-    /// Closing a song with unsaved changes
-    Close,
+    /// Leaving a song with unsaved changes
+    Close(Leave),
     /// Lines of text for the lyrics track, from `beat` on
     Lyrics {
         text: String,
@@ -47,12 +47,21 @@ impl SongImport {
     }
 }
 
+/// What leaving the song is for.
+pub enum Leave {
+    /// Ctrl+W: an empty song
+    Close,
+    New,
+    Open(std::path::PathBuf),
+    Quit,
+}
+
 pub enum SongRequest {
     AddTracks(NewTracks),
     Setup(SongSetup),
     Import(Box<SongImport>),
-    /// Close, saving first or not
-    Close { save: bool },
+    /// Leave the song, saving first or not
+    Close { save: bool, next: Leave },
     Lyrics { text: String, beat: f64 },
 }
 
@@ -166,7 +175,7 @@ pub fn draw_song_window(
                 answer = ok_cancel(ui);
             });
         }
-        SongWindow::Close => window(ctx, name, &mut open, |ui| {
+        SongWindow::Close(_) => window(ctx, name, &mut open, |ui| {
             ui.label("変更を保存しますか？");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -189,7 +198,7 @@ pub fn draw_song_window(
             SongWindow::AddTracks { new, .. } => SongRequest::AddTracks(new),
             SongWindow::Setup(setup) => SongRequest::Setup(setup),
             SongWindow::Import(import) => SongRequest::Import(import),
-            SongWindow::Close => SongRequest::Close { save },
+            SongWindow::Close(next) => SongRequest::Close { save, next },
             SongWindow::Lyrics { text, beat, .. } => SongRequest::Lyrics { text, beat },
         }),
         _ => {

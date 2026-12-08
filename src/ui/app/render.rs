@@ -60,11 +60,7 @@ impl LightningDawApp {
         if let Some(dir) = self.session.file_path.as_ref().and_then(|p| p.parent()) {
             return dir.join(name);
         }
-        directories::UserDirs::new()
-            .and_then(|u| u.document_dir().map(|d| d.to_path_buf()))
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Lightning DAW")
-            .join(name)
+        crate::model::songs_folder::unsaved_folder().join(name)
     }
 
     /// Export Mixdown / Export Stems.

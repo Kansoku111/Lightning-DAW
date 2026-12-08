@@ -20,14 +20,14 @@ use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::mixer_windows::ScenesWindow;
 use crate::model::pattern::Pattern;
 use crate::model::song::kind_name;
-use crate::model::songs_folder::{song_path, songs_folder};
-use crate::ui::song_windows::SongWindow;
+use crate::model::songs_folder::{gather_media, song_path, songs_folder, unsaved_folder};
+use crate::ui::song_windows::{Leave, SongWindow};
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
 use crate::ui::qwerty::Qwerty;
 use crate::ui::record_panel::{draw_record_panel, free_space, ArmedTrack};
 use crate::ui::{EditArea, EditCmd, LowerView, Tool};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use crate::theme::{apply_studio_one_theme, S1Colors};
 use crate::ui::browser::{draw_browser, BrowserCtx};
 use crate::ui::finder::{draw_finder, Finder};
@@ -111,6 +111,8 @@ pub struct LightningDawApp {
     /// Event selection the loop range last followed
     loop_selection: Vec<ClipId>,
     quit_requested: bool,
+    /// Unsaved changes were answered: the window may close
+    quit_confirmed: bool,
     /// Mouse position in the window, for commands that act where the pointer is
     pointer: Option<egui::Pos2>,
     /// Where playback started (Return to Start on Stop)
@@ -256,6 +258,7 @@ impl LightningDawApp {
             modifiers: egui::Modifiers::NONE,
             loop_selection: Vec::new(),
             quit_requested: false,
+            quit_confirmed: false,
             pointer: None,
             play_origin: 0.0,
             prompt: None,
@@ -817,9 +820,19 @@ impl LightningDawApp {
             self.status_message = format!("同じ名前のソングがあります: {}", path.display());
             return false;
         }
-        if let Some(Err(e)) = path.parent().map(std::fs::create_dir_all) {
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
             self.status_message = format!("保存エラー: {}", e);
             return false;
+        }
+        // Audio recorded before the song had a folder goes into it
+        match gather_media(&mut self.session, &unsaved_folder(), &dir) {
+            Ok(0) => {}
+            Ok(_) => self.engine.sync_session(&self.session),
+            Err(e) => {
+                self.status_message = format!("保存エラー: {}", e);
+                return false;
+            }
         }
         self.write_song(path)
     }
@@ -1842,16 +1855,14 @@ impl LightningDawApp {
                         }
                     }
                 }
-                UiAction::NewSong => {
-                    self.new_song();
-                }
+                UiAction::NewSong => self.leave_song(Leave::New),
                 UiAction::SaveSession => {
                     self.save_current();
                 }
                 UiAction::SaveSessionAs => {
                     self.save_session_as();
                 }
-                UiAction::CloseSong => self.close_song(),
+                UiAction::CloseSong => self.leave_song(Leave::Close),
                 UiAction::ImportSongData => self.pick_song_to_import(),
                 UiAction::OpenSession => {
                     if self.song_switch_blocked() {
@@ -1864,10 +1875,10 @@ impl LightningDawApp {
                         .set_directory(&folder)
                         .pick_file()
                     {
-                        self.load_session(path, true);
+                        self.leave_song(Leave::Open(path));
                     }
                 }
-                UiAction::OpenSongFile(path) => self.load_session(path, true),
+                UiAction::OpenSongFile(path) => self.leave_song(Leave::Open(path)),
                 UiAction::ImportAudioDialog => {
                     if let Some(paths) = rfd::FileDialog::new()
                         .add_filter(
@@ -2174,6 +2185,13 @@ impl eframe::App for LightningDawApp {
         }
         if std::mem::take(&mut self.quit_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Closing the window asks about unsaved changes like Ctrl+Q
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed {
+            if self.song_changed() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.leave_song(Leave::Quit);
+            }
         }
         // Until `automation_end` the faders show what the envelopes play
         self.automation_begin();

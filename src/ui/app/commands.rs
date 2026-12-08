@@ -94,7 +94,7 @@ impl LightningDawApp {
                 track_id: self.selected_track_id,
                 beat: (pos / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
             }),
-            Cmd::Quit => self.quit_requested = true,
+            Cmd::Quit => self.leave_song(crate::ui::song_windows::Leave::Quit),
 
             // ---- View ----
             Cmd::Editor => self.toggle_view(LowerView::Editor),
