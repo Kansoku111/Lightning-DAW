@@ -10,6 +10,7 @@ pub mod finder;
 pub mod inspector;
 pub mod keys;
 pub mod mixer_windows;
+pub mod pad_tabs;
 pub mod pattern_editor;
 pub mod piano_roll;
 pub mod prompt;
@@ -283,6 +284,10 @@ pub enum UiAction {
     /// An empty pattern event
     CreatePattern { track_id: TrackId, beat: f64 },
     PatternToPart(ClipId),
+    /// Put a scratch pad (None: the song) on the timeline
+    ShowPad(Option<u32>),
+    RenamePad(u32),
+    DeletePad(u32),
     /// File dialog, then the window that picks what to bring in
     ImportSongData,
 }

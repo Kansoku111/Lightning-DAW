@@ -9,6 +9,7 @@ pub mod quantize;
 pub mod render;
 pub mod range;
 pub mod ripple;
+pub mod scratch;
 pub mod session;
 pub mod song;
 pub mod takes;

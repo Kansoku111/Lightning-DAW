@@ -87,6 +87,7 @@ impl LightningDawApp {
             Cmd::SaveNewVersion => self.ask_new_version(),
             Cmd::ImportSongData => actions.push(UiAction::ImportSongData),
             Cmd::AddTracks => self.open_add_tracks(),
+            Cmd::CopyLoopToPad => self.copy_loop_to_pad(),
             Cmd::InsertPattern => actions.push(UiAction::CreatePattern {
                 track_id: self.selected_track_id,
                 beat: (pos / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
@@ -641,6 +642,14 @@ impl LightningDawApp {
                 }
             }
             PromptKind::NewVersion => self.save_version(text),
+            PromptKind::RenamePad(id) => {
+                let name = text.trim();
+                if let Some(pad) = self.session.scratch_pads.iter_mut().find(|p| p.id == id) {
+                    if !name.is_empty() {
+                        pad.name = name.to_string();
+                    }
+                }
+            }
             PromptKind::RenameScene(index) => {
                 let scene = self.session.scenes.get_mut(index);
                 if let Some(scene) = scene.filter(|_| !text.trim().is_empty()) {

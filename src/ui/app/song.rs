@@ -97,7 +97,9 @@ impl LightningDawApp {
 
     fn open_import(&mut self, path: PathBuf) {
         match Session::load_from_file(path) {
-            Ok(song) => {
+            Ok(mut song) => {
+                // Tracks come with the events of the song, not of a pad left open
+                song.show_pad(None);
                 self.song_window = Some(SongWindow::Import(Box::new(SongImport::new(song))));
             }
             Err(e) => self.status_message = format!("読込エラー: {}", e),
@@ -134,6 +136,66 @@ impl LightningDawApp {
             import.song.display_name(),
             made.len()
         );
+    }
+
+    /// Puts a scratch pad, or the song, on the timeline. Looking elsewhere is not
+    /// an edit: every undo step looks there too.
+    pub(super) fn show_pad(&mut self, pad: Option<u32>) {
+        if pad == self.session.shown_pad {
+            return;
+        }
+        if self.recorder.is_some() {
+            self.status_message = "録音中は切り替えられません".to_string();
+            return;
+        }
+        self.capture_all_plugin_states();
+        self.session.show_pad(pad);
+        for step in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            step.show_pad(pad);
+        }
+        self.committed = self.session.clone();
+        self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
+        if pad.is_some() {
+            self.last_pad = pad;
+        }
+        self.arrange.events.clear();
+        self.arrange.ranges.clear();
+        self.editor.clip = None;
+        self.event_fx = None;
+        self.match_plugins_to_song();
+    }
+
+    pub(super) fn delete_pad(&mut self, id: u32) {
+        if self.session.shown_pad == Some(id) {
+            self.show_pad(None);
+        }
+        if self.session.shown_pad != Some(id) {
+            self.session.delete_pad(id);
+        }
+    }
+
+    /// V: the loop range of every track goes to the end of a scratch pad.
+    pub(super) fn copy_loop_to_pad(&mut self) {
+        if self.session.shown_pad.is_some() {
+            self.status_message = "ソングを表示してから使います".to_string();
+            return;
+        }
+        // Event effects are copied with what they are set to now
+        self.capture_all_plugin_states();
+        let (start, end) = (self.session.loop_start, self.session.loop_end);
+        let Some((id, count)) = self.session.copy_to_pad(start, end, self.last_pad) else {
+            self.status_message = "ループ範囲にイベントがありません".to_string();
+            return;
+        };
+        self.last_pad = Some(id);
+        let name = self
+            .session
+            .scratch_pads
+            .iter()
+            .find(|p| p.id == id)
+            .map_or("", |p| p.name.as_str());
+        self.status_message = format!("{name} に {count} イベントをコピーしました");
+        self.history_dirty = true;
     }
 
     pub(super) fn open_add_tracks(&mut self) {

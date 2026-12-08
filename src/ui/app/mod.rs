@@ -12,6 +12,7 @@ use crate::model::session::{
 };
 use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::EditorState;
+use crate::ui::pad_tabs::draw_pad_tabs;
 use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
 use crate::ui::selection::Selection;
 use crate::ui::event_fx::draw_event_fx;
@@ -182,6 +183,8 @@ pub struct LightningDawApp {
     song_window: Option<SongWindow>,
     /// The song as it was last saved or opened, to know about unsaved changes
     saved: String,
+    /// The scratch pad shown or filled last: the next copy goes there
+    last_pad: Option<u32>,
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
 }
@@ -298,6 +301,7 @@ impl LightningDawApp {
             preset_at: HashMap::new(),
             song_window: None,
             saved: String::new(),
+            last_pad: None,
             plugin_latency: HashMap::new(),
         };
 
@@ -436,6 +440,15 @@ impl LightningDawApp {
         self.committed = self.session.clone();
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
 
+        self.match_plugins_to_song();
+        if self.session.find_track(self.selected_track_id).is_none() {
+            self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+        }
+    }
+
+    /// Hands the song to the engine, then unloads and loads plugins until they are
+    /// the ones it asks for.
+    fn match_plugins_to_song(&mut self) {
         let wanted: HashSet<InsertId> = self
             .session
             .all_slots()
@@ -453,9 +466,6 @@ impl LightningDawApp {
             .collect();
         self.retire_plugins(&stale);
         self.instantiate_all_session_plugins();
-        if self.session.find_track(self.selected_track_id).is_none() {
-            self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
-        }
     }
 
     fn undo(&mut self) {
@@ -863,6 +873,7 @@ impl LightningDawApp {
         self.console_page = 0;
         self.group_held.clear();
         self.song_window = None;
+        self.last_pad = None;
     }
 
     fn load_session(&mut self, path: PathBuf, instantiate: bool) {
@@ -1867,6 +1878,13 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::CreatePattern { track_id, beat } => self.create_pattern(track_id, beat),
+                UiAction::ShowPad(pad) => self.show_pad(pad),
+                UiAction::DeletePad(id) => self.delete_pad(id),
+                UiAction::RenamePad(id) => {
+                    if let Some(p) = self.session.scratch_pads.iter().find(|p| p.id == id) {
+                        self.prompt = Some(Prompt::new(PromptKind::RenamePad(id), p.name.clone()));
+                    }
+                }
                 UiAction::PatternToPart(id) => {
                     if let Some(c) = self.session.find_clip_mut(id) {
                         c.pattern_to_part();
@@ -2295,6 +2313,10 @@ impl eframe::App for LightningDawApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
+                if !self.session.scratch_pads.is_empty() {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    draw_pad_tabs(ui, &self.session, &mut actions);
+                }
                 draw_arrange(
                     ui,
                     &mut self.session,

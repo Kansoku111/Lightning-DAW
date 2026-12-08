@@ -139,6 +139,7 @@ pub enum Cmd {
     NextPreset,
     PreviousPreset,
     InsertPattern,
+    CopyLoopToPad,
     // Song
     SongSetup,
     CloseSong,
@@ -227,6 +228,7 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::ImportSongData, "別のソングから読み込み", &["Ctrl+Shift+I"]),
     (Cmd::AddTracks, "トラックを追加", &["T"]),
     (Cmd::InsertPattern, "パターンを作成", &["Ctrl+Shift+P"]),
+    (Cmd::CopyLoopToPad, "ループ範囲をスクラッチパッドへ", &["V"]),
     (Cmd::Quit, "終了", &["Ctrl+Q"]),
     (Cmd::Editor, "エディタ", &["F2"]),
     (Cmd::Console, "コンソール", &["F3"]),

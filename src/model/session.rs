@@ -4,6 +4,7 @@ use crate::model::mixer::{Group, Scene, SceneRecall};
 use crate::model::pattern::Pattern;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::quantize::Quantize;
+use crate::model::scratch::ScratchPad;
 use crate::model::takes::{Layer, RecordSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -428,6 +429,13 @@ pub struct Session {
     /// What recalling a scene brings back (a setting, not part of undo)
     #[serde(default)]
     pub scene_recall: SceneRecall,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scratch_pads: Vec<ScratchPad>,
+    #[serde(default)]
+    pub next_pad_id: u32,
+    /// The scratch pad on the timeline instead of the song
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_pad: Option<u32>,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -467,6 +475,9 @@ impl Session {
             groups_suspended: false,
             scenes: Vec::new(),
             scene_recall: SceneRecall::default(),
+            scratch_pads: Vec::new(),
+            next_pad_id: 0,
+            shown_pad: None,
             file_path: None,
         }
     }
@@ -616,6 +627,11 @@ impl Session {
             .tracks
             .iter()
             .flat_map(|t| t.clips.iter().chain(t.layers.iter().flat_map(|l| &l.clips)))
+            .chain(
+                self.scratch_pads
+                    .iter()
+                    .flat_map(|p| p.parked.iter().flat_map(|(_, clips)| clips)),
+            )
             .map(|c| c.id)
             .max()
             .unwrap_or(0);
