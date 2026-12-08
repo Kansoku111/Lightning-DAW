@@ -113,7 +113,7 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
                         | ZoomSelection | ZoomSelectionH | ZoomLoop | UndoZoom | RedoZoom
                         | ToggleZoom | StoreZoom | Snap | Nav(..) | FocusNext | FocusPrevious
                         | Cancel | InvertSelection | Undo | Redo | Edit(_) | Grid(_)
-                        | QuantizeProgram(_)
+                        | QuantizeProgram(_) | Tool(_)
                 )
         }
         Place::Console => {

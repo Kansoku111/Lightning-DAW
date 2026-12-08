@@ -1,13 +1,14 @@
 use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
 use crate::model::quantize::{grid_name, Quantize};
+use crate::model::range::split_notes;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::command::{self, Cmd, NavMode};
 use crate::ui::selection::{step_target, Selection};
 use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
-use crate::ui::{EditCmd, UiAction};
+use crate::ui::{EditCmd, Tool, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -39,6 +40,8 @@ pub struct EditorState {
     selected: Selection<usize>,
     drag: Option<NoteDrag>,
     rubber: Option<Pos2>,
+    /// Notes the eraser has touched, removed when the button is let go
+    erasing: Vec<usize>,
     vel_drag: Option<usize>,
     last_len: f64,
     center_pitch: Option<u8>,
@@ -73,6 +76,7 @@ impl Default for EditorState {
             selected: Selection::default(),
             drag: None,
             rubber: None,
+            erasing: Vec::new(),
             vel_drag: None,
             last_len: 0.25,
             center_pitch: Some(60),
@@ -267,6 +271,7 @@ pub fn draw_piano_roll(
     st: &mut EditorState,
     engine: &AudioEngine,
     playhead: f64,
+    tool: Tool,
     actions: &mut Vec<UiAction>,
 ) {
     let full = ui.available_rect_before_wrap();
@@ -318,6 +323,7 @@ pub fn draw_piano_roll(
     };
     let count = notes.len();
     st.selected.retain(|&i| i < count);
+    st.erasing.retain(|&i| i < count);
 
     // Toolbar: part name left, quantize grid right
     painter.rect_filled(
@@ -481,7 +487,10 @@ pub fn draw_piano_roll(
 
     // ---------- Note grid ----------
     let gresp = ui.interact(grid, Id::new("pr_grid"), Sense::click_and_drag());
-    if let Some(h) = gresp.hover_pos() {
+    // Alt gives the arrow for a moment
+    let tool = if modifiers.alt { Tool::Arrow } else { tool };
+    let arrow = tool == Tool::Arrow;
+    if let Some(h) = gresp.hover_pos().filter(|_| arrow) {
         match hit(notes, h) {
             Some((_, true)) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
             Some((_, false)) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
@@ -489,7 +498,7 @@ pub fn draw_piano_roll(
         }
     }
     let press_origin = ui.input(|i| i.pointer.press_origin());
-    if gresp.drag_started() {
+    if gresp.drag_started() && arrow {
         let origin = press_origin.unwrap_or_default();
         if let Some((i, edge)) = hit(notes, origin) {
             if !st.selected.contains(&i) {
@@ -556,7 +565,11 @@ pub fn draw_piano_roll(
             }
         }
         if let (Some(o), Some(p)) = (st.rubber.take(), ptr_pos) {
-            let band = Rect::from_two_pos(o, p);
+            let mut band = Rect::from_two_pos(o, p);
+            if tool == Tool::Range {
+                band.min.y = f32::MIN;
+                band.max.y = f32::MAX;
+            }
             for (i, n) in notes.iter().enumerate() {
                 if note_rect(n).intersects(band) {
                     st.selected.insert(i);
@@ -564,7 +577,7 @@ pub fn draw_piano_roll(
             }
         }
     }
-    if gresp.clicked() {
+    if gresp.clicked() && arrow {
         if let Some(p) = gresp.interact_pointer_pos() {
             match hit(notes, p) {
                 Some((i, _)) => {
@@ -603,7 +616,7 @@ pub fn draw_piano_roll(
             }
         }
     }
-    if gresp.double_clicked() {
+    if gresp.double_clicked() && arrow {
         if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
             notes.remove(i);
             st.selected.clear();
@@ -617,6 +630,77 @@ pub fn draw_piano_roll(
             }
         }
     }
+    // ---------- The other tools ----------
+    let on_grid = |beat: f64| {
+        if st.snap {
+            (beat / grid_len).round() * grid_len
+        } else {
+            beat
+        }
+    };
+    // Where the split tool would cut
+    let mut split_mark = None;
+    match tool {
+        Tool::Range => {
+            if gresp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+            if gresp.drag_started() {
+                if !modifiers.shift {
+                    st.selected.clear();
+                }
+                st.rubber = Some(press_origin.unwrap_or_default());
+            }
+            if gresp.clicked() {
+                if let Some(p) = gresp.interact_pointer_pos() {
+                    st.selected.clear();
+                    actions.push(UiAction::Locate(on_grid(beat_at(p.x)).max(0.0)));
+                }
+            }
+        }
+        Tool::Split => {
+            split_mark = gresp.hover_pos().map(|p| on_grid(beat_at(p.x)));
+            if gresp.clicked() {
+                let at = gresp.interact_pointer_pos();
+                if let Some((p, (i, _))) = at.and_then(|p| Some((p, hit(notes, p)?))) {
+                    let which = if st.selected.contains(&i) {
+                        st.selected.items().to_vec()
+                    } else {
+                        vec![i]
+                    };
+                    split_notes(notes, &which, on_grid(beat_at(p.x)) - clip_start);
+                }
+            }
+        }
+        Tool::Eraser => {
+            if gresp.is_pointer_button_down_on() || gresp.clicked() {
+                if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
+                    if st.erasing.is_empty() && st.selected.contains(&i) {
+                        st.erasing = st.selected.items().to_vec();
+                    } else if !st.erasing.contains(&i) {
+                        st.erasing.push(i);
+                    }
+                }
+            }
+        }
+        Tool::Listen => {
+            if gresp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                if let Some(p) = gresp.hover_pos() {
+                    actions.push(UiAction::Listen(track_id, beat_at(p.x).max(0.0)));
+                }
+            }
+        }
+        Tool::Arrow => {}
+    }
+    if !st.erasing.is_empty() && !ui.input(|i| i.pointer.primary_down()) {
+        let mut gone = std::mem::take(&mut st.erasing);
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for i in gone {
+            notes.remove(i);
+        }
+        st.selected.clear();
+    }
+
     let mut delete_selected = false;
     // Quantize strength (1.0 = fully onto the grid)
     let mut quantize: Option<f64> = None;
@@ -974,13 +1058,26 @@ pub fn draw_piano_roll(
             },
             StrokeKind::Inside,
         );
+        if st.erasing.contains(&i) {
+            gp.rect_filled(
+                r,
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(20, 20, 24, 190),
+            );
+        }
         // Keyboard focus moved off the selection (Ctrl + arrows)
         if !selected && st.selected.focus() == Some(i) {
             dashed_outline(&gp, r.expand(1.0));
         }
     }
+    if let Some(beat) = split_mark {
+        gp.vline(x_of(beat), grid.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
+    }
     if let (Some(o), Some(p)) = (st.rubber, ptr_pos) {
-        let band = Rect::from_two_pos(o, p);
+        let mut band = Rect::from_two_pos(o, p);
+        if tool == Tool::Range {
+            (band.min.y, band.max.y) = (grid.top(), grid.bottom());
+        }
         gp.rect_filled(
             band,
             CornerRadius::ZERO,

@@ -3,6 +3,7 @@ use crate::audio::media::is_audio_file;
 use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
 use crate::model::prefs::Prefs;
+use crate::model::range::extent;
 use crate::model::ripple::Origin;
 use crate::model::session::{
     Clip, ClipContent, ClipId, InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute,
@@ -14,7 +15,7 @@ use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
 use crate::ui::selection::Selection;
 use crate::ui::command::NavMode;
 use crate::audio::recorder::Recorder;
-use crate::ui::{EditArea, EditCmd, LowerView};
+use crate::ui::{EditArea, EditCmd, LowerView, Tool};
 use std::path::PathBuf;
 use crate::theme::{apply_studio_one_theme, S1Colors};
 use crate::ui::browser::{draw_browser, BrowserCtx};
@@ -37,6 +38,12 @@ mod commands;
 mod views;
 
 use views::{Activity, Float, Levels};
+
+/// What to put back when the Listen tool lets go.
+struct Listening {
+    solos: Vec<(TrackId, bool)>,
+    position: f64,
+}
 
 struct PeakHoldEntry {
     hold_l: f32,
@@ -75,6 +82,11 @@ pub struct LightningDawApp {
     history_dirty: bool,
     last_area: EditArea,
     clip_clipboard: Vec<(TrackId, Clip)>,
+    /// Where the clipboard was copied from (a range can start before its events)
+    clip_clipboard_at: f64,
+    /// The mouse tool
+    tool: Tool,
+    listening: Option<Listening>,
     /// Selected tracks; `selected_track_id` is the current one among them
     track_sel: Selection<TrackId>,
     /// Modifier keys held this frame (Ctrl / Shift click)
@@ -181,6 +193,9 @@ impl LightningDawApp {
             history_dirty: false,
             last_area: EditArea::Arrange,
             clip_clipboard: Vec::new(),
+            clip_clipboard_at: 0.0,
+            tool: Tool::default(),
+            listening: None,
             track_sel: Selection::default(),
             modifiers: egui::Modifiers::NONE,
             loop_selection: Vec::new(),
@@ -867,8 +882,11 @@ impl LightningDawApp {
                 return;
             }
         }
-        let ids = self.arrange.events.items().to_vec();
         let cursor = self.engine.transport_position();
+        if !self.arrange.ranges.is_empty() && self.apply_range_edit(cmd) {
+            return;
+        }
+        let ids = self.arrange.events.items().to_vec();
         match cmd {
             EditCmd::Copy | EditCmd::Cut => {
                 let copied: Vec<(TrackId, Clip)> = ids
@@ -876,20 +894,16 @@ impl LightningDawApp {
                     .filter_map(|id| self.session.find_clip(*id))
                     .map(|(t, c)| (t.id, c.clone()))
                     .collect();
-                if !copied.is_empty() {
+                if let Some((first, _)) = self.session.events_span(&ids) {
                     self.clip_clipboard = copied;
+                    self.clip_clipboard_at = first;
                     if cmd == EditCmd::Cut {
                         self.delete_events(&ids);
                     }
                 }
             }
             EditCmd::Paste => self.paste_clips(cursor),
-            EditCmd::PasteOriginal => {
-                let first = self.clip_clipboard.iter().map(|(_, c)| c.start);
-                if let Some(first) = first.reduce(f64::min) {
-                    self.paste_clips(first);
-                }
-            }
+            EditCmd::PasteOriginal => self.paste_clips(self.clip_clipboard_at),
             EditCmd::Duplicate | EditCmd::DuplicateShared | EditCmd::DuplicateInsert => {
                 let shared = cmd == EditCmd::DuplicateShared;
                 // With Ripple Edit every duplicate is inserted
@@ -959,6 +973,54 @@ impl LightningDawApp {
         }
     }
 
+    /// Edits on a range selection. Returns false when the command should go on
+    /// to work on events (the range is then cut out and selected).
+    fn apply_range_edit(&mut self, cmd: EditCmd) -> bool {
+        let ranges = self.arrange.ranges.clone();
+        match cmd {
+            EditCmd::Copy | EditCmd::Cut | EditCmd::Delete => {
+                if cmd != EditCmd::Delete {
+                    let copied = self.session.copy_ranges(&ranges);
+                    if let Some((first, _)) = extent(&ranges) {
+                        if !copied.is_empty() {
+                            self.clip_clipboard = copied;
+                            self.clip_clipboard_at = first;
+                        }
+                    }
+                }
+                if cmd != EditCmd::Copy {
+                    let inside = self.session.split_ranges(&ranges);
+                    self.delete_events(&inside);
+                }
+                true
+            }
+            EditCmd::Duplicate | EditCmd::DuplicateShared | EditCmd::DuplicateInsert => {
+                let insert = cmd == EditCmd::DuplicateInsert || self.session.ripple_edit;
+                self.arrange.ranges = self.session.duplicate_ranges(&ranges, insert);
+                true
+            }
+            EditCmd::SelectAll | EditCmd::DeselectAll | EditCmd::InvertSelection => {
+                self.arrange.ranges.clear();
+                false
+            }
+            EditCmd::Paste | EditCmd::PasteOriginal => false,
+            _ => {
+                self.cut_out_ranges();
+                false
+            }
+        }
+    }
+
+    /// Split Range: the range becomes selected events.
+    fn cut_out_ranges(&mut self) {
+        if self.arrange.ranges.is_empty() {
+            return;
+        }
+        let inside = self.session.split_ranges(&self.arrange.ranges);
+        self.arrange.ranges.clear();
+        self.arrange.events.set_all(inside);
+    }
+
     /// Ids of the events `want` accepts, track by track.
     fn all_events(&self, want: impl Fn(TrackId, &Clip) -> bool) -> Vec<ClipId> {
         self.session
@@ -984,9 +1046,11 @@ impl LightningDawApp {
 
     /// Pastes the copied events at `beat`, onto the selected track.
     fn paste_clips(&mut self, beat: f64) {
-        if self.clip_clipboard.is_empty() {
+        let Some(first) = self.clip_clipboard.iter().map(|(_, c)| c.start).reduce(f64::min) else {
             return;
-        }
+        };
+        // A copied range may have space before its first event
+        let beat = beat + first - self.clip_clipboard_at;
         let made = self
             .session
             .paste_events(&self.clip_clipboard, beat, self.selected_track_id);
@@ -1000,6 +1064,38 @@ impl LightningDawApp {
             self.session.insert_events(&made);
         }
         self.arrange.events.set_all(made);
+    }
+
+    /// Listen tool: solo the track and play from where it was pressed.
+    fn start_listening(&mut self, track: TrackId, beat: f64) {
+        if self.listening.is_some() || self.engine.transport_recording() {
+            return;
+        }
+        self.listening = Some(Listening {
+            solos: self.session.tracks.iter().map(|t| (t.id, t.solo)).collect(),
+            position: self.engine.transport_position(),
+        });
+        for t in &mut self.session.tracks {
+            t.solo = t.id == track;
+        }
+        self.engine.sync_session(&self.session);
+        self.engine.transport_locate(beat);
+        self.engine.transport_play();
+    }
+
+    /// The button was let go: stop, and everything back as it was.
+    fn stop_listening(&mut self) {
+        let Some(was) = self.listening.take() else {
+            return;
+        };
+        for (id, solo) in was.solos {
+            if let Some(t) = self.session.find_track_mut(id) {
+                t.solo = solo;
+            }
+        }
+        self.engine.transport_stop();
+        self.engine.transport_locate(was.position);
+        self.engine.sync_session(&self.session);
     }
 
     /// Splits the events at `beat` (Studio One: Alt+X at the song cursor);
@@ -1499,6 +1595,8 @@ impl LightningDawApp {
                 } => {
                     self.import_audio_files(paths, track_id, beat);
                 }
+                UiAction::DeleteEvents(ids) => self.delete_events(&ids),
+                UiAction::Listen(track, beat) => self.start_listening(track, beat),
                 UiAction::CreateMidiClip { track_id, beat } => {
                     let clip_id = self.session.alloc_clip_id();
                     if let Some(tr) = self.session.find_track_mut(track_id) {
@@ -1770,6 +1868,7 @@ impl eframe::App for LightningDawApp {
                     !self.undo_stack.is_empty() || self.history_dirty,
                     !self.redo_stack.is_empty(),
                     self.last_area,
+                    &mut self.tool,
                     &mut actions,
                 );
             });
@@ -1920,6 +2019,7 @@ impl eframe::App for LightningDawApp {
                     &mut self.session,
                     &mut self.arrange,
                     ArrangeCtx {
+                        tool: self.tool,
                         pool: &self.engine.audio_pool,
                         playhead,
                         playing: self.engine.transport_playing(),
@@ -2045,6 +2145,9 @@ impl eframe::App for LightningDawApp {
 
         let had_actions = !actions.is_empty();
         self.handle_actions(actions);
+        if !activity.down {
+            self.stop_listening();
+        }
         self.sync_track_selection();
         self.follow_selection_arm();
         self.follow_selection_loop();

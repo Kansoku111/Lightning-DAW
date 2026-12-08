@@ -3,7 +3,7 @@
 //! Keys and menus both run commands from here.
 
 use crate::ui::keys::{Chord, KeyPress};
-use crate::ui::EditCmd;
+use crate::ui::{EditCmd, Tool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -52,6 +52,14 @@ pub enum Cmd {
     Snap,
     Autoscroll,
     ToggleRipple,
+    Tool(Tool),
+    // Range selection
+    CreateRanges,
+    CreateRangesOnTracks,
+    SplitRange,
+    ShrinkRange,
+    DeleteTime,
+    InsertSilence,
     FloatingWindows,
     OptionalViews,
     Fullscreen,
@@ -171,6 +179,17 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Snap, "スナップ", &["N"]),
     (Cmd::Autoscroll, "オートスクロール", &["F"]),
     (Cmd::ToggleRipple, "リップル編集", &["Ctrl+Alt+R"]),
+    (Cmd::Tool(Tool::Arrow), "矢印ツール", &["Q"]),
+    (Cmd::Tool(Tool::Range), "範囲ツール", &["X"]),
+    (Cmd::Tool(Tool::Split), "分割ツール", &["B"]),
+    (Cmd::Tool(Tool::Eraser), "消しゴムツール", &["E"]),
+    (Cmd::Tool(Tool::Listen), "リッスンツール", &["8"]),
+    (Cmd::CreateRanges, "範囲を作成", &["Alt+R"]),
+    (Cmd::CreateRangesOnTracks, "選んだトラックに範囲を作成", &["Shift+R"]),
+    (Cmd::SplitRange, "範囲を分割", &["Ctrl+Alt+X"]),
+    (Cmd::ShrinkRange, "範囲の終わりを前の区切りへ", &["Ctrl+Shift+Backspace"]),
+    (Cmd::DeleteTime, "時間を削除", &["Ctrl+Alt+D"]),
+    (Cmd::InsertSilence, "無音を挿入", &["Ctrl+Alt+I"]),
     (Cmd::FloatingWindows, "別ウィンドウを隠す / 出す", &["F12"]),
     (Cmd::OptionalViews, "周りの表示を隠す / 出す", &["Shift+F12"]),
     (Cmd::Fullscreen, "全画面表示", &["Shift+F"]),

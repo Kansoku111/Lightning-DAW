@@ -4,7 +4,7 @@ use crate::theme::{
     flat_widgets, s1_icon_button, s1_tab_button, S1Colors, S1Icon,
 };
 use crate::ui::command::{self, Cmd, Dir, NavMode};
-use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, UiAction};
+use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, Tool, UiAction};
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2,
@@ -33,6 +33,7 @@ pub fn draw_top_bar(
     can_undo: bool,
     can_redo: bool,
     edit_area: EditArea,
+    tool: &mut Tool,
     actions: &mut Vec<UiAction>,
 ) {
     let bar = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BAR_H));
@@ -201,6 +202,23 @@ pub fn draw_top_bar(
                 }
             });
         });
+
+        ui.add_space(14.0);
+        for (icon, choice, name) in [
+            (S1Icon::Pointer, Tool::Arrow, "矢印ツール"),
+            (S1Icon::RangeTool, Tool::Range, "範囲ツール"),
+            (S1Icon::Knife, Tool::Split, "分割ツール"),
+            (S1Icon::Eraser, Tool::Eraser, "消しゴムツール"),
+            (S1Icon::Monitor, Tool::Listen, "リッスンツール"),
+        ] {
+            let on = *tool == choice;
+            if s1_icon_button(ui, icon, on, S1Colors::ACCENT_BLUE, Vec2::new(24.0, 20.0))
+                .on_hover_text(command::label(name, Cmd::Tool(choice)))
+                .clicked()
+            {
+                *tool = choice;
+            }
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             flat_widgets(ui);

@@ -226,6 +226,11 @@ pub enum S1Icon {
     Follow,
     /// Ripple Edit: what follows closes up
     Ripple,
+    // Mouse tools
+    Pointer,
+    RangeTool,
+    Knife,
+    Eraser,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -365,6 +370,68 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 CornerRadius::ZERO,
                 col,
             );
+        }
+        S1Icon::Pointer => {
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.5, c.y - 6.0),
+                    Pos2::new(c.x + 4.5, c.y + 2.0),
+                    Pos2::new(c.x - 3.5, c.y + 3.5),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            p.line_segment(
+                [Pos2::new(c.x - 0.5, c.y + 1.5), Pos2::new(c.x + 2.0, c.y + 6.0)],
+                Stroke::new(2.0_f32, col),
+            );
+        }
+        S1Icon::RangeTool => {
+            p.rect_filled(
+                Rect::from_center_size(c, Vec2::new(9.0, 8.0)),
+                CornerRadius::ZERO,
+                col.gamma_multiply(0.4),
+            );
+            for x in [c.x - 5.0, c.x + 5.0] {
+                p.line_segment([Pos2::new(x, c.y - 6.0), Pos2::new(x, c.y + 6.0)], stroke);
+            }
+        }
+        S1Icon::Knife => {
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 6.0, c.y + 5.0),
+                    Pos2::new(c.x + 2.0, c.y - 3.0),
+                    Pos2::new(c.x + 3.0, c.y + 1.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            p.line_segment(
+                [Pos2::new(c.x + 2.5, c.y - 2.0), Pos2::new(c.x + 6.0, c.y - 5.5)],
+                Stroke::new(2.2_f32, col),
+            );
+        }
+        S1Icon::Eraser => {
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 6.0, c.y + 1.0),
+                    Pos2::new(c.x + 1.0, c.y - 6.0),
+                    Pos2::new(c.x + 6.0, c.y - 1.0),
+                    Pos2::new(c.x - 1.0, c.y + 6.0),
+                ],
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 6.0, c.y + 1.0),
+                    Pos2::new(c.x - 2.5, c.y - 2.5),
+                    Pos2::new(c.x + 2.5, c.y + 2.5),
+                    Pos2::new(c.x - 1.0, c.y + 6.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
         }
         S1Icon::Info => {
             p.circle_filled(Pos2::new(c.x, c.y - 4.5), 1.3, col);

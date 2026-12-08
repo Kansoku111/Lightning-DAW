@@ -5,6 +5,7 @@ use crate::model::session::{
 };
 use std::collections::HashSet;
 use std::time::Instant;
+use crate::model::range::TimeRange;
 use crate::model::ripple::Origin;
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
@@ -12,7 +13,7 @@ use crate::theme::{
 use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
 use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
-use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, UiAction};
+use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, Tool, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -43,6 +44,11 @@ pub struct ArrangeState {
     /// Scroll this track into view on the next frame
     pub reveal_track: Option<TrackId>,
     pub events: Selection<ClipId>,
+    /// Range selection; empty while events are selected
+    pub ranges: Vec<TimeRange>,
+    range_drag: Option<RangeDrag>,
+    /// Events the eraser has touched, removed when the button is let go
+    erasing: Vec<ClipId>,
     rubber: Option<Rubber>,
     /// Last pointer press landed in the arrangement (keyboard shortcuts go here)
     pub focused: bool,
@@ -67,6 +73,10 @@ struct ClipDrag {
     mode: DragMode,
     grab_beat: f64,
     items: Vec<DragItem>,
+    /// Row the mouse went down on
+    row: Option<usize>,
+    /// Tracks as they were before a dragged range was cut out (for Esc)
+    uncut: Vec<(TrackId, Vec<Clip>)>,
 }
 
 /// A dragged event as it was when the drag started.
@@ -182,12 +192,7 @@ impl ClipDrag {
             }
         }
         let row_of = |id: TrackId| rows.iter().position(|&ti| session.tracks[ti].id == id);
-        let anchor_row = self
-            .items
-            .iter()
-            .find(|i| i.clip == self.anchor)
-            .and_then(|i| row_of(i.track));
-        let (Some(from), Some(to)) = (anchor_row, over_row) else {
+        let (Some(from), Some(to)) = (self.row, over_row) else {
             return;
         };
         let rows_down = to as isize - from as isize;
@@ -239,6 +244,16 @@ impl ClipDrag {
 
     /// Esc: everything goes back where it was.
     fn cancel(self, session: &mut Session) {
+        if !self.uncut.is_empty() {
+            let moved: Vec<ClipId> = self.items.iter().map(|i| i.clip).collect();
+            for t in &mut session.tracks {
+                t.clips.retain(|c| !moved.contains(&c.id));
+                if let Some((_, clips)) = self.uncut.iter().find(|u| u.0 == t.id) {
+                    t.clips = clips.clone();
+                }
+            }
+            return;
+        }
         for i in self.items {
             move_to_track(session, i.clip, i.track);
             if let Some(c) = session.find_clip_mut(i.clip) {
@@ -251,6 +266,56 @@ impl ClipDrag {
             }
         }
     }
+}
+
+/// Dragging out a range selection.
+struct RangeDrag {
+    beat: f64,
+    row: usize,
+    /// Ranges to keep (Shift adds to them)
+    base: Vec<TimeRange>,
+}
+
+/// Starts moving what is inside the ranges: it is cut out and dragged as events.
+fn drag_range(
+    session: &mut Session,
+    st: &mut ArrangeState,
+    pool: &AudioPool,
+    row: usize,
+    track: TrackId,
+    grab_beat: f64,
+) {
+    let uncut: Vec<(TrackId, Vec<Clip>)> = session
+        .tracks
+        .iter()
+        .filter(|t| st.ranges.iter().any(|r| r.track == t.id))
+        .map(|t| (t.id, t.clips.clone()))
+        .collect();
+    let pieces = session.split_ranges(&st.ranges);
+    let under = pieces.iter().copied().find(|&id| {
+        session
+            .find_clip(id)
+            .is_some_and(|(t, c)| t.id == track && c.start <= grab_beat && grab_beat < c.end())
+    });
+    let Some(anchor) = under.or_else(|| pieces.first().copied()) else {
+        return;
+    };
+    st.ranges.clear();
+    st.drag = Some(ClipDrag {
+        anchor,
+        mode: DragMode::Move,
+        grab_beat,
+        items: DragItem::collect(session, &pieces, pool),
+        row: Some(row),
+        uncut,
+    });
+    st.events.set_all(pieces);
+}
+
+fn in_range(ranges: &[TimeRange], track: TrackId, beat: f64) -> bool {
+    ranges
+        .iter()
+        .any(|r| r.track == track && r.start <= beat && beat < r.end)
 }
 
 /// Selecting by dragging over empty lane space.
@@ -313,6 +378,9 @@ impl Default for ArrangeState {
             zooms: ZoomHistory::default(),
             reveal_track: None,
             events: Selection::default(),
+            ranges: Vec::new(),
+            range_drag: None,
+            erasing: Vec::new(),
             rubber: None,
             focused: false,
             snap: true,
@@ -394,6 +462,11 @@ impl ArrangeState {
 
     /// Esc: undoes a running drag. Returns false when there was none.
     pub fn cancel_drag(&mut self, session: &mut Session) -> bool {
+        self.erasing.clear();
+        if let Some(range) = self.range_drag.take() {
+            self.ranges = range.base;
+            return true;
+        }
         if let Some(rubber) = self.rubber.take() {
             self.events.set_all(rubber.base);
             return true;
@@ -475,6 +548,7 @@ impl ArrangeState {
 }
 
 pub struct ArrangeCtx<'a> {
+    pub tool: Tool,
     pub pool: &'a AudioPool,
     pub playhead: f64,
     pub playing: bool,
@@ -618,7 +692,41 @@ pub fn draw_arrange(
         .flat_map(|t| t.clips.iter().map(|c| c.id))
         .collect();
     st.events.retain(|id| alive.contains(id));
+    st.erasing.retain(|id| alive.contains(id));
+    // Selecting events drops the range; so does hiding or removing its track
+    if !st.events.is_empty() && st.range_drag.is_none() {
+        st.ranges.clear();
+    }
+    st.ranges
+        .retain(|r| rows.iter().any(|&ti| session.tracks[ti].id == r.track));
     let adding = modifiers.command || modifiers.shift;
+    // Alt gives the arrow for a moment
+    let tool = if modifiers.alt { Tool::Arrow } else { cx.tool };
+    let arrow = tool == Tool::Arrow;
+    // Ranges and splits snap with Shift too (it adds ranges)
+    let on_grid = {
+        let snapping = st.snap;
+        move |b: f64| {
+            if snapping {
+                (b / snap_unit).round() * snap_unit
+            } else {
+                b
+            }
+        }
+    };
+    let new_range = move |st: &mut ArrangeState, origin: Pos2, keep: bool| {
+        let Some(row) = row_at(origin.y) else {
+            return;
+        };
+        let base = if keep { st.ranges.clone() } else { Vec::new() };
+        st.events.clear();
+        st.ranges = base.clone();
+        st.range_drag = Some(RangeDrag {
+            beat: on_grid(beat_at(origin.x)).max(0.0),
+            row,
+            base,
+        });
+    };
 
     // ---------- Interaction: lanes (empty space) ----------
     let press_origin = ui.input(|i| i.pointer.press_origin());
@@ -637,7 +745,7 @@ pub fn draw_arrange(
             base,
         });
     };
-    for (ri, &ti) in rows.iter().enumerate() {
+    for (ri, &ti) in rows.iter().enumerate().filter(|_| arrow) {
         let t = &session.tracks[ti];
         let r = Rect::from_min_size(
             Pos2::new(lanes.left(), row_top(ri)),
@@ -656,12 +764,23 @@ pub fn draw_arrange(
             actions.push(UiAction::ClickTrack(t.id));
             if !adding {
                 st.events.clear();
+                st.ranges.clear();
             }
         }
+        let tid = t.id;
         if resp.drag_started_by(egui::PointerButton::Primary) {
-            start_rubber(st);
-            actions.push(UiAction::SelectTrack(t.id));
+            let origin = press_origin.unwrap_or(r.center());
+            actions.push(UiAction::SelectTrack(tid));
+            if modifiers.command {
+                new_range(st, origin, modifiers.shift);
+            } else if in_range(&st.ranges, tid, beat_at(origin.x)) {
+                drag_range(session, st, cx.pool, ri, tid, beat_at(origin.x));
+                break;
+            } else {
+                start_rubber(st);
+            }
         }
+        let t = &session.tracks[ti];
         if resp.double_clicked() {
             if modifiers.shift {
                 // Studio One: Shift + double-click selects the whole track
@@ -696,10 +815,11 @@ pub fn draw_arrange(
         Pos2::new(full.left(), (row_top(rows.len())).max(lanes.top())),
         lanes.right_bottom(),
     );
-    if below.height() > 1.0 {
+    if arrow && below.height() > 1.0 {
         let resp = ui.interact(below, Id::new("arr_below"), Sense::click_and_drag());
         if resp.clicked() {
             st.events.clear();
+            st.ranges.clear();
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
             start_rubber(st);
@@ -716,7 +836,9 @@ pub fn draw_arrange(
 
     // ---------- Interaction: clips ----------
     let mut cursor = None;
-    for (ri, &ti) in rows.iter().enumerate() {
+    // A drag that starts on a range moves the range (set up after the loop)
+    let mut grabbed_range = None;
+    for (ri, &ti) in rows.iter().enumerate().filter(|_| arrow) {
         let t = &session.tracks[ti];
         let y0 = row_top(ri);
         for c in &t.clips {
@@ -732,8 +854,13 @@ pub fn draw_arrange(
                     cursor = Some(CursorIcon::ResizeHorizontal);
                 }
             }
-            if resp.drag_started() {
-                let origin = press_origin.unwrap_or(r.center());
+            let started = resp.drag_started();
+            let origin = press_origin.unwrap_or(r.center());
+            if started && modifiers.command {
+                new_range(st, origin, modifiers.shift);
+            } else if started && in_range(&st.ranges, t.id, beat_at(origin.x)) {
+                grabbed_range = Some((ri, t.id, beat_at(origin.x)));
+            } else if started {
                 if !st.events.contains(&c.id) {
                     if adding {
                         st.events.insert(c.id);
@@ -753,6 +880,8 @@ pub fn draw_arrange(
                     mode,
                     grab_beat: beat_at(origin.x),
                     items: DragItem::collect(session, st.events.items(), cx.pool),
+                    row: Some(ri),
+                    uncut: Vec::new(),
                 });
                 actions.push(UiAction::SelectTrack(t.id));
             }
@@ -827,6 +956,112 @@ pub fn draw_arrange(
             });
         }
     }
+    if let Some((row, track, beat)) = grabbed_range {
+        drag_range(session, st, cx.pool, row, track, beat);
+        actions.push(UiAction::SelectTrack(track));
+    }
+
+    // ---------- Interaction: the other tools ----------
+    // Where the split tool would cut: (row, beat)
+    let mut split_mark = None;
+    if !arrow {
+        let resp = ui.interact(lanes, Id::new("arr_tool"), Sense::click_and_drag());
+        let spot = |p: Pos2, session: &Session| {
+            let ri = row_at(p.y)?;
+            let t = &session.tracks[rows[ri]];
+            let beat = beat_at(p.x);
+            let event = t
+                .clips
+                .iter()
+                .rev()
+                .find(|c| c.start <= beat && beat < c.end())
+                .map(|c| c.id);
+            Some((ri, t.id, beat, event))
+        };
+        let hovered = resp.hover_pos().and_then(|p| spot(p, session));
+        let pressed_at = resp.interact_pointer_pos().and_then(|p| spot(p, session));
+        match tool {
+            Tool::Range => {
+                let over = hovered.is_some_and(|(_, t, b, _)| in_range(&st.ranges, t, b));
+                if resp.hovered() {
+                    cursor = Some(if over {
+                        CursorIcon::Grab
+                    } else {
+                        CursorIcon::Crosshair
+                    });
+                }
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    let origin = press_origin.unwrap_or_default();
+                    match spot(origin, session) {
+                        Some((ri, t, beat, _))
+                            if !modifiers.shift && in_range(&st.ranges, t, beat) =>
+                        {
+                            drag_range(session, st, cx.pool, ri, t, beat);
+                        }
+                        _ => new_range(st, origin, modifiers.shift),
+                    }
+                }
+                if let Some((_, track, beat, event)) = pressed_at {
+                    let inside = in_range(&st.ranges, track, beat);
+                    if resp.double_clicked() {
+                        // On a range: cut at its edges; on an event: cut there
+                        if inside {
+                            actions.push(UiAction::Cmd(Cmd::SplitRange));
+                        } else if let Some(id) = event {
+                            session.split_events_at(&[id], on_grid(beat));
+                        }
+                    } else if resp.clicked() && !inside {
+                        if !modifiers.shift {
+                            st.ranges.clear();
+                        }
+                        st.events.clear();
+                        actions.push(UiAction::ClickTrack(track));
+                        actions.push(UiAction::Locate(on_grid(beat).max(0.0)));
+                    }
+                }
+            }
+            Tool::Split => {
+                if let Some((ri, _, beat, _)) = hovered {
+                    split_mark = Some((ri, on_grid(beat)));
+                }
+                if resp.clicked() {
+                    if let Some((_, track, beat, Some(id))) = pressed_at {
+                        let ids = if st.events.contains(&id) {
+                            st.events.items().to_vec()
+                        } else {
+                            vec![id]
+                        };
+                        session.split_events_at(&ids, on_grid(beat));
+                        actions.push(UiAction::SelectTrack(track));
+                    }
+                }
+            }
+            Tool::Eraser => {
+                if resp.is_pointer_button_down_on() || resp.clicked() {
+                    if let Some((_, _, _, Some(id))) = pressed_at {
+                        // The first one touched takes the rest of the selection along
+                        if st.erasing.is_empty() && st.events.contains(&id) {
+                            st.erasing = st.events.items().to_vec();
+                        } else if !st.erasing.contains(&id) {
+                            st.erasing.push(id);
+                        }
+                    }
+                }
+            }
+            Tool::Listen => {
+                if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                    if let Some((_, track, beat, _)) = hovered {
+                        actions.push(UiAction::Listen(track, beat.max(0.0)));
+                    }
+                }
+            }
+            Tool::Arrow => {}
+        }
+    }
+    if !st.erasing.is_empty() && !ui.input(|i| i.pointer.primary_down()) {
+        actions.push(UiAction::DeleteEvents(std::mem::take(&mut st.erasing)));
+    }
+
     if st.drag.as_ref().is_some_and(|d| d.mode != DragMode::Move) {
         cursor = Some(CursorIcon::ResizeHorizontal);
     }
@@ -868,6 +1103,28 @@ pub fn draw_arrange(
                     }
                 }
             }
+        }
+    }
+
+    // Range being dragged out: time by tracks
+    if let Some(drag) = &st.range_drag {
+        if !primary_down {
+            st.range_drag = None;
+            st.ranges.retain(|r| r.end > r.start + 1e-9);
+        } else if let (Some(p), false) = (ui.input(|i| i.pointer.interact_pos()), rows.is_empty()) {
+            let beat = on_grid(beat_at(p.x)).max(0.0);
+            let row = row_at(p.y).unwrap_or(if p.y < lanes.top() {
+                0
+            } else {
+                rows.len() - 1
+            });
+            let (start, end) = (drag.beat.min(beat), drag.beat.max(beat));
+            let mut ranges = drag.base.clone();
+            for ri in drag.row.min(row)..=drag.row.max(row).min(rows.len() - 1) {
+                let track = session.tracks[rows[ri]].id;
+                ranges.push(TimeRange { track, start, end });
+            }
+            st.ranges = ranges;
         }
     }
 
@@ -1045,6 +1302,40 @@ pub fn draw_arrange(
             Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
             StrokeKind::Inside,
         );
+    }
+
+    // Range selection
+    for r in &st.ranges {
+        if let Some(ri) = rows.iter().position(|&ti| session.tracks[ti].id == r.track) {
+            let area = Rect::from_min_max(
+                Pos2::new(x_of(r.start), row_top(ri)),
+                Pos2::new(x_of(r.end), row_top(ri) + row_h),
+            );
+            lp.rect_filled(
+                area,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(200, 215, 235, 55),
+            );
+            lp.vline(area.left(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
+            lp.vline(area.right(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
+        }
+    }
+    // What the eraser is about to remove
+    for (ri, &ti) in rows.iter().enumerate() {
+        for c in &session.tracks[ti].clips {
+            if st.erasing.contains(&c.id) {
+                lp.rect_filled(
+                    clip_rect(c, row_top(ri), row_h, &x_of),
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(20, 20, 24, 170),
+                );
+            }
+        }
+    }
+    if let Some((ri, beat)) = split_mark {
+        let y = row_top(ri)..=row_top(ri) + row_h;
+        lp.vline(x_of(beat), y, Stroke::new(1.5_f32, Color32::WHITE));
+        lp.vline(x_of(beat), lanes.y_range(), Stroke::new(1.0_f32, Color32::from_white_alpha(60)));
     }
 
     // Recording in progress on armed tracks

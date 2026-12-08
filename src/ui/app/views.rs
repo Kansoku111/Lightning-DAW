@@ -7,6 +7,7 @@ use crate::model::session::{InsertId, TrackId};
 use crate::theme::S1Colors;
 use crate::ui::command::Cmd;
 use crate::ui::console::{draw_console, ConsoleState};
+use crate::model::range::extent;
 use crate::ui::finder::{Finder, FinderKind, Pick, Place};
 use crate::ui::keys;
 use crate::ui::piano_roll::draw_piano_roll;
@@ -270,11 +271,13 @@ impl LightningDawApp {
             return self.arrange.fit_target(looped.0, looped.1, None);
         }
         let ids = self.arrange.events.items();
-        let (start, end) = self.session.events_span(ids)?;
+        let ranges = &self.arrange.ranges;
+        let (start, end) = extent(ranges).or_else(|| self.session.events_span(ids))?;
         let tracks: Vec<TrackId> = ids
             .iter()
             .filter_map(|id| self.session.find_clip(*id))
             .map(|(t, _)| t.id)
+            .chain(ranges.iter().map(|r| r.track))
             .collect();
         self.arrange
             .fit_target(start, end, vertical.then_some(tracks.as_slice()))
@@ -430,6 +433,7 @@ impl LightningDawApp {
             &mut self.editor,
             &self.engine,
             playhead,
+            self.tool,
             actions,
         );
         // Edits in a shared part show up in all its copies

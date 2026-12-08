@@ -4,6 +4,7 @@
 use super::LightningDawApp;
 use crate::model::markers::parse_position;
 use crate::model::quantize::{grid_name, Quantize};
+use crate::model::range::{extent, TimeRange};
 use crate::model::session::{ClipId, TrackId, TrackKind, BEATS_PER_BAR};
 use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
@@ -46,7 +47,8 @@ impl LightningDawApp {
     pub(super) fn run(&mut self, cmd: Cmd, area: Option<EditArea>, actions: &mut Vec<UiAction>) {
         let in_editor = area == Some(EditArea::Editor) && self.editor_shown();
         let pos = self.engine.transport_position();
-        let selected_range = self.session.events_span(self.arrange.events.items());
+        let selected_range = extent(&self.arrange.ranges)
+            .or_else(|| self.session.events_span(self.arrange.events.items()));
         match cmd {
             // ---- File ----
             Cmd::NewSong => actions.push(UiAction::NewSong),
@@ -119,6 +121,12 @@ impl LightningDawApp {
                 }
             }
             Cmd::Autoscroll => self.arrange.follow = !self.arrange.follow,
+            Cmd::Tool(tool) => self.tool = tool,
+            Cmd::CreateRanges => self.create_ranges(),
+            Cmd::CreateRangesOnTracks => self.create_ranges_on_tracks(),
+            Cmd::SplitRange => self.cut_out_ranges(),
+            Cmd::ShrinkRange => self.shrink_ranges(),
+            Cmd::DeleteTime | Cmd::InsertSilence => self.edit_time(cmd),
             Cmd::ToggleRipple => {
                 self.session.ripple_edit = !self.session.ripple_edit;
                 self.report_toggle("リップル編集", self.session.ripple_edit);
@@ -258,7 +266,10 @@ impl LightningDawApp {
                     });
                 }
             }
-            Cmd::ToggleEventMute => self.toggle_event_mute(),
+            Cmd::ToggleEventMute => {
+                self.cut_out_ranges();
+                self.toggle_event_mute();
+            }
 
             // ---- Selection ----
             Cmd::FocusNext => self.navigate(Dir::Right, NavMode::Move, in_editor),
@@ -333,6 +344,124 @@ impl LightningDawApp {
                     grid_name(self.session.quantize.grid())
                 );
             }
+        }
+    }
+
+    /// Create Ranges: one for each selected event.
+    fn create_ranges(&mut self) {
+        let ranges: Vec<TimeRange> = self
+            .arrange
+            .events
+            .items()
+            .iter()
+            .filter_map(|id| self.session.find_clip(*id))
+            .map(|(t, c)| TimeRange {
+                track: t.id,
+                start: c.start,
+                end: c.end(),
+            })
+            .collect();
+        if !ranges.is_empty() {
+            self.arrange.events.clear();
+            self.arrange.ranges = ranges;
+        }
+    }
+
+    /// Create Ranges on Tracks: the selected time (or the loop) on every selected
+    /// track.
+    fn create_ranges_on_tracks(&mut self) {
+        let (start, end) = extent(&self.arrange.ranges)
+            .or_else(|| self.session.events_span(self.arrange.events.items()))
+            .unwrap_or((self.session.loop_start, self.session.loop_end));
+        let ranges: Vec<TimeRange> = self
+            .shown_tracks()
+            .into_iter()
+            .filter(|id| self.track_sel.contains(id))
+            .filter(|&id| self.session.find_track(id).is_some_and(|t| t.has_timeline()))
+            .map(|track| TimeRange { track, start, end })
+            .collect();
+        if !ranges.is_empty() && end > start {
+            self.arrange.events.clear();
+            self.arrange.ranges = ranges;
+        }
+    }
+
+    /// Size Range End to Hotspot Back: the end goes to the event edge, marker or
+    /// loop end before it.
+    fn shrink_ranges(&mut self) {
+        let Some((first, last)) = extent(&self.arrange.ranges) else {
+            return;
+        };
+        let tracks: Vec<TrackId> = self.arrange.ranges.iter().map(|r| r.track).collect();
+        let Some(to) = self.session.previous_hotspot(last, &tracks) else {
+            return;
+        };
+        if to <= first {
+            return;
+        }
+        for r in &mut self.arrange.ranges {
+            r.end = r.end.min(to);
+        }
+        self.arrange.ranges.retain(|r| r.end > r.start);
+    }
+
+    /// Delete Time / Insert Silence: on the range; without one, ask for the time
+    /// and do it on every track.
+    fn edit_time(&mut self, cmd: Cmd) {
+        let ranges = std::mem::take(&mut self.arrange.ranges);
+        if ranges.is_empty() {
+            let kind = if cmd == Cmd::DeleteTime {
+                PromptKind::DeleteTime
+            } else {
+                PromptKind::InsertSilence
+            };
+            let text = format!(
+                "{} {}",
+                format_bbt(self.session.loop_start),
+                format_bbt(self.session.loop_end)
+            );
+            self.prompt = Some(Prompt::new(kind, text));
+            return;
+        }
+        // Markers and the loop follow when the range covers every shown track
+        let song_wide = self
+            .shown_tracks()
+            .into_iter()
+            .filter(|&id| self.session.find_track(id).is_some_and(|t| t.has_timeline()))
+            .all(|id| ranges.iter().any(|r| r.track == id));
+        if cmd == Cmd::DeleteTime {
+            self.session.delete_time(&ranges, song_wide);
+        } else {
+            self.session.insert_silence(&ranges, song_wide);
+        }
+    }
+
+    /// The time typed for Delete Time / Insert Silence, on every track.
+    fn edit_typed_time(&mut self, kind: PromptKind, text: &str) {
+        let bpm = self.session.bpm;
+        let mut typed = text.split_whitespace().map(|t| parse_position(t, bpm));
+        let (Some(Some(start)), Some(Some(end))) = (typed.next(), typed.next()) else {
+            self.status_message = "開始と終了を入力してください".to_string();
+            return;
+        };
+        if end <= start {
+            return;
+        }
+        let ranges: Vec<TimeRange> = self
+            .session
+            .tracks
+            .iter()
+            .filter(|t| t.has_timeline())
+            .map(|t| TimeRange {
+                track: t.id,
+                start,
+                end,
+            })
+            .collect();
+        if kind == PromptKind::DeleteTime {
+            self.session.delete_time(&ranges, true);
+        } else {
+            self.session.insert_silence(&ranges, true);
         }
     }
 
@@ -418,6 +547,9 @@ impl LightningDawApp {
                 Some(beat) => self.locate(beat),
                 None => self.status_message = format!("位置が読めません: {}", text.trim()),
             },
+            PromptKind::DeleteTime | PromptKind::InsertSilence => {
+                self.edit_typed_time(kind, text);
+            }
         }
     }
 
@@ -597,8 +729,10 @@ impl LightningDawApp {
         }
         if self.editor.is_dragging() {
             self.editor.pending.push(EditCmd::CancelDrag);
-        } else {
+        } else if self.show_settings {
             self.show_settings = false;
+        } else {
+            self.arrange.ranges.clear();
         }
     }
 }

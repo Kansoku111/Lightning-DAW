@@ -24,6 +24,19 @@ pub enum LowerView {
     Editor,
 }
 
+/// The mouse tool (Studio One's toolbar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tool {
+    #[default]
+    Arrow,
+    /// Selects time on tracks
+    Range,
+    Split,
+    Eraser,
+    /// Plays a track from where it is held
+    Listen,
+}
+
 /// Where Cut / Copy / Paste / Delete go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditArea {
@@ -239,6 +252,9 @@ pub enum UiAction {
     /// A command picked from a menu or button
     Cmd(command::Cmd),
     /// Select the events that play this audio file
+    /// Listen tool: play this track from here while the button is held
+    Listen(TrackId, f64),
+    DeleteEvents(Vec<crate::model::session::ClipId>),
     SelectFileEvents(PathBuf),
     /// Hide a track; on a selected track the whole selection
     HideTracks(TrackId),
