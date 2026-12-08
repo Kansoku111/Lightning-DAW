@@ -4,6 +4,7 @@ use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
     Clip, ClipContent, ClipId, InsertId, MidiNote, Session, TrackId, TrackKind, BEATS_PER_BAR,
 };
+use std::path::PathBuf;
 use std::collections::HashSet;
 use std::time::Instant;
 use crate::model::range::TimeRange;
@@ -78,6 +79,9 @@ pub struct ArrangeState {
     layer_drag: Option<(TrackId, u32, f64)>,
     /// Automation over the lanes
     pub lane: LaneState,
+    bend_drag: Option<BendDrag>,
+    /// File and marker the bend menu was opened on
+    bend_menu: Option<(PathBuf, Option<usize>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +108,22 @@ struct ClipDrag {
     row: Option<usize>,
     /// Tracks as they were before a dragged range was cut out (for Esc)
     uncut: Vec<(TrackId, Vec<Clip>)>,
+}
+
+/// A bend marker being dragged, and where it goes when let go.
+struct BendDrag {
+    clip: ClipId,
+    path: PathBuf,
+    index: usize,
+    time: f64,
+    /// Alt: only the marker moves, the audio stays
+    relocate: bool,
+}
+
+/// Song position of a bend marker as `c` plays it, if that is inside the event.
+fn bend_beat(c: &Clip, offset_sec: f64, time: f64, bpm: f32) -> Option<f64> {
+    let beat = c.start + (time - offset_sec) * bpm as f64 / 60.0;
+    (beat >= c.start && beat <= c.end()).then_some(beat)
 }
 
 /// A dragged event as it was when the drag started.
@@ -468,6 +488,8 @@ impl Default for ArrangeState {
             layer_range: None,
             layer_drag: None,
             lane: LaneState::default(),
+            bend_drag: None,
+            bend_menu: None,
         }
     }
 }
@@ -818,8 +840,12 @@ pub fn draw_arrange(
     st.ranges
         .retain(|r| rows.iter().any(|&ti| session.tracks[ti].id == r.track));
     let adding = modifiers.command || modifiers.shift;
-    // Alt gives the arrow for a moment
-    let tool = if modifiers.alt { Tool::Arrow } else { cx.tool };
+    // Alt gives the arrow for a moment (the bend tool uses it itself)
+    let tool = if modifiers.alt && cx.tool != Tool::Bend {
+        Tool::Arrow
+    } else {
+        cx.tool
+    };
     let arrow = tool == Tool::Arrow;
     // Ranges and splits snap with Shift too (it adds ranges)
     let on_grid = {
@@ -1221,7 +1247,100 @@ pub fn draw_arrange(
                     }
                 }
             }
+            Tool::Bend => {
+                // The audio event under a point, and the marker near it
+                let near = |pos: Pos2, session: &Session| {
+                    let (_, track, _, event) = spot(pos, session)?;
+                    let (_, c) = session.find_clip(event?)?;
+                    let ClipContent::Audio { path, offset_sec } = &c.content else {
+                        return None;
+                    };
+                    let marker = session.bend_markers(path).iter().position(|m| {
+                        bend_beat(c, *offset_sec, m.time, session.bpm)
+                            .is_some_and(|b| (x_of(b) - pos.x).abs() <= 4.0)
+                    });
+                    // Seconds into the file under the pointer
+                    let time =
+                        offset_sec + (beat_at(pos.x) - c.start) * 60.0 / session.bpm as f64;
+                    Some((track, c.id, path.clone(), time, marker))
+                };
+                if let Some((.., marker)) = resp.hover_pos().and_then(|p| near(p, session)) {
+                    cursor = Some(if marker.is_some() {
+                        CursorIcon::ResizeHorizontal
+                    } else {
+                        CursorIcon::Crosshair
+                    });
+                }
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    let from = press_origin.and_then(|p| near(p, session));
+                    if let Some((_, clip, path, _, Some(index))) = from {
+                        let time = session.bend_markers(&path)[index].time;
+                        st.bend_drag = Some(BendDrag {
+                            clip,
+                            path,
+                            index,
+                            time,
+                            relocate: modifiers.alt,
+                        });
+                    }
+                }
+                if let (Some(drag), Some(pos)) = (&mut st.bend_drag, resp.interact_pointer_pos()) {
+                    if let Some((_, c)) = session.find_clip(drag.clip) {
+                        if let ClipContent::Audio { offset_sec, .. } = &c.content {
+                            drag.time = offset_sec
+                                + (snap(beat_at(pos.x)) - c.start) * 60.0 / session.bpm as f64;
+                        }
+                    }
+                }
+                let at = resp.interact_pointer_pos().and_then(|p| near(p, session));
+                if let Some((track, clip, path, time, marker)) = at {
+                    let duration = cx.pool.get(&path).map_or(0.0, |d| d.duration_sec());
+                    if resp.double_clicked() {
+                        if let Some(i) = marker {
+                            session.remove_bend(&path, i);
+                        }
+                    } else if resp.clicked() {
+                        st.events.only(clip);
+                        actions.push(UiAction::SelectTrack(track));
+                        if marker.is_none() {
+                            session.add_bend(&path, time, duration);
+                        }
+                    }
+                    if resp.secondary_clicked() {
+                        st.bend_menu = Some((path, marker));
+                    }
+                }
+                let menu = st.bend_menu.clone();
+                resp.context_menu(|ui| {
+                    let Some((path, marker)) = menu else {
+                        return;
+                    };
+                    let duration = cx.pool.get(&path).map_or(0.0, |d| d.duration_sec());
+                    if let Some(i) = marker {
+                        if ui.button("元の位置に戻す").clicked() {
+                            session.reset_bend(&path, i, duration);
+                            ui.close_menu();
+                        }
+                        if ui.button("削除").clicked() {
+                            session.remove_bend(&path, i);
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("すべてのマーカーを削除").clicked() {
+                        session.bends.retain(|b| b.path != path);
+                        ui.close_menu();
+                    }
+                });
+            }
             Tool::Arrow => {}
+        }
+    }
+    if let Some(drag) = st.bend_drag.take_if(|_| !ui.input(|i| i.pointer.primary_down())) {
+        let duration = cx.pool.get(&drag.path).map_or(0.0, |d| d.duration_sec());
+        if drag.relocate {
+            session.relocate_bend(&drag.path, drag.index, drag.time, duration);
+        } else {
+            session.move_bend(&drag.path, drag.index, drag.time, duration);
         }
     }
     if !st.erasing.is_empty() && !ui.input(|i| i.pointer.primary_down()) {
@@ -1636,6 +1755,40 @@ pub fn draw_arrange(
                     CornerRadius::same(2),
                     Color32::from_rgba_unmultiplied(20, 20, 24, 170),
                 );
+            }
+        }
+    }
+    // Bend markers, with a flag at the foot of the ones that were moved
+    for (ri, &ti) in rows.iter().enumerate() {
+        let (top, bottom) = (row_top(ri) + 1.0, row_top(ri) + row_h - 1.0);
+        if top > lanes.bottom() || bottom < lanes.top() {
+            continue;
+        }
+        for c in &session.tracks[ti].clips {
+            let ClipContent::Audio { path, offset_sec } = &c.content else {
+                continue;
+            };
+            for (i, m) in session.bend_markers(path).iter().enumerate() {
+                let dragged = st.bend_drag.as_ref().filter(|d| d.index == i && d.path == *path);
+                let time = dragged.map_or(m.time, |d| d.time);
+                let Some(beat) = bend_beat(c, *offset_sec, time, session.bpm) else {
+                    continue;
+                };
+                let x = x_of(beat);
+                let ink = Color32::from_rgb(120, 200, 255);
+                lp.vline(x, top..=bottom, Stroke::new(1.0_f32, ink));
+                if (time - m.source).abs() > 1e-4 {
+                    let side = if time > m.source { 6.0 } else { -6.0 };
+                    lp.add(Shape::convex_polygon(
+                        vec![
+                            Pos2::new(x, bottom - 8.0),
+                            Pos2::new(x + side, bottom - 4.0),
+                            Pos2::new(x, bottom),
+                        ],
+                        ink,
+                        Stroke::NONE,
+                    ));
+                }
             }
         }
     }

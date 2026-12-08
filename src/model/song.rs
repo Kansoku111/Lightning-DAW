@@ -2,7 +2,8 @@
 
 use crate::model::automation::{AutoMode, ParamTarget};
 use crate::model::session::{
-    AudioInputRoute, ClipId, InsertId, Session, Track, TrackId, TrackKind, TrackOutputRoute,
+    AudioInputRoute, ClipContent, ClipId, InsertId, Session, Track, TrackId, TrackKind,
+    TrackOutputRoute,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -163,6 +164,15 @@ impl Session {
     ) -> Vec<TrackId> {
         if options.tempo {
             self.bpm = from.bpm;
+        }
+        // Bend markers go with the audio files the new events play
+        for bend in &from.bends {
+            let used = self.tracks.iter().flat_map(|t| &t.clips).any(|c| {
+                matches!(&c.content, ClipContent::Audio { path, .. } if *path == bend.path)
+            });
+            if used && self.bend_markers(&bend.path).is_empty() {
+                self.bends.push(bend.clone());
+            }
         }
         if options.markers {
             for m in &from.markers {

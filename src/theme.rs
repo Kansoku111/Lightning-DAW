@@ -212,6 +212,7 @@ pub enum S1Icon {
     RangeTool,
     Knife,
     Eraser,
+    Bend,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -375,6 +376,21 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
             );
             for x in [c.x - 5.0, c.x + 5.0] {
                 p.line_segment([Pos2::new(x, c.y - 6.0), Pos2::new(x, c.y + 6.0)], stroke);
+            }
+        }
+        // A marker with room to be pushed either way
+        S1Icon::Bend => {
+            p.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)], stroke);
+            for side in [-1.0_f32, 1.0] {
+                p.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(c.x + side * 6.5, c.y),
+                        Pos2::new(c.x + side * 2.5, c.y - 3.5),
+                        Pos2::new(c.x + side * 2.5, c.y + 3.5),
+                    ],
+                    col,
+                    Stroke::NONE,
+                ));
             }
         }
         S1Icon::Knife => {

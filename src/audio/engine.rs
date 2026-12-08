@@ -1525,6 +1525,11 @@ impl AudioEngine {
 
     pub fn sync_session(&mut self, session: &Session) {
         while self.retired_rx.try_recv().is_ok() {}
+        let bends = session.bends.iter().map(|b| {
+            let markers = b.markers.iter().map(|m| (m.time, m.source)).collect();
+            (b.path.clone(), markers)
+        });
+        self.audio_pool.set_bends(bends.collect());
         let fresh = Arc::new(MixerSnapshot::from_session(
             session,
             &mut self.audio_pool,

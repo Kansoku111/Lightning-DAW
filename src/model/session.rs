@@ -1,4 +1,5 @@
 use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
+use crate::model::bend::Bend;
 use crate::model::lyrics::Lyric;
 use crate::model::markers::Marker;
 use crate::model::mixer::{Group, Scene, SceneRecall};
@@ -434,6 +435,9 @@ pub struct Session {
     pub scratch_pads: Vec<ScratchPad>,
     #[serde(default)]
     pub next_pad_id: u32,
+    /// Bend markers of the audio files that have them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bends: Vec<Bend>,
     /// The lyrics track, in song order
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lyrics: Vec<Lyric>,
@@ -484,6 +488,7 @@ impl Session {
             groups_suspended: false,
             scenes: Vec::new(),
             scene_recall: SceneRecall::default(),
+            bends: Vec::new(),
             lyrics: Vec::new(),
             next_lyric_id: 0,
             show_lyrics: false,

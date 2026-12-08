@@ -34,6 +34,49 @@ impl LightningDawApp {
         }
     }
 
+    /// Alt+Ins: a bend marker at the cursor, in the selected audio events there
+    /// (or the one of the selected track).
+    pub(super) fn insert_bend_markers(&mut self) {
+        let at = self.engine.transport_position();
+        let under = |c: &Clip| !c.is_midi() && c.start < at && at < c.end();
+        let mut ids: Vec<ClipId> = self
+            .arrange
+            .events
+            .iter()
+            .copied()
+            .filter(|id| self.session.find_clip(*id).is_some_and(|(_, c)| under(c)))
+            .collect();
+        if ids.is_empty() {
+            ids.extend(
+                self.session
+                    .find_track(self.selected_track_id)
+                    .and_then(|t| t.clips.iter().find(|c| under(c)))
+                    .map(|c| c.id),
+            );
+        }
+        let mut added = 0;
+        for id in ids {
+            let Some((path, offset_sec, _)) = self.audio_material(id) else {
+                continue;
+            };
+            let Some((_, clip)) = self.session.find_clip(id) else {
+                continue;
+            };
+            let time = offset_sec + (at - clip.start) * 60.0 / self.session.bpm.max(1.0) as f64;
+            let duration = self
+                .engine
+                .audio_pool
+                .get(&path)
+                .map_or(0.0, |d| d.duration_sec());
+            added += self.session.add_bend(&path, time, duration).is_some() as usize;
+        }
+        if added == 0 {
+            self.status_message = "カーソル位置にオーディオイベントがありません".to_string();
+        } else {
+            self.engine.sync_session(&self.session);
+        }
+    }
+
     pub(super) fn autofade_events(&mut self) {
         let ids = self.audio_selection();
         self.session.autofade(&ids);

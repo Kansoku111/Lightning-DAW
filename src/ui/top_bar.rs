@@ -238,6 +238,7 @@ pub fn draw_top_bar(
             (S1Icon::RangeTool, Tool::Range, "範囲ツール"),
             (S1Icon::Knife, Tool::Split, "分割ツール"),
             (S1Icon::Eraser, Tool::Eraser, "消しゴムツール"),
+            (S1Icon::Bend, Tool::Bend, "ベンドツール"),
             (S1Icon::Monitor, Tool::Listen, "リッスンツール"),
         ] {
             let on = *tool == choice;

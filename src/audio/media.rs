@@ -1,3 +1,4 @@
+use crate::audio::stretch::warp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -246,10 +247,21 @@ pub fn write_wav(
 #[derive(Default)]
 pub struct AudioPool {
     entries: HashMap<PathBuf, Result<Arc<AudioData>, String>>,
+    /// Files with bend markers: the markers and the audio stretched to them,
+    /// which is what everything plays and draws
+    bent: HashMap<PathBuf, (Vec<(f64, f64)>, Arc<AudioData>)>,
 }
 
 impl AudioPool {
     pub fn load(&mut self, path: &Path) -> Result<Arc<AudioData>, String> {
+        match self.bent.get(path) {
+            Some((_, data)) => Ok(Arc::clone(data)),
+            None => self.load_original(path),
+        }
+    }
+
+    /// The file as it is on disk, whatever its bend markers say.
+    pub fn load_original(&mut self, path: &Path) -> Result<Arc<AudioData>, String> {
         self.entries
             .entry(path.to_path_buf())
             .or_insert_with(|| decode_audio_file(path).map(Arc::new))
@@ -264,10 +276,34 @@ impl AudioPool {
     }
 
     pub fn get(&self, path: &Path) -> Option<Arc<AudioData>> {
+        if let Some((_, data)) = self.bent.get(path) {
+            return Some(Arc::clone(data));
+        }
         self.entries
             .get(path)
             .and_then(|r| r.as_ref().ok())
             .cloned()
+    }
+
+    /// The bend markers of the song as (file, [(time played, time recorded)]).
+    /// Files whose markers changed are stretched again.
+    pub fn set_bends(&mut self, bends: Vec<(PathBuf, Vec<(f64, f64)>)>) {
+        self.bent
+            .retain(|path, _| bends.iter().any(|(p, _)| p == path));
+        for (path, markers) in bends {
+            if self.bent.get(&path).is_some_and(|(m, _)| *m == markers) {
+                continue;
+            }
+            let Ok(data) = self.load_original(&path) else {
+                continue;
+            };
+            let end = data.duration_sec();
+            let mut anchors = vec![(0.0, 0.0)];
+            anchors.extend(markers.iter().filter(|m| m.0 < end && m.1 < end));
+            anchors.push((end, end));
+            let stretched = Arc::new(warp(&data, &anchors));
+            self.bent.insert(path, (markers, stretched));
+        }
     }
 }
 

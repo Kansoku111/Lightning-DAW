@@ -44,6 +44,8 @@ pub enum Tool {
     Range,
     Split,
     Eraser,
+    /// Places and drags bend markers
+    Bend,
     /// Plays a track from where it is held
     Listen,
 }

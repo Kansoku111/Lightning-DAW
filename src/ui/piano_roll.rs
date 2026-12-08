@@ -506,7 +506,12 @@ pub fn draw_piano_roll(
     // ---------- Note grid ----------
     let gresp = ui.interact(grid, Id::new("pr_grid"), Sense::click_and_drag());
     // Alt gives the arrow for a moment
-    let tool = if modifiers.alt { Tool::Arrow } else { tool };
+    // Bend markers are for audio: here that tool is the arrow
+    let tool = if modifiers.alt || tool == Tool::Bend {
+        Tool::Arrow
+    } else {
+        tool
+    };
     let arrow = tool == Tool::Arrow;
     if let Some(h) = gresp.hover_pos().filter(|_| arrow) {
         match hit(notes, h) {
@@ -708,7 +713,7 @@ pub fn draw_piano_roll(
                 }
             }
         }
-        Tool::Arrow => {}
+        Tool::Arrow | Tool::Bend => {}
     }
     if !st.erasing.is_empty() && !ui.input(|i| i.pointer.primary_down()) {
         let mut gone = std::mem::take(&mut st.erasing);

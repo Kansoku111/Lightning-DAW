@@ -1,4 +1,5 @@
 pub mod automation;
+pub mod bend;
 pub mod events;
 pub mod lyrics;
 pub mod markers;

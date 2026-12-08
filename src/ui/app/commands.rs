@@ -89,6 +89,7 @@ impl LightningDawApp {
             Cmd::AddTracks => self.open_add_tracks(),
             Cmd::CopyLoopToPad => self.copy_loop_to_pad(),
             Cmd::AlignLyrics => self.align_lyric(),
+            Cmd::InsertBendMarker => self.insert_bend_markers(),
             Cmd::InsertPattern => actions.push(UiAction::CreatePattern {
                 track_id: self.selected_track_id,
                 beat: (pos / BEATS_PER_BAR).floor() * BEATS_PER_BAR,

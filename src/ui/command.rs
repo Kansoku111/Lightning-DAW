@@ -140,6 +140,7 @@ pub enum Cmd {
     PreviousPreset,
     InsertPattern,
     CopyLoopToPad,
+    InsertBendMarker,
     AlignLyrics,
     // Song
     SongSetup,
@@ -250,7 +251,9 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Tool(Tool::Range), "範囲ツール", &["X"]),
     (Cmd::Tool(Tool::Split), "分割ツール", &["B"]),
     (Cmd::Tool(Tool::Eraser), "消しゴムツール", &["E"]),
+    (Cmd::Tool(Tool::Bend), "ベンドツール", &["7"]),
     (Cmd::Tool(Tool::Listen), "リッスンツール", &["8"]),
+    (Cmd::InsertBendMarker, "ベンドマーカーを置く", &["Alt+Ins"]),
     (Cmd::CreateRanges, "範囲を作成", &["Alt+R"]),
     (Cmd::CreateRangesOnTracks, "選んだトラックに範囲を作成", &["Shift+R"]),
     (Cmd::SplitRange, "範囲を分割", &["Ctrl+Alt+X"]),
