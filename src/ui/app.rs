@@ -44,6 +44,8 @@ pub struct LightningDawApp {
     midi_ports: Vec<String>,
     plugin_cache: PluginCache,
     selected_track_id: TrackId,
+    /// Selection the record arm last followed, and the track it armed
+    arm_follows: (Option<TrackId>, Option<TrackId>),
     show_inspector: bool,
     show_browser: bool,
     show_settings: bool,
@@ -110,6 +112,7 @@ impl LightningDawApp {
 
         let mut app = Self {
             selected_track_id: session.tracks.first().map(|t| t.id).unwrap_or(0),
+            arm_follows: (None, None),
             session,
             engine,
             midi,
@@ -194,6 +197,39 @@ impl LightningDawApp {
 
         app.reset_history();
         app
+    }
+
+    /// Studio One: record arm and monitor follow the selected instrument track,
+    /// so only that instrument plays what you play. Tracks armed by hand stay armed.
+    fn follow_selection_arm(&mut self) {
+        let sel = self.selected_track_id;
+        if self.arm_follows.0 == Some(sel) {
+            return;
+        }
+        self.arm_follows.0 = Some(sel);
+        if !self
+            .session
+            .find_track(sel)
+            .is_some_and(|t| t.kind == TrackKind::Instrument)
+        {
+            return;
+        }
+        let prev = self.arm_follows.1.replace(sel);
+        let apply = |s: &mut Session| {
+            if let Some(tr) = prev.filter(|p| *p != sel).and_then(|p| s.find_track_mut(p)) {
+                tr.arm = false;
+                tr.monitor = false;
+            }
+            if let Some(tr) = s.find_track_mut(sel) {
+                tr.arm = true;
+                tr.monitor = true;
+            }
+        };
+        apply(&mut self.session);
+        // Not an edit: keep it out of the undo history
+        apply(&mut self.committed);
+        self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
+        self.engine.sync_session(&self.session);
     }
 
     fn reset_history(&mut self) {
@@ -647,6 +683,14 @@ impl LightningDawApp {
                 self.retire_all_plugins();
                 self.test_note_off_at = None;
                 self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+                // Only the selected instrument track listens to the keyboard
+                for tr in &mut self.session.tracks {
+                    if tr.kind == TrackKind::Instrument {
+                        tr.arm = false;
+                        tr.monitor = false;
+                    }
+                }
+                self.arm_follows = (None, None);
                 self.arrange.selected_clip = None;
                 self.editor.clip = None;
                 self.engine.transport_locate(0.0);
@@ -2040,6 +2084,7 @@ impl eframe::App for LightningDawApp {
 
         let had_actions = !actions.is_empty();
         self.handle_actions(actions);
+        self.follow_selection_arm();
         self.poll_recording();
         let editor_shown = self.lower == Some(LowerView::Editor) && self.editor.clip.is_some();
         self.editor.release_previews(&self.engine, editor_shown);
