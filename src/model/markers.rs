@@ -53,13 +53,13 @@ impl Session {
         }
     }
 
-    /// Start marker, markers and end marker.
+    /// Start marker, markers and end marker. Like Studio One the song always has
+    /// its start and end, also before they are set.
     fn marker_positions(&self) -> impl Iterator<Item = f64> + '_ {
         self.markers
             .iter()
             .map(|m| m.beat)
-            .chain(self.song_start)
-            .chain(self.song_end)
+            .chain([self.start_position(), self.end_position()])
     }
 
     pub fn next_marker(&self, pos: f64) -> Option<f64> {
@@ -185,9 +185,21 @@ mod tests {
         assert_eq!(s.next_marker(0.0), Some(4.0));
         assert_eq!(s.next_marker(4.0), Some(8.0));
         assert_eq!(s.previous_marker(8.0), Some(4.0));
-        assert_eq!(s.previous_marker(4.0), None);
+        // Like Studio One the song always has its start and end markers: with
+        // none set they are the beginning and the end of the last event
+        assert_eq!(s.previous_marker(4.0), Some(0.0));
+        assert_eq!(s.previous_marker(0.0), None);
         s.song_end = Some(32.0);
         assert_eq!(s.next_marker(8.0), Some(32.0));
+    }
+
+    #[test]
+    fn start_and_end_count_as_markers_without_any_set() {
+        let s = song_with_events();
+        assert!(s.markers.is_empty() && s.song_start.is_none() && s.song_end.is_none());
+        assert_eq!(s.previous_marker(9.0), Some(0.0));
+        assert_eq!(s.next_marker(9.0), Some(18.0));
+        assert_eq!(s.next_marker(18.0), None);
     }
 
     #[test]
