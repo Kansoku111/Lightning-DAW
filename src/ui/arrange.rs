@@ -128,7 +128,10 @@ impl DragItem {
                         });
                         (*offset_sec, Vec::new(), max)
                     }
-                    ClipContent::Midi { notes } => (0.0, notes.clone(), f64::MAX),
+                    ClipContent::Midi { notes } => {
+                        let offset = c.pattern.map_or(0.0, |p| p.offset);
+                        (offset, notes.clone(), f64::MAX)
+                    }
                 };
                 DragItem {
                     clip: c.id,
@@ -189,9 +192,17 @@ impl ClipDrag {
                         *offset_sec = (i.offset + shift * beat_sec).max(0.0);
                     }
                     ClipContent::Midi { notes } => {
-                        // Notes keep their song position
-                        for (n, o) in notes.iter_mut().zip(&i.notes) {
-                            n.start = o.start - shift;
+                        // Notes keep their song position (a pattern: its steps do)
+                        match &mut c.pattern {
+                            Some(p) => {
+                                p.offset = i.offset;
+                                p.offset = p.offset_after(shift);
+                            }
+                            None => {
+                                for (n, o) in notes.iter_mut().zip(&i.notes) {
+                                    n.start = o.start - shift;
+                                }
+                            }
                         }
                     }
                 }
@@ -303,6 +314,9 @@ impl ClipDrag {
             if let Some(c) = session.find_clip_mut(i.clip) {
                 c.start = i.start;
                 c.length = i.len;
+                if let Some(p) = &mut c.pattern {
+                    p.offset = i.offset;
+                }
                 match &mut c.content {
                     ClipContent::Audio { offset_sec, .. } => *offset_sec = i.offset,
                     ClipContent::Midi { notes } => *notes = i.notes,
@@ -889,14 +903,23 @@ pub fn draw_arrange(
         }
         let (tid, kind) = (t.id, t.kind);
         resp.context_menu(|ui| {
-            if kind == TrackKind::Instrument
-                && ui.button("インストゥルメントパートを作成").clicked()
-            {
-                actions.push(UiAction::CreateMidiClip {
-                    track_id: tid,
-                    beat: (at / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
-                });
-                ui.close_menu();
+            if kind == TrackKind::Instrument {
+                let beat = (at / BEATS_PER_BAR).floor() * BEATS_PER_BAR;
+                if ui.button("インストゥルメントパートを作成").clicked() {
+                    actions.push(UiAction::CreateMidiClip {
+                        track_id: tid,
+                        beat,
+                    });
+                    ui.close_menu();
+                }
+                let pattern = command::label("パターンを作成", Cmd::InsertPattern);
+                if ui.button(pattern).clicked() {
+                    actions.push(UiAction::CreatePattern {
+                        track_id: tid,
+                        beat,
+                    });
+                    ui.close_menu();
+                }
             }
             if kind == TrackKind::Audio && ui.button("オーディオファイルを読み込み…").clicked()
             {
@@ -1015,11 +1038,16 @@ pub fn draw_arrange(
             }
             let (cid, is_midi, muted) = (c.id, c.is_midi(), c.muted);
             let shared = c.shared.is_some();
+            let pattern = c.pattern.is_some();
             let several = st.events.items().len() > 1;
             let can_split = cx.playhead > c.start && cx.playhead < c.end();
             resp.context_menu(|ui| {
                 if is_midi && ui.button("エディタで開く").clicked() {
                     actions.push(UiAction::OpenClipEditor(cid));
+                    ui.close_menu();
+                }
+                if pattern && ui.button("パートに変換").clicked() {
+                    actions.push(UiAction::PatternToPart(cid));
                     ui.close_menu();
                 }
                 for (text, cmd, enabled) in [
@@ -2315,14 +2343,26 @@ fn paint_clip(
                 );
             }
         }
-        ClipContent::Midi { notes } => {
+        ClipContent::Midi { .. } => {
+            let notes = c.played_notes();
+            // A mark where the pattern starts over
+            if let Some(pat) = c.pattern {
+                let mut at = c.start + pat.cycle() - pat.offset;
+                while at < c.end() - 1e-9 {
+                    let x = x_of(at);
+                    if x >= x0 as f32 && x <= x1 as f32 {
+                        p.vline(x, content.y_range(), Stroke::new(1.0_f32, ink.gamma_multiply(0.4)));
+                    }
+                    at += pat.cycle();
+                }
+            }
             if !notes.is_empty() {
                 let lo = notes.iter().map(|n| n.pitch).min().unwrap_or(60) as f32;
                 let hi = notes.iter().map(|n| n.pitch).max().unwrap_or(60) as f32;
                 let span = (hi - lo + 1.0).max(12.0);
                 let mid = (hi + lo) * 0.5;
                 let row = (content.height() - 2.0) / span;
-                for n in notes.iter().filter(|n| n.start < c.length) {
+                for n in notes.iter() {
                     let nx0 = x_of(c.start + n.start);
                     let nx1 = x_of(c.start + (n.start + n.length).min(c.length)).max(nx0 + 1.5);
                     if nx1 < x0 as f32 || nx0 > x1 as f32 {

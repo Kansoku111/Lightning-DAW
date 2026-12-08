@@ -78,6 +78,8 @@ impl Session {
             };
             let clip_start = c.start;
             match &mut c.content {
+                // A pattern is on its steps already
+                ClipContent::Midi { .. } if c.pattern.is_some() => {}
                 ClipContent::Midi { notes } => {
                     for n in notes {
                         n.quantize(clip_start, grid, strength);

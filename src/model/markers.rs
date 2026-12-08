@@ -166,6 +166,7 @@ mod tests {
                     fade_in: 0.0,
                     fade_out: 0.0,
                     fx: Vec::new(),
+                    pattern: None,
                 });
             }
             s.tracks.push(t);

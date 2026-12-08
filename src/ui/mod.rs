@@ -10,6 +10,7 @@ pub mod finder;
 pub mod inspector;
 pub mod keys;
 pub mod mixer_windows;
+pub mod pattern_editor;
 pub mod piano_roll;
 pub mod prompt;
 pub mod qwerty;
@@ -279,6 +280,9 @@ pub enum UiAction {
     /// Ask for a group's new name
     RenameGroup(u32),
     CloseSong,
+    /// An empty pattern event
+    CreatePattern { track_id: TrackId, beat: f64 },
+    PatternToPart(ClipId),
     /// File dialog, then the window that picks what to bring in
     ImportSongData,
 }

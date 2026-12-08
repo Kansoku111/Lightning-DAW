@@ -258,18 +258,10 @@ impl Session {
 fn joined_notes(parts: &[Clip], start: f64) -> Vec<MidiNote> {
     let mut all = Vec::new();
     for part in parts {
-        let ClipContent::Midi { notes } = &part.content else {
-            continue;
-        };
-        for n in notes {
-            if n.start >= 0.0 && n.start < part.length {
-                all.push(MidiNote {
-                    start: n.start + part.start - start,
-                    length: n.length.min(part.length - n.start),
-                    ..*n
-                });
-            }
-        }
+        all.extend(part.played_notes().into_iter().map(|n| MidiNote {
+            start: n.start + part.start - start,
+            ..n
+        }));
     }
     all.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     all
@@ -358,6 +350,7 @@ mod tests {
                     fade_in: 0.0,
                     fade_out: 0.0,
                     fx: Vec::new(),
+                    pattern: None,
                 });
             }
             s.tracks.push(t);

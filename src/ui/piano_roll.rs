@@ -4,6 +4,7 @@ use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
+use crate::ui::pattern_editor::PatternGrid;
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::command::{self, Cmd, NavMode};
 use crate::ui::selection::{step_target, Selection};
@@ -47,6 +48,8 @@ pub struct EditorState {
     center_pitch: Option<u8>,
     key_preview: Option<(TrackId, u8)>,
     note_preview: Option<(TrackId, u8, Instant)>,
+    /// The step grid shown instead of the notes for pattern events
+    pub grid: PatternGrid,
     /// Edit commands from keys and menus, run when the editor is drawn
     pub pending: Vec<EditCmd>,
     clipboard: Vec<MidiNote>,
@@ -82,6 +85,7 @@ impl Default for EditorState {
             center_pitch: Some(60),
             key_preview: None,
             note_preview: None,
+            grid: PatternGrid::default(),
             pending: Vec::new(),
             clipboard: Vec::new(),
             clipboard_at: 0.0,
@@ -112,6 +116,20 @@ impl Zoomable for EditorState {
 }
 
 impl EditorState {
+    /// Sounds a note for a moment (one that was just entered or picked).
+    pub fn preview(&mut self, engine: &AudioEngine, track: TrackId, pitch: u8) {
+        if let Some((t, old, _)) = self.note_preview.take() {
+            engine.preview_note(t, old, false);
+        }
+        engine.preview_note(track, pitch, true);
+        self.note_preview = Some((track, pitch, Instant::now() + Duration::from_millis(220)));
+    }
+
+    /// The notes are not on screen: nothing there to point at.
+    pub fn forget_view(&mut self) {
+        self.view = None;
+    }
+
     /// Ends preview notes; runs every frame, also when the editor is hidden.
     pub fn release_previews(&mut self, engine: &AudioEngine, shown: bool) {
         if let Some((tid, pitch, until)) = self.note_preview {
@@ -237,7 +255,7 @@ impl EditorState {
 }
 
 /// Studio One numbering: middle C (60) is C3.
-fn note_name(pitch: u8) -> String {
+pub fn note_name(pitch: u8) -> String {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];

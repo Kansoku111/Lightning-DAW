@@ -138,6 +138,7 @@ pub enum Cmd {
     SuspendGroupNumber(u8),
     NextPreset,
     PreviousPreset,
+    InsertPattern,
     // Song
     SongSetup,
     CloseSong,
@@ -225,6 +226,7 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::SaveNewVersion, "別バージョンとして保存", &["Ctrl+Shift+Alt+S"]),
     (Cmd::ImportSongData, "別のソングから読み込み", &["Ctrl+Shift+I"]),
     (Cmd::AddTracks, "トラックを追加", &["T"]),
+    (Cmd::InsertPattern, "パターンを作成", &["Ctrl+Shift+P"]),
     (Cmd::Quit, "終了", &["Ctrl+Q"]),
     (Cmd::Editor, "エディタ", &["F2"]),
     (Cmd::Console, "コンソール", &["F3"]),

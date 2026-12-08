@@ -1,6 +1,7 @@
 use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
 use crate::model::markers::Marker;
 use crate::model::mixer::{Group, Scene, SceneRecall};
+use crate::model::pattern::Pattern;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use crate::model::quantize::Quantize;
 use crate::model::takes::{Layer, RecordSettings};
@@ -87,6 +88,9 @@ pub struct Clip {
     /// Event FX: effects only this audio event goes through
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fx: Vec<InsertSlot>,
+    /// Set for pattern events: the notes are a step grid that repeats
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Pattern>,
     pub content: ClipContent,
 }
 
@@ -105,6 +109,7 @@ impl Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            pattern: None,
             content,
         }
     }
@@ -141,6 +146,12 @@ impl Clip {
         match (&mut left.content, &mut right.content) {
             (ClipContent::Audio { .. }, ClipContent::Audio { offset_sec, .. }) => {
                 *offset_sec += cut * 60.0 / bpm.max(1.0) as f64;
+            }
+            // Both halves of a pattern keep the grid; the right one starts later in it
+            (ClipContent::Midi { .. }, ClipContent::Midi { .. }) if self.pattern.is_some() => {
+                if let Some(p) = &mut right.pattern {
+                    p.offset = p.offset_after(cut);
+                }
             }
             (ClipContent::Midi { notes: l }, ClipContent::Midi { notes: r }) => {
                 l.retain(|n| n.start < cut);
@@ -576,14 +587,21 @@ impl Session {
 
     /// Gives every shared copy of `source` (Duplicate Shared) the notes of `source`.
     pub fn sync_shared(&mut self, source: ClipId) {
-        let Some((group, notes)) = self.find_clip(source).and_then(|(_, c)| match &c.content {
-            ClipContent::Midi { notes } => c.shared.map(|g| (g, notes.clone())),
-            _ => None,
-        }) else {
+        let Some((group, notes, pattern)) =
+            self.find_clip(source).and_then(|(_, c)| match &c.content {
+                ClipContent::Midi { notes } => c.shared.map(|g| (g, notes.clone(), c.pattern)),
+                _ => None,
+            })
+        else {
             return;
         };
         for c in self.tracks.iter_mut().flat_map(|t| t.clips.iter_mut()) {
             if c.id != source && c.shared == Some(group) {
+                // Where each copy begins in the pattern is its own
+                if let Some(p) = pattern {
+                    let offset = c.pattern.map_or(0.0, |own| own.offset);
+                    c.pattern = Some(Pattern { offset, ..p });
+                }
                 if let ClipContent::Midi { notes: n } = &mut c.content {
                     if *n != notes {
                         n.clone_from(&notes);
@@ -885,6 +903,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            pattern: None,
         };
         assert!(audio.split(4.0, 120.0, 2).is_none());
         assert!(audio.split(12.0, 120.0, 2).is_none());
@@ -918,6 +937,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            pattern: None,
         };
         let (l, r) = part.split(4.0, 120.0, 4).unwrap();
         let starts = |c: &Clip| match &c.content {
@@ -971,6 +991,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            pattern: None,
         });
         let json = serde_json::to_string(&session).expect("serialize");
         let restored: Session = serde_json::from_str(&json).expect("deserialize");
@@ -1169,6 +1190,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            pattern: None,
         });
         let copy = session.duplicate_events(&[id], true)[0];
         let copy2 = session.duplicate_events(&[copy], true)[0];

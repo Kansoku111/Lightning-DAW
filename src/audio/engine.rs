@@ -161,14 +161,10 @@ fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<R
                     });
                 }
             }
-            ClipContent::Midi { notes: list } => {
-                for n in list {
-                    if n.start < 0.0 || n.start >= clip.length {
-                        continue;
-                    }
+            ClipContent::Midi { .. } => {
+                for n in clip.played_notes() {
                     let start = clip.start + n.start;
-                    let end = (clip.start + (n.start + n.length).min(clip.length))
-                        .max(start + MIN_NOTE_BEATS);
+                    let end = (start + n.length).max(start + MIN_NOTE_BEATS);
                     notes.push(RtNote {
                         start,
                         end,

@@ -17,6 +17,7 @@ use crate::ui::selection::Selection;
 use crate::ui::event_fx::draw_event_fx;
 use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::mixer_windows::ScenesWindow;
+use crate::model::pattern::Pattern;
 use crate::model::song::kind_name;
 use crate::ui::song_windows::SongWindow;
 use crate::ui::command::NavMode;
@@ -902,6 +903,29 @@ impl LightningDawApp {
         }
     }
 
+    /// Studio One "Insert Pattern": an empty pattern of one pass, opened in the
+    /// editor.
+    fn create_pattern(&mut self, track_id: TrackId, beat: f64) {
+        let id = self.session.alloc_clip_id();
+        let Some(track) = self
+            .session
+            .find_track_mut(track_id)
+            .filter(|t| t.kind == TrackKind::Instrument)
+        else {
+            self.status_message = "インストゥルメントトラックを選んでください".to_string();
+            return;
+        };
+        let mut clip = Clip::new(id, track.name.clone(), ClipContent::Midi { notes: Vec::new() });
+        let pattern = Pattern::default();
+        (clip.start, clip.length) = (beat.max(0.0), pattern.cycle());
+        clip.pattern = Some(pattern);
+        self.editor.open(&clip);
+        track.clips.push(clip);
+        self.selected_track_id = track_id;
+        self.arrange.events.only(id);
+        self.show_view(LowerView::Editor);
+    }
+
     /// Audio files become audio events: the first on `track_id` (if it is an audio
     /// track), the rest on new audio tracks.
     fn import_audio_files(&mut self, paths: Vec<PathBuf>, track_id: Option<TrackId>, beat: f64) {
@@ -958,6 +982,7 @@ impl LightningDawApp {
                     fade_in: 0.0,
                     fade_out: 0.0,
                     fx: Vec::new(),
+                    pattern: None,
                 });
             }
             self.select_track(tid);
@@ -1832,12 +1857,23 @@ impl LightningDawApp {
                             fade_in: 0.0,
                             fade_out: 0.0,
                             fx: Vec::new(),
+                            pattern: None,
                         };
                         self.editor.open(&clip);
                         tr.clips.push(clip);
                         self.selected_track_id = track_id;
                         self.arrange.events.only(clip_id);
                         self.show_view(LowerView::Editor);
+                    }
+                }
+                UiAction::CreatePattern { track_id, beat } => self.create_pattern(track_id, beat),
+                UiAction::PatternToPart(id) => {
+                    if let Some(c) = self.session.find_clip_mut(id) {
+                        c.pattern_to_part();
+                        if self.editor.clip == Some(id) {
+                            let clip = c.clone();
+                            self.editor.open(&clip);
+                        }
                     }
                 }
                 UiAction::OpenClipEditor(id) => {

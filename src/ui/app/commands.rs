@@ -87,6 +87,10 @@ impl LightningDawApp {
             Cmd::SaveNewVersion => self.ask_new_version(),
             Cmd::ImportSongData => actions.push(UiAction::ImportSongData),
             Cmd::AddTracks => self.open_add_tracks(),
+            Cmd::InsertPattern => actions.push(UiAction::CreatePattern {
+                track_id: self.selected_track_id,
+                beat: (pos / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
+            }),
             Cmd::Quit => self.quit_requested = true,
 
             // ---- View ----

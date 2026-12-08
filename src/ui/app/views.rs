@@ -10,6 +10,7 @@ use crate::ui::console::{draw_console, ConsoleState};
 use crate::model::range::extent;
 use crate::ui::finder::{Finder, FinderKind, Pick, Place};
 use crate::ui::keys;
+use crate::ui::pattern_editor::draw_pattern_editor;
 use crate::ui::piano_roll::draw_piano_roll;
 use crate::ui::top_bar::toggle_lower;
 use crate::ui::zoom::Zoomable;
@@ -428,15 +429,31 @@ impl LightningDawApp {
         playhead: f64,
         actions: &mut Vec<UiAction>,
     ) {
-        draw_piano_roll(
-            ui,
-            &mut self.session,
-            &mut self.editor,
-            &self.engine,
-            playhead,
-            self.tool,
-            actions,
-        );
+        let pattern = self
+            .editor
+            .clip
+            .and_then(|id| self.session.find_clip(id))
+            .is_some_and(|(_, c)| c.pattern.is_some());
+        if pattern {
+            draw_pattern_editor(
+                ui,
+                &mut self.session,
+                &mut self.editor,
+                &self.engine,
+                playhead,
+                self.tool,
+            );
+        } else {
+            draw_piano_roll(
+                ui,
+                &mut self.session,
+                &mut self.editor,
+                &self.engine,
+                playhead,
+                self.tool,
+                actions,
+            );
+        }
         // Edits in a shared part show up in all its copies
         if let Some(id) = self.editor.clip {
             self.session.sync_shared(id);
