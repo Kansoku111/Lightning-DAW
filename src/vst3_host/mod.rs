@@ -1,3 +1,5 @@
+pub mod ara;
+pub mod ara_api;
 pub mod editor_window;
 pub mod host_app;
 pub mod instance;

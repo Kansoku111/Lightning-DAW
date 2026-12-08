@@ -279,6 +279,8 @@ impl Session {
                 for slot in &mut clip.fx {
                     slot.id = self.alloc_insert_id();
                 }
+                // The other song's Melodyne data stays there
+                clip.melodyne = None;
             }
             made.push(t.id);
             self.tracks.insert(at, t);

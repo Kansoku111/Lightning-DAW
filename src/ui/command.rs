@@ -113,6 +113,8 @@ pub enum Cmd {
     Reverse,
     Autofades,
     EventFx,
+    EditMelodyne,
+    RemoveMelodyne,
     // Automation
     ShowEnvelopes,
     AutomationRead,
@@ -309,6 +311,8 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Reverse, "リバース", &["Ctrl+R"]),
     (Cmd::Autofades, "自動フェード", &["Shift+X"]),
     (Cmd::EventFx, "Event FX", &["Alt+F"]),
+    (Cmd::EditMelodyne, "Melodyne で編集", &["Ctrl+M"]),
+    (Cmd::RemoveMelodyne, "Melodyne を削除", &["Ctrl+Alt+M"]),
     (Cmd::ShowEnvelopes, "オートメーションを表示", &["A"]),
     (Cmd::AutomationRead, "オートメーション Read", &["J"]),
     (Cmd::AutomationTouch, "オートメーション Touch", &["K"]),

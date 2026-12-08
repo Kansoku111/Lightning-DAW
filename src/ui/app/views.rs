@@ -157,11 +157,13 @@ impl LightningDawApp {
                 instance.lock().set_editor_visible(!hidden);
             }
         }
+        self.set_melodyne_visible(!hidden);
     }
 
     /// F12: hides every floating window (plugins, detached views), or brings them back.
     pub(super) fn toggle_floating(&mut self) {
-        let any = !self.open_editors.is_empty() || self.editor_float.open || self.console_float.open;
+        let plugins = !self.open_editors.is_empty() || self.melodyne_editor_open();
+        let any = plugins || self.editor_float.open || self.console_float.open;
         if any || self.floating_hidden {
             self.set_floating_hidden(!self.floating_hidden);
         }

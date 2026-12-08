@@ -1075,6 +1075,7 @@ pub fn draw_arrange(
             let (cid, is_midi, muted) = (c.id, c.is_midi(), c.muted);
             let shared = c.shared.is_some();
             let pattern = c.pattern.is_some();
+            let melodyne = c.melodyne.is_some();
             let several = st.events.items().len() > 1;
             let can_split = cx.playhead > c.start && cx.playhead < c.end();
             resp.context_menu(|ui| {
@@ -1126,6 +1127,10 @@ pub fn draw_arrange(
                 item(ui, "バウンス", Cmd::Bounce);
                 item(ui, "新しいトラックにバウンス", Cmd::BounceToNewTrack);
                 if !is_midi {
+                    item(ui, "Melodyne で編集", Cmd::EditMelodyne);
+                    if melodyne {
+                        item(ui, "Melodyne を削除", Cmd::RemoveMelodyne);
+                    }
                     ui.menu_button("オーディオ", |ui| {
                         item(ui, "ノーマライズ", Cmd::Normalize);
                         item(ui, "リバース", Cmd::Reverse);
@@ -2579,11 +2584,18 @@ fn paint_clip(
     if c.shared.is_some() && r.width() > 16.0 {
         paint_ghost(p, Pos2::new(r.right() - 7.0, head.center().y), text_on(base), base);
     }
-    if !c.fx.is_empty() && r.width() > 24.0 {
+    // What the event plays through: Melodyne, its own effects
+    let through = match (c.melodyne.is_some(), !c.fx.is_empty()) {
+        (true, true) => "M FX",
+        (true, false) => "M",
+        (false, true) => "FX",
+        (false, false) => "",
+    };
+    if !through.is_empty() && r.width() > 24.0 {
         p.with_clip_rect(head.intersect(clip_area)).text(
             Pos2::new(r.right() - 3.0, head.center().y),
             Align2::RIGHT_CENTER,
-            "FX",
+            through,
             FontId::proportional(9.0),
             text_on(base),
         );

@@ -18,6 +18,8 @@ use std::path::PathBuf;
 fn fingerprint(session: &Session) -> String {
     let mut s = session.clone();
     s.audio_config = AudioConfig::default();
+    // Compared on its own (`melodyne_unsaved`)
+    s.melodyne_data = None;
     for t in &mut s.tracks {
         if t.kind == TrackKind::Instrument {
             t.arm = false;
@@ -32,6 +34,7 @@ impl LightningDawApp {
     pub(super) fn mark_saved(&mut self) {
         self.capture_all_plugin_states();
         self.saved = fingerprint(&self.session);
+        self.melodyne.saved = self.session.melodyne_data.clone();
     }
 
     /// Ctrl+W: asks about unsaved changes, then leaves an empty song.
@@ -40,7 +43,7 @@ impl LightningDawApp {
             return;
         }
         self.capture_all_plugin_states();
-        if fingerprint(&self.session) != self.saved {
+        if fingerprint(&self.session) != self.saved || self.melodyne_unsaved() {
             self.song_window = Some(SongWindow::Close);
         } else {
             self.finish_close();

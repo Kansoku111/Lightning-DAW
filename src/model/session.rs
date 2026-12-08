@@ -2,6 +2,7 @@ use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
 use crate::model::bend::Bend;
 use crate::model::lyrics::Lyric;
 use crate::model::markers::Marker;
+use crate::model::melodyne::MelodyneSource;
 use crate::model::mixer::{Group, Scene, SceneRecall};
 use crate::model::pattern::Pattern;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
@@ -91,6 +92,9 @@ pub struct Clip {
     /// Event FX: effects only this audio event goes through
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fx: Vec<InsertSlot>,
+    /// Audio events edited with Melodyne: the `Session::melodyne` they use
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub melodyne: Option<u32>,
     /// Set for pattern events: the notes are a step grid that repeats
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<Pattern>,
@@ -112,6 +116,7 @@ impl Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            melodyne: None,
             pattern: None,
             content,
         }
@@ -449,6 +454,15 @@ pub struct Session {
     /// The scratch pad on the timeline instead of the song
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown_pad: Option<u32>,
+    /// Audio that has been edited with Melodyne
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub melodyne: Vec<MelodyneSource>,
+    /// Never goes back, not even with undo: Melodyne remembers the old ones
+    #[serde(default)]
+    pub next_melodyne_id: u32,
+    /// Melodyne's own data (analysis and edits) for those, in hex
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub melodyne_data: Option<String>,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -495,6 +509,9 @@ impl Session {
             scratch_pads: Vec::new(),
             next_pad_id: 0,
             shown_pad: None,
+            melodyne: Vec::new(),
+            next_melodyne_id: 0,
+            melodyne_data: None,
             file_path: None,
         }
     }
@@ -716,8 +733,12 @@ impl Session {
             || self.scene_recall != from.scene_recall
             || self.show_lyrics != from.show_lyrics
             || self.return_on_stop != from.return_on_stop
-            || self.loop_follows_selection != from.loop_follows_selection;
+            || self.loop_follows_selection != from.loop_follows_selection
+            || self.melodyne_data != from.melodyne_data
+            || self.next_melodyne_id < from.next_melodyne_id;
         if differs {
+            self.melodyne_data = from.melodyne_data.clone();
+            self.next_melodyne_id = self.next_melodyne_id.max(from.next_melodyne_id);
             self.hidden_tracks = from.hidden_tracks.clone();
             self.quantize = from.quantize.clone();
             self.ripple_edit = from.ripple_edit;
@@ -938,6 +959,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            melodyne: None,
             pattern: None,
         };
         assert!(audio.split(4.0, 120.0, 2).is_none());
@@ -972,6 +994,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            melodyne: None,
             pattern: None,
         };
         let (l, r) = part.split(4.0, 120.0, 4).unwrap();
@@ -1026,6 +1049,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            melodyne: None,
             pattern: None,
         });
         let json = serde_json::to_string(&session).expect("serialize");
@@ -1225,6 +1249,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            melodyne: None,
             pattern: None,
         });
         let copy = session.duplicate_events(&[id], true)[0];

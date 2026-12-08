@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 mod automation;
 mod commands;
 mod events;
+mod melodyne;
 mod mixer;
 mod render;
 mod song;
@@ -187,6 +188,7 @@ pub struct LightningDawApp {
     last_pad: Option<u32>,
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
+    melodyne: melodyne::MelodyneHost,
 }
 
 impl LightningDawApp {
@@ -303,6 +305,7 @@ impl LightningDawApp {
             saved: String::new(),
             last_pad: None,
             plugin_latency: HashMap::new(),
+            melodyne: Default::default(),
         };
 
         // A session file given on the command line (e.g. opened from Explorer)
@@ -531,6 +534,7 @@ impl LightningDawApp {
     }
 
     fn drain_pending_drops(&mut self) {
+        self.engine.drop_retired();
         self.pending_drops.retain(|arc| Arc::strong_count(arc) > 1);
     }
 
@@ -609,6 +613,7 @@ impl LightningDawApp {
                 .flat_map(|c| c.fx.iter_mut())
                 .for_each(capture);
         }
+        self.capture_melodyne();
         self.committed = self.session.clone();
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
     }
@@ -831,6 +836,7 @@ impl LightningDawApp {
             return false;
         }
         let keep_audio_cfg = self.session.audio_config.clone();
+        self.close_melodyne();
         self.session = Session::new_song();
         self.session.audio_config = keep_audio_cfg;
         self.engine.sync_session(&self.session);
@@ -884,6 +890,7 @@ impl LightningDawApp {
             Ok(loaded) => {
                 let keep_audio_cfg = self.session.audio_config.clone();
                 self.engine.transport_stop();
+                self.close_melodyne();
                 self.session = loaded;
                 self.session.audio_config = keep_audio_cfg;
                 self.engine.sync_session(&self.session);
@@ -993,6 +1000,7 @@ impl LightningDawApp {
                     fade_in: 0.0,
                     fade_out: 0.0,
                     fx: Vec::new(),
+                    melodyne: None,
                     pattern: None,
                 });
             }
@@ -1319,10 +1327,11 @@ impl LightningDawApp {
         let bpm = self.session.bpm;
         // Event FX are only heard through the engine, with the device stopped
         let song = self.session.clone();
+        let through_plugins = |c: &Clip| !c.fx.is_empty() || c.melodyne.is_some();
         let with_fx = ids
             .iter()
             .filter_map(|id| song.find_clip(*id))
-            .any(|(_, c)| !c.fx.is_empty());
+            .any(|(_, c)| through_plugins(c));
         if with_fx && self.recorder.is_some() {
             self.status_message = "録音中は結合できません".to_string();
             return;
@@ -1334,7 +1343,7 @@ impl LightningDawApp {
         }
         let engine = &mut self.engine;
         let merged = self.session.merge_events(ids, |parts, start, end| {
-            let data = if parts.iter().any(|c| !c.fx.is_empty()) {
+            let data = if parts.iter().any(through_plugins) {
                 let kept: Vec<ClipId> = parts.iter().map(|c| c.id).collect();
                 let (track, _) = song
                     .find_clip(parts[0].id)
@@ -1874,6 +1883,7 @@ impl LightningDawApp {
                             fade_in: 0.0,
                             fade_out: 0.0,
                             fx: Vec::new(),
+                            melodyne: None,
                             pattern: None,
                         };
                         self.editor.open(&clip);
@@ -2002,6 +2012,7 @@ impl LightningDawApp {
                                         entry.0 = inst.latency_samples();
                                     }
                                 }
+                                self.reconfigure_melodyne(new_sr, bs);
                             }
                             let mut midi_info = format!(
                                 " / MIDI: {}",
@@ -2512,6 +2523,8 @@ impl eframe::App for LightningDawApp {
         if self.history_dirty && !activity.down && !activity.typing && !self.automation.writing() {
             self.commit_history();
         }
+
+        self.sync_melodyne();
 
         // Lock-free poll for closed VST3 editor windows
         let closed_ids: Vec<InsertId> = self

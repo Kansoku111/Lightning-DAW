@@ -214,8 +214,9 @@ impl Session {
             if !muted {
                 parts.retain(|c| !c.muted);
             }
-            // Event volume and the outer fades carry over when the pieces rejoin
+            // Event volume, the outer fades and Melodyne carry over when the pieces rejoin
             let mut shape = (0.0, 0.0, 0.0);
+            let mut melodyne = None;
             let content = if parts.iter().all(Clip::is_midi) {
                 ClipContent::Midi {
                     notes: joined_notes(&parts, start),
@@ -227,6 +228,7 @@ impl Session {
                 {
                     Some(content) => {
                         shape = (first.gain_db, first.fade_in, last.fade_out);
+                        melodyne = first.melodyne;
                         content
                     }
                     None => ClipContent::Audio {
@@ -238,6 +240,7 @@ impl Session {
             };
             let mut merged = Clip::new(0, name, content);
             (merged.gain_db, merged.fade_in, merged.fade_out) = shape;
+            merged.melodyne = melodyne;
             (merged.start, merged.length, merged.muted) = (start, end - start, muted);
             merges.push((track.id, old, merged));
         }
@@ -281,7 +284,8 @@ fn rejoined_audio(parts: &[Clip], bpm: f32) -> Option<ClipContent> {
             && pair[0].fade_out == 0.0
             && pair[1].fade_in == 0.0
             && pair[0].fx.is_empty()
-            && pair[1].fx.is_empty();
+            && pair[1].fx.is_empty()
+            && pair[0].melodyne == pair[1].melodyne;
         let follows = plain
             && (pair[0].end() - pair[1].start).abs() < 1e-6
             && (a.1 + pair[0].length * beat_sec - b.1).abs() < 1e-4;
@@ -350,6 +354,7 @@ mod tests {
                     fade_in: 0.0,
                     fade_out: 0.0,
                     fx: Vec::new(),
+                    melodyne: None,
                     pattern: None,
                 });
             }

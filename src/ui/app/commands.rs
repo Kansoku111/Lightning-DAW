@@ -200,6 +200,8 @@ impl LightningDawApp {
             Cmd::Reverse => self.reverse_events(),
             Cmd::Autofades => self.autofade_events(),
             Cmd::EventFx => self.toggle_event_fx(),
+            Cmd::EditMelodyne => self.edit_with_melodyne(),
+            Cmd::RemoveMelodyne => self.remove_melodyne(),
             Cmd::ShowEnvelopes
             | Cmd::AutomationRead
             | Cmd::AutomationTouch

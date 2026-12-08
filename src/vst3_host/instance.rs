@@ -37,7 +37,7 @@ type ExitDllFn = unsafe extern "system" fn() -> bool;
 
 /// Reference-counted VST3 DLL module that guarantees `InitDll` is called once on load
 /// and `ExitDll` is called ONLY after ALL COM objects from this DLL have been released.
-struct Vst3Module {
+pub(crate) struct Vst3Module {
     lib: Library,
     #[cfg(windows)]
     did_init_dll: bool,
@@ -47,7 +47,7 @@ unsafe impl Send for Vst3Module {}
 unsafe impl Sync for Vst3Module {}
 
 impl Vst3Module {
-    fn load_shared(path: &Path) -> Result<Arc<Self>, String> {
+    pub(crate) fn load_shared(path: &Path) -> Result<Arc<Self>, String> {
         static CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<Vst3Module>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = cache.lock();
@@ -77,7 +77,7 @@ impl Vst3Module {
         }
     }
 
-    unsafe fn get_factory(&self) -> Result<ComPtr<IPluginFactory>, String> {
+    pub(crate) unsafe fn get_factory(&self) -> Result<ComPtr<IPluginFactory>, String> {
         let get_factory = self
             .lib
             .get::<GetPluginFactoryFn>(b"GetPluginFactory\0")
@@ -98,6 +98,26 @@ impl Drop for Vst3Module {
             }
         }
     }
+}
+
+/// How plugin data is kept in the song file.
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +189,10 @@ pub struct Vst3Instance {
     editor: Option<OpenEditor>,
     latency_samples: u32,
     latency_changed: Arc<AtomicBool>,
+    /// False once the instance has been taken out of use (`deactivate`)
+    active: bool,
+    /// The next block is processed with the transport standing still
+    stopped: bool,
     // Dropped LAST after all COM pointers are released!
     _module: Arc<Vst3Module>,
 }
@@ -182,6 +206,17 @@ impl Vst3Instance {
         descriptor: PluginDescriptor,
         sample_rate: u32,
         max_block_size: usize,
+    ) -> Result<Self, String> {
+        Self::load_with(descriptor, sample_rate, max_block_size, |_| Ok(()))
+    }
+
+    /// `load`, with `connect` run on the new component before it is activated
+    /// (binding it to an ARA document has to happen then).
+    pub fn load_with(
+        descriptor: PluginDescriptor,
+        sample_rate: u32,
+        max_block_size: usize,
+        connect: impl FnOnce(*mut c_void) -> Result<(), String>,
     ) -> Result<Self, String> {
         let cid_u8 = descriptor
             .cid_bytes()
@@ -355,32 +390,7 @@ impl Vst3Instance {
 
             // Use a generous maxSamplesPerBlock (at least 2048) to handle WASAPI shared buffers without chunking
             let block_cap = max_block_size.max(2048);
-            let mut setup = ProcessSetup {
-                processMode: ProcessModes_::kRealtime,
-                symbolicSampleSize: SymbolicSampleSizes_::kSample32,
-                maxSamplesPerBlock: block_cap as i32,
-                sampleRate: sample_rate as f64,
-            };
-            let _ = processor.setupProcessing(&mut setup);
-            let _ = component.setActive(1);
-            let _ = processor.setProcessing(1);
-            let latency_samples = processor.getLatencySamples();
-
-            if separate_controller {
-                if let Some(ref ctrl) = controller {
-                    let stream = ComWrapper::new(MemoryStream::new(Vec::new()));
-                    let stream_ptr = stream.as_com_ref::<IBStream>().unwrap().as_ptr();
-                    if component.getState(stream_ptr) == kResultOk {
-                        let data = stream.to_bytes();
-                        let read_stream = ComWrapper::new(MemoryStream::new(data));
-                        let _ = ctrl.setComponentState(
-                            read_stream.as_com_ref::<IBStream>().unwrap().as_ptr(),
-                        );
-                    }
-                }
-            }
-
-            Ok(Self {
+            let mut instance = Self {
                 descriptor,
                 _host_app: host_app,
                 _handler: handler,
@@ -404,11 +414,79 @@ impl Vst3Instance {
                 scratch_out_l: vec![0.0; block_cap],
                 scratch_out_r: vec![0.0; block_cap],
                 editor: None,
-                latency_samples,
+                latency_samples: 0,
                 latency_changed,
+                active: false,
+                stopped: false,
                 _module: module,
-            })
+            };
+            instance.activate(connect)?;
+            Ok(instance)
         }
+    }
+
+    unsafe fn activate(
+        &mut self,
+        connect: impl FnOnce(*mut c_void) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (Some(component), Some(processor)) = (&self.component, &self.processor) else {
+            return Ok(());
+        };
+        connect(component.as_ptr() as *mut c_void)?;
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+            maxSamplesPerBlock: self.max_block_size as i32,
+            sampleRate: self.sample_rate,
+        };
+        let _ = processor.setupProcessing(&mut setup);
+        let _ = component.setActive(1);
+        let _ = processor.setProcessing(1);
+        self.latency_samples = processor.getLatencySamples();
+        self.active = true;
+
+        if let Some(ctrl) = self.controller.as_ref().filter(|_| self.separate_controller) {
+            let stream = ComWrapper::new(MemoryStream::new(Vec::new()));
+            let stream_ptr = stream.as_com_ref::<IBStream>().unwrap().as_ptr();
+            if component.getState(stream_ptr) == kResultOk {
+                let data = stream.to_bytes();
+                let read_stream = ComWrapper::new(MemoryStream::new(data));
+                let _ =
+                    ctrl.setComponentState(read_stream.as_com_ref::<IBStream>().unwrap().as_ptr());
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops processing for good; the instance only waits to be dropped.
+    pub fn deactivate(&mut self) {
+        if !std::mem::take(&mut self.active) {
+            return;
+        }
+        unsafe {
+            if let Some(ref proc_) = self.processor {
+                let _ = proc_.setProcessing(0);
+            }
+            if let Some(ref comp) = self.component {
+                let _ = comp.setActive(0);
+            }
+        }
+    }
+
+    /// A block of an ARA event: the plugin renders it from the song position,
+    /// which counts while the transport stands still too.
+    pub fn process_ara(
+        &mut self,
+        buf_l: &mut [f32],
+        buf_r: &mut [f32],
+        bpm: f64,
+        sample_pos: i64,
+        ppq: f64,
+        playing: bool,
+    ) {
+        self.stopped = !playing;
+        self.process_stereo(buf_l, buf_r, &[], bpm, sample_pos, Some(ppq));
+        self.stopped = false;
     }
 
     /// Reconfigure sample rate / max block size when the user switches audio device.
@@ -421,6 +499,9 @@ impl Vst3Instance {
             self.scratch_in_r.resize(block_cap, 0.0);
             self.scratch_out_l.resize(block_cap, 0.0);
             self.scratch_out_r.resize(block_cap, 0.0);
+        }
+        if !self.active {
+            return;
         }
         if let (Some(ref comp), Some(ref proc_)) = (&self.component, &self.processor) {
             unsafe {
@@ -587,7 +668,7 @@ impl Vst3Instance {
         ppq: Option<f64>,
     ) {
         let total_frames = buf_l.len().min(buf_r.len());
-        if total_frames == 0 || self.out_channels == 0 {
+        if total_frames == 0 || self.out_channels == 0 || !self.active {
             return;
         }
         let Some(ref processor) = self.processor else {
@@ -729,9 +810,10 @@ impl Vst3Instance {
             };
 
             let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
-            ctx.state = (StatesAndFlags_::kPlaying
-                | StatesAndFlags_::kTempoValid
-                | StatesAndFlags_::kTimeSigValid) as u32;
+            ctx.state = (StatesAndFlags_::kTempoValid | StatesAndFlags_::kTimeSigValid) as u32;
+            if !self.stopped {
+                ctx.state |= StatesAndFlags_::kPlaying as u32;
+            }
             ctx.sampleRate = self.sample_rate;
             ctx.projectTimeSamples = sample_pos + offset as i64;
             ctx.tempo = bpm;
@@ -879,33 +961,16 @@ impl Vst3Instance {
         let stream = ComWrapper::new(MemoryStream::new(Vec::new()));
         let stream_ptr = stream.as_com_ref::<IBStream>().unwrap().as_ptr();
         let ok = unsafe { comp.getState(stream_ptr) == kResultOk };
-        if !ok {
-            return None;
-        }
-        let bytes = stream.to_bytes();
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            use std::fmt::Write;
-            let _ = write!(&mut hex, "{:02x}", b);
-        }
-        Some(hex)
+        ok.then(|| to_hex(&stream.to_bytes()))
     }
 
     pub fn load_state_hex(&mut self, hex: &str) {
         let Some(ref comp) = self.component else {
             return;
         };
-        if !hex.len().is_multiple_of(2) {
+        let Some(bytes) = from_hex(hex) else {
             return;
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for i in (0..hex.len()).step_by(2) {
-            if let Ok(b) = u8::from_str_radix(&hex[i..i + 2], 16) {
-                bytes.push(b);
-            } else {
-                return;
-            }
-        }
+        };
         let stream = ComWrapper::new(MemoryStream::new(bytes.clone()));
         unsafe {
             let _ = comp.setState(stream.as_com_ref::<IBStream>().unwrap().as_ptr());
@@ -921,13 +986,8 @@ impl Vst3Instance {
 impl Drop for Vst3Instance {
     fn drop(&mut self) {
         self.close_editor();
+        self.deactivate();
         unsafe {
-            if let Some(ref proc_) = self.processor {
-                let _ = proc_.setProcessing(0);
-            }
-            if let Some(ref comp) = self.component {
-                let _ = comp.setActive(0);
-            }
             if self.connected_points {
                 if let (Some(ref comp), Some(ref ctrl)) = (&self.component, &self.controller) {
                     if let (Some(cp_comp), Some(cp_ctrl)) = (

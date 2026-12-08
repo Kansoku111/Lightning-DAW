@@ -10,7 +10,7 @@ use crate::vst3_host::Vst3Instance;
 impl LightningDawApp {
     /// The audio events these commands work on: the selection, with a range
     /// selection cut out first.
-    fn audio_selection(&mut self) -> Vec<ClipId> {
+    pub(super) fn audio_selection(&mut self) -> Vec<ClipId> {
         self.cut_out_ranges();
         let ids: Vec<ClipId> = self
             .arrange
@@ -117,6 +117,16 @@ impl LightningDawApp {
     pub(super) fn reverse_events(&mut self) {
         let dir = self.song_folder("Bounces");
         for id in self.audio_selection() {
+            let edited = self
+                .session
+                .find_clip(id)
+                .is_some_and(|(_, c)| self.session.melodyne_of(c).is_some());
+            if edited {
+                // The new file would not have what Melodyne does to the event
+                self.status_message =
+                    "Melodyne のイベントは、先にバウンス（Ctrl+B）してから反転してください".to_string();
+                continue;
+            }
             let Some((path, offset, length)) = self.audio_material(id) else {
                 continue;
             };

@@ -3,6 +3,7 @@ pub mod bend;
 pub mod events;
 pub mod lyrics;
 pub mod markers;
+pub mod melodyne;
 pub mod mixer;
 pub mod pattern;
 pub mod plugin;

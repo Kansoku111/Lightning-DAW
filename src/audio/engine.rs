@@ -2,7 +2,7 @@ use crate::audio::media::{AudioData, AudioPool};
 use crate::model::automation::{fader_norm_to_db, value_at, AutoMode, ParamTarget, Point};
 use crate::model::render::event_level;
 use crate::model::session::{
-    db_to_linear, AudioConfig, AudioInputRoute, ClipContent, InsertId, Session, TrackId,
+    db_to_linear, AudioConfig, AudioInputRoute, ClipContent, ClipId, InsertId, Session, TrackId,
     TrackKind, TrackOutputRoute,
 };
 use crate::vst3_host::{MidiEvent, Vst3Instance};
@@ -47,7 +47,7 @@ struct TrackRuntime {
     inserts: Vec<(InsertId, bool)>,
     sends: Vec<(TrackId, f32, bool, bool)>,
     audio_clips: Vec<RtAudioClip>,
-    /// Audio events that have Event FX
+    /// Audio events that have Event FX or Melodyne
     fx_clips: Vec<RtAudioClip>,
     /// Sorted by start
     notes: Vec<RtNote>,
@@ -109,11 +109,25 @@ pub(crate) struct RtAudioClip {
     pub fade_out: f64,
     /// Event FX and whether each runs
     pub fx: Vec<(InsertId, bool)>,
+    /// Melodyne instance that plays the event instead of its file
+    pub ara: Option<Arc<Mutex<Vst3Instance>>>,
 }
 
 impl RtAudioClip {
     fn level_at(&self, beat: f64) -> f32 {
         event_level(self.gain, self.fade_in, self.fade_out, self.start, self.end, beat)
+    }
+
+    /// Gain `rel` samples into the event: its volume and fades, short ramps at
+    /// both ends and silence outside.
+    fn shape_at(&self, rel: f64, samples_per_beat: f64) -> f32 {
+        const RAMP: f64 = 64.0;
+        let length = (self.end - self.start) * samples_per_beat;
+        if rel < 0.0 || rel >= length {
+            return 0.0;
+        }
+        let ramp = (rel / RAMP).min((length - rel) / RAMP).clamp(0.0, 1.0) as f32;
+        ramp * self.level_at(self.start + rel / samples_per_beat)
     }
 }
 
@@ -142,7 +156,14 @@ struct MixerSnapshot {
 /// Shortest note sent to a plugin, so a note-off never lands before its note-on.
 const MIN_NOTE_BEATS: f64 = 1.0 / 64.0;
 
-fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<RtAudioClip>, Vec<RtNote>) {
+/// The Melodyne instances of the events that have one.
+pub type AraPlayers = HashMap<ClipId, Arc<Mutex<Vst3Instance>>>;
+
+fn timeline_of(
+    t: &crate::model::session::Track,
+    pool: &mut AudioPool,
+    ara: &AraPlayers,
+) -> (Vec<RtAudioClip>, Vec<RtNote>) {
     let mut audio = Vec::new();
     let mut notes = Vec::new();
     for clip in t.clips.iter().filter(|c| !c.muted && c.length > 0.0) {
@@ -158,6 +179,7 @@ fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<R
                         fade_in: clip.fade_in,
                         fade_out: clip.fade_out,
                         fx: clip.fx.iter().map(|i| (i.id, i.is_running())).collect(),
+                        ara: clip.melodyne.and_then(|_| ara.get(&clip.id).cloned()),
                     });
                 }
             }
@@ -180,7 +202,12 @@ fn timeline_of(t: &crate::model::session::Track, pool: &mut AudioPool) -> (Vec<R
 }
 
 impl MixerSnapshot {
-    fn from_session(s: &Session, pool: &mut AudioPool, held: &HeldParams) -> Self {
+    fn from_session(
+        s: &Session,
+        pool: &mut AudioPool,
+        held: &HeldParams,
+        ara: &AraPlayers,
+    ) -> Self {
         let any_solo = s.tracks.iter().any(|t| t.solo);
         let solo_fed = s.solo_fed_buses();
         let bus_order = s
@@ -189,7 +216,11 @@ impl MixerSnapshot {
             .filter_map(|id| s.tracks.iter().position(|t| t.id == *id))
             .collect();
         let mut map_track = |t: &crate::model::session::Track| {
-            let (audio_clips, notes) = timeline_of(t, pool);
+            let (audio_clips, notes) = timeline_of(t, pool, ara);
+            // Events that go through plugins of their own are rendered one by one
+            let (fx_clips, audio_clips): (Vec<_>, Vec<_>) = audio_clips
+                .into_iter()
+                .partition(|c| !c.fx.is_empty() || c.ara.is_some());
             TrackRuntime {
                 id: t.id,
                 kind: t.kind,
@@ -218,8 +249,8 @@ impl MixerSnapshot {
                         )
                     })
                     .collect(),
-                fx_clips: audio_clips.iter().filter(|c| !c.fx.is_empty()).cloned().collect(),
-                audio_clips: audio_clips.into_iter().filter(|c| c.fx.is_empty()).collect(),
+                fx_clips,
+                audio_clips,
                 notes,
                 auto: RtAutomation::of(t, held),
             }
@@ -522,6 +553,38 @@ pub(crate) fn render_audio_clips(
             let level = fade * c.level_at(c.start + rel / samples_per_beat);
             out_l[seg.off + i] += l * level;
             out_r[seg.off + i] += r * level;
+        }
+    }
+}
+
+/// A Melodyne event in a block: its plugin renders it from the song position,
+/// the host adds the event's volume and fades. While the transport stands still
+/// only what is auditioned in the editor comes out.
+fn render_ara_clip(
+    clip: &RtAudioClip,
+    instance: &mut Vst3Instance,
+    segs: &[Segment],
+    cursor: f64,
+    samples_per_beat: f64,
+    bpm: f64,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) {
+    if segs.is_empty() {
+        let at = (cursor * samples_per_beat).round() as i64;
+        instance.process_ara(out_l, out_r, bpm, at, cursor, false);
+        return;
+    }
+    for seg in segs {
+        let range = seg.off..seg.off + seg.len;
+        let at = (seg.beat * samples_per_beat).round() as i64;
+        let (l, r) = (&mut out_l[range.clone()], &mut out_r[range]);
+        instance.process_ara(l, r, bpm, at, seg.beat, true);
+        let first = (seg.beat - clip.start) * samples_per_beat;
+        for (i, (l, r)) in l.iter_mut().zip(r).enumerate() {
+            let level = clip.shape_at(first + i as f64, samples_per_beat);
+            *l *= level;
+            *r *= level;
         }
     }
 }
@@ -1035,15 +1098,30 @@ fn make_renderer(
                 fx_l.resize(frames, 0.0);
                 fx_r.clear();
                 fx_r.resize(frames, 0.0);
-                for seg in segs {
-                    render_audio_clips(
-                        std::slice::from_ref(clip),
-                        seg,
-                        samples_per_beat,
-                        sample_rate as f64,
-                        &mut fx_l,
-                        &mut fx_r,
-                    );
+                if let Some(ara) = &clip.ara {
+                    if let Some(mut instance) = ara.try_lock() {
+                        render_ara_clip(
+                            clip,
+                            &mut instance,
+                            segs,
+                            block_pos,
+                            samples_per_beat,
+                            snap.bpm as f64,
+                            &mut fx_l,
+                            &mut fx_r,
+                        );
+                    }
+                } else {
+                    for seg in segs {
+                        render_audio_clips(
+                            std::slice::from_ref(clip),
+                            seg,
+                            samples_per_beat,
+                            sample_rate as f64,
+                            &mut fx_l,
+                            &mut fx_r,
+                        );
+                    }
                 }
                 for &(ins_id, on) in &clip.fx {
                     if let Some(inst_arc) = cached_plugins.get(&ins_id).filter(|_| on) {
@@ -1443,6 +1521,8 @@ pub struct AudioEngine {
     retired_tx: Sender<Arc<MixerSnapshot>>,
     retired_rx: Receiver<Arc<MixerSnapshot>>,
     pub audio_pool: AudioPool,
+    /// Taken up by the next `sync_session`
+    pub ara: AraPlayers,
     transport: Arc<TransportShared>,
     preview_tx: Sender<(TrackId, MidiEvent)>,
     preview_rx: Receiver<(TrackId, MidiEvent)>,
@@ -1474,8 +1554,12 @@ impl AudioEngine {
         let (rec_tx, rec_rx) = bounded(8192);
         let (retro_tx, retro_rx) = bounded(1024);
         let mut audio_pool = AudioPool::default();
-        let first =
-            MixerSnapshot::from_session(initial_session, &mut audio_pool, &HeldParams::new());
+        let first = MixerSnapshot::from_session(
+            initial_session,
+            &mut audio_pool,
+            &HeldParams::new(),
+            &AraPlayers::new(),
+        );
         Self {
             output_stream: None,
             input_stream: None,
@@ -1483,6 +1567,7 @@ impl AudioEngine {
             retired_tx,
             retired_rx,
             audio_pool,
+            ara: AraPlayers::new(),
             transport: Arc::new(TransportShared::new(false, 0.0)),
             preview_tx,
             preview_rx,
@@ -1523,8 +1608,13 @@ impl AudioEngine {
         }
     }
 
-    pub fn sync_session(&mut self, session: &Session) {
+    /// Frees what the audio thread has handed back, and the plugins it held.
+    pub fn drop_retired(&mut self) {
         while self.retired_rx.try_recv().is_ok() {}
+    }
+
+    pub fn sync_session(&mut self, session: &Session) {
+        self.drop_retired();
         let bends = session.bends.iter().map(|b| {
             let markers = b.markers.iter().map(|m| (m.time, m.source)).collect();
             (b.path.clone(), markers)
@@ -1534,6 +1624,7 @@ impl AudioEngine {
             session,
             &mut self.audio_pool,
             &self.held_params,
+            &self.ara,
         ));
         // Takes do not play, but the arrangement draws them
         for clip in session.tracks.iter().flat_map(|t| &t.layers).flat_map(|l| &l.clips) {
@@ -1691,16 +1782,27 @@ impl AudioEngine {
         let sample_rate = self.actual_sample_rate.max(1);
         let mut song = session.clone();
         song.cut_at(end);
-        let mut snap =
-            MixerSnapshot::from_session(&song, &mut self.audio_pool, &HeldParams::new());
+        let mut snap = MixerSnapshot::from_session(
+            &song,
+            &mut self.audio_pool,
+            &HeldParams::new(),
+            &self.ara,
+        );
         snap.limit = false;
         snap.metronome_enabled = false;
         snap.loop_range = None;
         let spb = sample_rate as f64 * 60.0 / snap.bpm as f64;
         let registry = self.plugins.lock().clone();
+        let ara = &self.ara;
+        let melodyne = song
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter_map(|c| ara.get(&c.id).cloned());
         let used: Vec<_> = song
             .all_slots()
             .filter_map(|slot| registry.get(&slot.id).cloned())
+            .chain(melodyne)
             .collect();
         let block = self.actual_buffer_size as usize;
         // What was last played must not ring into the render
@@ -2167,6 +2269,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fx: Vec::new(),
+            ara: None,
         }];
         let mut l = vec![0.0; 3000];
         let mut r = vec![0.0; 3000];
