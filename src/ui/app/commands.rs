@@ -3,10 +3,11 @@
 
 use super::LightningDawApp;
 use crate::model::markers::parse_position;
-use crate::model::session::{TrackId, TrackKind, BEATS_PER_BAR};
+use crate::model::session::{ClipId, TrackId, TrackKind, BEATS_PER_BAR};
 use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
 use crate::ui::prompt::{Prompt, PromptKind};
+use crate::ui::selection::step_target;
 use crate::ui::top_bar::toggle_lower;
 use crate::ui::{format_bbt, BrowserTab, EditArea, EditCmd, LowerView, UiAction};
 
@@ -44,10 +45,7 @@ impl LightningDawApp {
     pub(super) fn run(&mut self, cmd: Cmd, area: Option<EditArea>, actions: &mut Vec<UiAction>) {
         let in_editor = area == Some(EditArea::Editor) && self.lower == Some(LowerView::Editor);
         let pos = self.engine.transport_position();
-        let selected_clip = self.arrange.selected_clip;
-        let selected_range = selected_clip
-            .and_then(|id| self.session.find_clip(id))
-            .map(|(_, c)| (c.start, c.end()));
+        let selected_range = self.session.events_span(self.arrange.events.items());
         match cmd {
             // ---- File ----
             Cmd::NewSong => actions.push(UiAction::NewSong),
@@ -178,15 +176,15 @@ impl LightningDawApp {
                 }
             }
             Cmd::PreviousHotspot => {
-                let to = self.session.previous_hotspot(pos, &[self.selected_track_id]);
+                let to = self.session.previous_hotspot(pos, self.track_sel.items());
                 self.locate_found(to);
             }
             Cmd::NextEvent => {
-                let to = self.session.next_event_start(pos, &[self.selected_track_id]);
+                let to = self.session.next_event_start(pos, self.track_sel.items());
                 self.locate_found(to);
             }
             Cmd::PreviousEvent => {
-                let to = self.session.previous_event_start(pos, &[self.selected_track_id]);
+                let to = self.session.previous_event_start(pos, self.track_sel.items());
                 self.locate_found(to);
             }
 
@@ -217,20 +215,7 @@ impl LightningDawApp {
             Cmd::Marker(n) => self.recall_marker(n as usize),
 
             // ---- Tracks and events ----
-            Cmd::Mute | Cmd::Solo | Cmd::Monitor => {
-                if let Some(tr) = self.session.find_track_mut(self.selected_track_id) {
-                    match cmd {
-                        Cmd::Mute => tr.mute = !tr.mute,
-                        Cmd::Solo if tr.kind != TrackKind::Master => tr.solo = !tr.solo,
-                        Cmd::Monitor
-                            if matches!(tr.kind, TrackKind::Audio | TrackKind::Instrument) =>
-                        {
-                            tr.monitor = !tr.monitor
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Cmd::Mute | Cmd::Solo | Cmd::Monitor => self.toggle_tracks(cmd),
             Cmd::PreviousChannel => self.step_channel(-1, true),
             Cmd::NextChannel => self.step_channel(1, true),
             Cmd::Nav(dir, mode) => self.navigate(dir, mode, in_editor),
@@ -254,9 +239,56 @@ impl LightningDawApp {
                     });
                 }
             }
-            Cmd::ToggleEventMute => {
-                if let Some(id) = selected_clip {
-                    actions.push(UiAction::ToggleClipMute(id));
+            Cmd::ToggleEventMute => self.toggle_event_mute(),
+
+            // ---- Selection ----
+            Cmd::FocusNext => self.navigate(Dir::Right, NavMode::Move, in_editor),
+            Cmd::FocusPrevious => self.navigate(Dir::Left, NavMode::Move, in_editor),
+            Cmd::Cancel => self.cancel(),
+            Cmd::SelectOnTracks => {
+                let tracks = self.track_sel.items().to_vec();
+                let on = self.all_events(|t, _| tracks.contains(&t));
+                self.arrange.events.set_all(on);
+            }
+            Cmd::DeselectOnTracks => {
+                let tracks = self.track_sel.items().to_vec();
+                let on = self.all_events(|t, _| tracks.contains(&t));
+                self.arrange.events.retain(|id| !on.contains(id));
+            }
+            Cmd::SelectFromStart | Cmd::SelectToEnd => {
+                let current = self
+                    .arrange
+                    .events
+                    .focus()
+                    .and_then(|id| self.session.find_clip(id))
+                    .map(|(_, c)| c.start);
+                if let Some(current) = current {
+                    let before = cmd == Cmd::SelectFromStart;
+                    let picked = self.all_events(|_, c| {
+                        if before {
+                            c.start <= current
+                        } else {
+                            c.start >= current
+                        }
+                    });
+                    self.arrange.events.set_all(picked);
+                }
+            }
+            Cmd::SelectInLoop => {
+                let (start, end) = (self.session.loop_start, self.session.loop_end);
+                let picked = self.all_events(|_, c| c.start < end && c.end() > start);
+                self.arrange.events.set_all(picked);
+            }
+            Cmd::LoopFollowsSelection => {
+                let on = !self.session.loop_follows_selection;
+                self.session.loop_follows_selection = on;
+                // Apply to what is already selected
+                self.loop_selection.clear();
+                self.report_toggle("ループ範囲を選択に合わせる", on);
+            }
+            Cmd::InvertSelection => {
+                if let Some(area) = area {
+                    actions.push(UiAction::Edit(EditCmd::InvertSelection, Some(area)));
                 }
             }
 
@@ -391,23 +423,73 @@ impl LightningDawApp {
         self.browser.tab = tab;
     }
 
-    /// Arrow keys: notes in the editor, channels / tracks elsewhere.
+    /// Arrow, Home / End and Page keys. Without a modifier Home / End / Page move
+    /// the song cursor; arrows pick notes, events or tracks.
     fn navigate(&mut self, dir: Dir, mode: NavMode, in_editor: bool) {
-        match (dir, mode) {
-            (Dir::Home | Dir::End | Dir::PageUp | Dir::PageDown, NavMode::Move) => {
-                self.move_cursor(dir, in_editor)
+        let cursor_key = matches!(dir, Dir::Home | Dir::End | Dir::PageUp | Dir::PageDown);
+        if cursor_key && mode == NavMode::Move {
+            self.move_cursor(dir, in_editor);
+        } else if in_editor {
+            match (dir, mode) {
+                // Up / Down move the notes: a semitone, with Shift an octave
+                (Dir::Up | Dir::Down, NavMode::Move | NavMode::Extend) => {
+                    let step = if mode == NavMode::Extend { 12 } else { 1 };
+                    let step = if dir == Dir::Up { step } else { -step };
+                    self.editor.pending.push(EditCmd::Transpose(step));
+                }
+                (Dir::Up | Dir::Down, _) => {}
+                _ => self.editor.pending.push(EditCmd::Navigate(dir, mode)),
             }
-            (Dir::Up | Dir::Down, _) if in_editor => {
-                // A semitone; Shift: an octave
-                let step = if mode == NavMode::Extend { 12 } else { 1 };
-                let step = if dir == Dir::Up { step } else { -step };
-                self.editor.pending.push(EditCmd::Transpose(step));
-            }
-            (Dir::Left, NavMode::Move) => self.step_channel(-1, true),
-            (Dir::Right, NavMode::Move) => self.step_channel(1, true),
-            (Dir::Up, NavMode::Move) => self.step_channel(-1, false),
-            (Dir::Down, NavMode::Move) => self.step_channel(1, false),
-            _ => {}
+        } else if matches!(dir, Dir::Up | Dir::Down) {
+            self.navigate_tracks(dir, mode);
+        } else {
+            self.navigate_events(dir, mode);
+        }
+    }
+
+    /// Selects events along the track of the focused event (or the current track).
+    fn navigate_events(&mut self, dir: Dir, mode: NavMode) {
+        let focus = self.arrange.events.focus();
+        let on = focus.and_then(|id| self.session.find_clip(id));
+        let focus = on.map(|(_, c)| c.id);
+        let track = on.map_or(self.selected_track_id, |(t, _)| t.id);
+        let Some(track) = self.session.find_track(track) else {
+            return;
+        };
+        let mut order: Vec<(f64, ClipId)> = track.clips.iter().map(|c| (c.start, c.id)).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let cursor = self.engine.transport_position();
+        let Some(to) = step_target(&order, focus, dir, self.arrange.view_beats(), cursor) else {
+            return;
+        };
+        let ids: Vec<ClipId> = order.iter().map(|e| e.1).collect();
+        // With nothing focused yet there is no range to extend
+        let mode = match (focus, mode) {
+            (None, NavMode::Extend | NavMode::Add) => NavMode::Move,
+            _ => mode,
+        };
+        self.arrange.events.go(&ids, to, mode);
+        if let Some(beat) = self.session.find_clip(to).map(|(_, c)| c.start) {
+            self.arrange.reveal(beat);
+        }
+    }
+
+    fn navigate_tracks(&mut self, dir: Dir, mode: NavMode) {
+        let step = if dir == Dir::Up { -1 } else { 1 };
+        if mode == NavMode::Move {
+            self.step_channel(step, false);
+            return;
+        }
+        let order: Vec<TrackId> = self.session.tracks.iter().map(|t| t.id).collect();
+        let from = self.track_sel.focus().unwrap_or(self.selected_track_id);
+        let Some(at) = order.iter().position(|id| *id == from) else {
+            return;
+        };
+        let to = order[at.saturating_add_signed(step).min(order.len() - 1)];
+        self.track_sel.go(&order, to, mode);
+        // Keep the current track inside the selection
+        if self.track_sel.contains(&to) {
+            self.selected_track_id = to;
         }
     }
 
@@ -419,9 +501,66 @@ impl LightningDawApp {
         }
         if let Some(pos) = order.iter().position(|id| *id == self.selected_track_id) {
             let next = (pos as isize + step).clamp(0, order.len() as isize - 1);
-            self.selected_track_id = order[next as usize];
+            self.select_track(order[next as usize]);
         } else if let Some(&first) = order.first() {
-            self.selected_track_id = first;
+            self.select_track(first);
+        }
+    }
+
+    /// M / S / U on every selected track, following the current one.
+    fn toggle_tracks(&mut self, cmd: Cmd) {
+        let Some(current) = self.session.find_track(self.selected_track_id) else {
+            return;
+        };
+        let on = !match cmd {
+            Cmd::Mute => current.mute,
+            Cmd::Solo => current.solo,
+            _ => current.monitor,
+        };
+        for &id in self.track_sel.items() {
+            let Some(tr) = self.session.find_track_mut(id) else {
+                continue;
+            };
+            match cmd {
+                Cmd::Mute => tr.mute = on,
+                Cmd::Solo if tr.kind != TrackKind::Master => tr.solo = on,
+                Cmd::Monitor if tr.has_timeline() => tr.monitor = on,
+                _ => {}
+            }
+        }
+    }
+
+    /// Mutes / unmutes the selected events, following the focused one.
+    fn toggle_event_mute(&mut self) {
+        let ids = self.arrange.events.items();
+        let lead = self
+            .arrange
+            .events
+            .focus()
+            .filter(|f| ids.contains(f))
+            .or_else(|| ids.first().copied());
+        let Some(muted) = lead
+            .and_then(|id| self.session.find_clip(id))
+            .map(|(_, c)| c.muted)
+        else {
+            return;
+        };
+        for &id in self.arrange.events.items() {
+            if let Some(c) = self.session.find_clip_mut(id) {
+                c.muted = !muted;
+            }
+        }
+    }
+
+    /// Esc: give up a drag, or close the window that is open.
+    fn cancel(&mut self) {
+        if self.prompt.take().is_some() || self.arrange.cancel_drag(&mut self.session) {
+            return;
+        }
+        if self.editor.is_dragging() {
+            self.editor.pending.push(EditCmd::CancelDrag);
+        } else {
+            self.show_settings = false;
         }
     }
 }

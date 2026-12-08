@@ -1,14 +1,14 @@
 use crate::audio::AudioEngine;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
-use crate::ui::arrange::paint_ruler_numbers;
-use crate::ui::command::{self, Cmd};
+use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
+use crate::ui::command::{self, Cmd, NavMode};
+use crate::ui::selection::{step_target, Selection};
 use crate::ui::{EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const TOOLBAR_H: f32 = 26.0;
@@ -29,7 +29,7 @@ pub struct EditorState {
     pub focused: bool,
     /// Ruler and note area last frame (zoom to fit, pointer position)
     view: Option<Rect>,
-    selected: HashSet<usize>,
+    selected: Selection<usize>,
     drag: Option<NoteDrag>,
     rubber: Option<Pos2>,
     vel_drag: Option<usize>,
@@ -60,7 +60,7 @@ impl Default for EditorState {
             snap: true,
             focused: false,
             view: None,
-            selected: HashSet::new(),
+            selected: Selection::default(),
             drag: None,
             rubber: None,
             vel_drag: None,
@@ -115,6 +115,22 @@ impl EditorState {
         Some(beat.max(0.0))
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some() || self.rubber.is_some()
+    }
+
+    /// Scrolls so a note can be seen in `grid`.
+    fn reveal(&mut self, beat: f64, pitch: u8, grid: Rect) {
+        let view = (grid.width() / self.px_per_beat) as f64;
+        if beat < self.scroll_beats || beat > self.scroll_beats + view * 0.95 {
+            self.scroll_beats = (beat - view * 0.1).max(0.0);
+        }
+        let y = (127 - pitch as i32) as f32 * ROW_H;
+        if y < self.scroll_y || y + ROW_H > self.scroll_y + grid.height() {
+            self.center_pitch = Some(pitch);
+        }
+    }
+
     pub fn open(&mut self, clip: &Clip) {
         self.clip = Some(clip.id);
         self.selected.clear();
@@ -139,8 +155,9 @@ fn note_name(pitch: u8) -> String {
     format!("{}{}", NAMES[(pitch % 12) as usize], pitch as i32 / 12 - 2)
 }
 
-fn delete_notes(notes: &mut Vec<MidiNote>, selected: &mut HashSet<usize>) {
-    let mut idx: Vec<usize> = selected.drain().collect();
+fn delete_notes(notes: &mut Vec<MidiNote>, selected: &mut Selection<usize>) {
+    let mut idx = selected.items().to_vec();
+    selected.clear();
     idx.sort_unstable_by(|a, b| b.cmp(a));
     for i in idx {
         if i < notes.len() {
@@ -214,7 +231,8 @@ pub fn draw_piano_roll(
     let ClipContent::Midi { notes } = content else {
         return;
     };
-    st.selected.retain(|&i| i < notes.len());
+    let count = notes.len();
+    st.selected.retain(|&i| i < count);
 
     // Toolbar: part name left, quantize grid right
     painter.rect_filled(
@@ -536,7 +554,7 @@ pub fn draw_piano_roll(
             .button(command::label("すべて選択", Cmd::Edit(EditCmd::SelectAll)))
             .clicked()
         {
-            st.selected = (0..notes.len()).collect();
+            st.selected.set_all((0..notes.len()).collect());
             ui.close_menu();
         }
     });
@@ -596,8 +614,41 @@ pub fn draw_piano_roll(
                 }
             }
             EditCmd::Delete => delete_notes(notes, &mut st.selected),
-            EditCmd::SelectAll => st.selected = (0..notes.len()).collect(),
+            EditCmd::SelectAll => st.selected.set_all((0..notes.len()).collect()),
             EditCmd::DeselectAll => st.selected.clear(),
+            EditCmd::InvertSelection => {
+                let rest = (0..notes.len()).filter(|i| !sel.contains(i)).collect();
+                st.selected.set_all(rest);
+            }
+            EditCmd::Navigate(dir, mode) => {
+                let mut order: Vec<(f64, usize)> =
+                    notes.iter().enumerate().map(|(i, n)| (n.start, i)).collect();
+                order.sort_by(|a, b| {
+                    a.0.total_cmp(&b.0)
+                        .then(notes[a.1].pitch.cmp(&notes[b.1].pitch))
+                });
+                let focus = st.selected.focus();
+                let page = (grid.width() / ppb) as f64;
+                if let Some(to) = step_target(&order, focus, dir, page, playhead - clip_start) {
+                    let ids: Vec<usize> = order.iter().map(|e| e.1).collect();
+                    let mode = match (focus, mode) {
+                        (None, NavMode::Extend | NavMode::Add) => NavMode::Move,
+                        _ => mode,
+                    };
+                    st.selected.go(&ids, to, mode);
+                    st.reveal(clip_start + notes[to].start, notes[to].pitch, grid);
+                }
+            }
+            EditCmd::CancelDrag => {
+                if let Some(drag) = st.drag.take() {
+                    for (j, original) in drag.orig {
+                        if let Some(n) = notes.get_mut(j) {
+                            *n = original;
+                        }
+                    }
+                }
+                st.rubber = None;
+            }
             EditCmd::Nudge { forward, bar } => {
                 let step = if bar { BEATS_PER_BAR } else { grid_len };
                 let step = if forward { step } else { -step };
@@ -659,7 +710,7 @@ pub fn draw_piano_roll(
                     .round()
                     .max(1.0) as u8;
                 if st.selected.contains(&i) {
-                    for &j in &st.selected {
+                    for &j in st.selected.iter() {
                         notes[j].velocity = v;
                     }
                 } else if let Some(n) = notes.get_mut(i) {
@@ -774,6 +825,10 @@ pub fn draw_piano_roll(
             },
             StrokeKind::Inside,
         );
+        // Keyboard focus moved off the selection (Ctrl + arrows)
+        if !selected && st.selected.focus() == Some(i) {
+            dashed_outline(&gp, r.expand(1.0));
+        }
     }
     if let (Some(o), Some(p)) = (st.rubber, ptr_pos) {
         let band = Rect::from_two_pos(o, p);

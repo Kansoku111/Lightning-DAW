@@ -8,6 +8,8 @@ use crate::model::session::{
 use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::{draw_piano_roll, EditorState};
 use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
+use crate::ui::selection::Selection;
+use crate::ui::command::NavMode;
 use crate::audio::recorder::Recorder;
 use crate::ui::{EditArea, EditCmd, LowerView};
 use std::path::PathBuf;
@@ -66,7 +68,13 @@ pub struct LightningDawApp {
     committed_json: String,
     history_dirty: bool,
     last_area: EditArea,
-    clip_clipboard: Option<Clip>,
+    clip_clipboard: Vec<(TrackId, Clip)>,
+    /// Selected tracks; `selected_track_id` is the current one among them
+    track_sel: Selection<TrackId>,
+    /// Modifier keys held this frame (Ctrl / Shift click)
+    modifiers: egui::Modifiers,
+    /// Event selection the loop range last followed
+    loop_selection: Vec<ClipId>,
     quit_requested: bool,
     /// Mouse position in the window, for commands that act where the pointer is
     pointer: Option<egui::Pos2>,
@@ -144,7 +152,10 @@ impl LightningDawApp {
             committed_json: String::new(),
             history_dirty: false,
             last_area: EditArea::Arrange,
-            clip_clipboard: None,
+            clip_clipboard: Vec::new(),
+            track_sel: Selection::default(),
+            modifiers: egui::Modifiers::NONE,
+            loop_selection: Vec::new(),
             quit_requested: false,
             pointer: None,
             play_origin: 0.0,
@@ -315,11 +326,6 @@ impl LightningDawApp {
         self.instantiate_all_session_plugins();
         if self.session.find_track(self.selected_track_id).is_none() {
             self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
-        }
-        if let Some(id) = self.arrange.selected_clip {
-            if self.session.find_clip(id).is_none() {
-                self.arrange.selected_clip = None;
-            }
         }
     }
 
@@ -701,7 +707,7 @@ impl LightningDawApp {
                     }
                 }
                 self.arm_follows = (None, None);
-                self.arrange.selected_clip = None;
+                self.arrange.events.clear();
                 self.editor.clip = None;
                 self.engine.transport_locate(0.0);
                 if instantiate {
@@ -767,8 +773,8 @@ impl LightningDawApp {
                     },
                 });
             }
-            self.selected_track_id = tid;
-            self.arrange.selected_clip = Some(clip_id);
+            self.select_track(tid);
+            self.arrange.events.only(clip_id);
             imported += 1;
         }
         self.status_message = match (imported, failed.is_empty()) {
@@ -795,110 +801,202 @@ impl LightningDawApp {
                 return;
             }
         }
-        let selected = self.arrange.selected_clip;
+        let ids = self.arrange.events.items().to_vec();
+        let cursor = self.engine.transport_position();
         match cmd {
             EditCmd::Copy | EditCmd::Cut => {
-                if let Some((_, c)) = selected.and_then(|id| self.session.find_clip(id)) {
-                    self.clip_clipboard = Some(c.clone());
+                let copied: Vec<(TrackId, Clip)> = ids
+                    .iter()
+                    .filter_map(|id| self.session.find_clip(*id))
+                    .map(|(t, c)| (t.id, c.clone()))
+                    .collect();
+                if !copied.is_empty() {
+                    self.clip_clipboard = copied;
                     if cmd == EditCmd::Cut {
-                        self.handle_actions(vec![UiAction::DeleteClip(c.id)]);
+                        self.delete_events(&ids);
                     }
                 }
             }
-            EditCmd::Paste => self.paste_clip(),
-            EditCmd::Duplicate => {
-                if let Some(id) = selected {
-                    self.handle_actions(vec![UiAction::DuplicateClip(id)]);
+            EditCmd::Paste => self.paste_clips(cursor),
+            EditCmd::Duplicate | EditCmd::DuplicateShared => {
+                let shared = cmd == EditCmd::DuplicateShared;
+                let made = self.session.duplicate_events(&ids, shared);
+                if !made.is_empty() {
+                    self.arrange.events.set_all(made);
                 }
             }
-            EditCmd::DuplicateShared => {
-                if let Some(id) = selected {
-                    self.handle_actions(vec![UiAction::DuplicateClipShared(id)]);
-                }
+            EditCmd::Delete => self.delete_events(&ids),
+            EditCmd::Split => self.split_events(&ids, cursor),
+            EditCmd::SelectAll => {
+                let all = self.all_events(|_, _| true);
+                self.arrange.events.set_all(all);
             }
-            EditCmd::Delete => {
-                if let Some(id) = selected {
-                    self.handle_actions(vec![UiAction::DeleteClip(id)]);
-                }
+            EditCmd::DeselectAll => self.arrange.events.clear(),
+            EditCmd::InvertSelection => {
+                let rest = self.all_events(|_, c| !ids.contains(&c.id));
+                self.arrange.events.set_all(rest);
             }
-            EditCmd::Split => {
-                if let Some(id) = selected {
-                    self.split_clip(id, self.engine.transport_position());
-                }
-            }
-            // Editor commands, and selecting all events (one at a time for now)
-            EditCmd::SelectAll
-            | EditCmd::NudgeVertical { .. }
-            | EditCmd::Transpose(_)
-            | EditCmd::QuantizeHalf => {}
-            EditCmd::DeselectAll => self.arrange.selected_clip = None,
             EditCmd::Nudge { forward, bar } => {
                 let step = if bar { BEATS_PER_BAR } else { 1.0 };
-                if let Some(c) = selected.and_then(|id| self.session.find_clip_mut(id)) {
-                    c.start = (c.start + if forward { step } else { -step }).max(0.0);
-                }
+                self.session
+                    .shift_events(&ids, if forward { step } else { -step });
             }
             EditCmd::MoveToCursor => {
-                let pos = self.engine.transport_position();
-                if let Some(c) = selected.and_then(|id| self.session.find_clip_mut(id)) {
-                    c.start = pos.max(0.0);
+                if let Some((first, _)) = self.session.events_span(&ids) {
+                    self.session.shift_events(&ids, cursor - first);
                 }
             }
+            // Note editing only
+            EditCmd::NudgeVertical { .. }
+            | EditCmd::Transpose(_)
+            | EditCmd::QuantizeHalf
+            | EditCmd::Navigate(..)
+            | EditCmd::CancelDrag => {}
         }
     }
 
-    /// Pastes the copied event at the song cursor on the selected track
-    /// (or the first track that can hold it).
-    fn paste_clip(&mut self) {
-        let Some(mut clip) = self.clip_clipboard.clone() else {
+    /// Ids of the events `want` accepts, track by track.
+    fn all_events(&self, want: impl Fn(TrackId, &Clip) -> bool) -> Vec<ClipId> {
+        self.session
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().filter(|c| want(t.id, c)).map(|c| c.id))
+            .collect()
+    }
+
+    fn delete_events(&mut self, ids: &[ClipId]) {
+        for &id in ids {
+            self.session.take_clip(id);
+            if self.editor.clip == Some(id) {
+                self.editor.clip = None;
+            }
+        }
+        self.arrange.events.retain(|id| !ids.contains(id));
+    }
+
+    /// Pastes the copied events at `beat`, onto the selected track.
+    fn paste_clips(&mut self, beat: f64) {
+        if self.clip_clipboard.is_empty() {
             return;
-        };
-        let kind = if clip.is_midi() {
-            TrackKind::Instrument
-        } else {
-            TrackKind::Audio
-        };
-        let target = self
+        }
+        let made = self
             .session
-            .find_track(self.selected_track_id)
-            .filter(|t| t.kind == kind)
-            .or_else(|| self.session.tracks.iter().find(|t| t.kind == kind))
-            .map(|t| t.id);
-        let Some(tid) = target else {
+            .paste_events(&self.clip_clipboard, beat, self.selected_track_id);
+        let Some(&(track, _)) = made.first() else {
             self.status_message = "貼り付け先のトラックがありません".to_string();
             return;
         };
-        clip.id = self.session.alloc_clip_id();
-        clip.shared = None;
-        clip.start = self.engine.transport_position();
-        let new_id = clip.id;
-        if let Some(tr) = self.session.find_track_mut(tid) {
-            tr.clips.push(clip);
-        }
-        self.selected_track_id = tid;
-        self.arrange.selected_clip = Some(new_id);
+        self.select_track(track);
+        self.arrange
+            .events
+            .set_all(made.into_iter().map(|m| m.1).collect());
     }
 
-    /// Splits an event in two at `beat` (Studio One: Alt+X at the song cursor).
-    fn split_clip(&mut self, id: ClipId, beat: f64) {
-        let new_id = self.session.alloc_clip_id();
-        let Some((tid, clip)) = self.session.find_clip(id).map(|(t, c)| (t.id, c.clone())) else {
-            return;
-        };
-        if beat <= clip.start || beat >= clip.end() {
-            self.status_message = "カーソルがイベントの中にありません".to_string();
-            return;
-        }
-        let Some((left, right)) = clip.split(beat, self.session.bpm, new_id) else {
-            return;
-        };
-        if let Some(tr) = self.session.find_track_mut(tid) {
-            if let Some(slot) = tr.clips.iter_mut().find(|c| c.id == id) {
-                *slot = left;
+    /// Splits the events at `beat` (Studio One: Alt+X at the song cursor);
+    /// the right halves stay selected.
+    fn split_events(&mut self, ids: &[ClipId], beat: f64) {
+        let mut right_halves = Vec::new();
+        for &id in ids {
+            let Some((tid, clip)) = self.session.find_clip(id).map(|(t, c)| (t.id, c.clone()))
+            else {
+                continue;
+            };
+            if beat <= clip.start || beat >= clip.end() {
+                continue;
             }
-            tr.clips.push(right);
+            let new_id = self.session.alloc_clip_id();
+            let Some((left, right)) = clip.split(beat, self.session.bpm, new_id) else {
+                continue;
+            };
+            if let Some(tr) = self.session.find_track_mut(tid) {
+                if let Some(slot) = tr.clips.iter_mut().find(|c| c.id == id) {
+                    *slot = left;
+                }
+                tr.clips.push(right);
+            }
+            right_halves.push(new_id);
         }
-        self.arrange.selected_clip = Some(new_id);
+        if right_halves.is_empty() {
+            if !ids.is_empty() {
+                self.status_message = "カーソルがイベントの中にありません".to_string();
+            }
+        } else {
+            self.arrange.events.set_all(right_halves);
+        }
+    }
+
+    /// Removes a track (Main stays), its plugins and the routes into it.
+    fn delete_track(&mut self, id: TrackId) {
+        let Some(pos) = self.session.tracks.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let removed = self.session.tracks.remove(pos);
+        for tr in &mut self.session.tracks {
+            if tr.output == TrackOutputRoute::Bus(id) {
+                tr.output = TrackOutputRoute::Master;
+            }
+            tr.sends.retain(|s| s.target_bus_id != id);
+        }
+        self.engine.sync_session(&self.session);
+        let retired_ids: Vec<InsertId> = removed.plugin_slots().map(|i| i.id).collect();
+        self.retire_plugins(&retired_ids);
+
+        if self.selected_track_id == id {
+            self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+        }
+    }
+
+    /// Selects one track only.
+    fn select_track(&mut self, id: TrackId) {
+        self.selected_track_id = id;
+        self.track_sel.only(id);
+    }
+
+    /// A click on a track: Ctrl adds / removes it, Shift selects a range.
+    fn click_track(&mut self, id: TrackId) {
+        if id != 0 && self.modifiers.command {
+            self.track_sel.toggle(id);
+            if self.track_sel.contains(&id) {
+                self.selected_track_id = id;
+            } else if let Some(&other) = self.track_sel.items().first() {
+                self.selected_track_id = other;
+            } else {
+                self.select_track(id);
+            }
+        } else if id != 0 && self.modifiers.shift {
+            let order: Vec<TrackId> = self.session.tracks.iter().map(|t| t.id).collect();
+            self.track_sel.go(&order, id, NavMode::Extend);
+            self.selected_track_id = id;
+        } else {
+            self.select_track(id);
+        }
+    }
+
+    /// Keeps the track selection in step with the current track and the song.
+    fn sync_track_selection(&mut self) {
+        let session = &self.session;
+        self.track_sel
+            .retain(|id| session.find_track(*id).is_some());
+        if !self.track_sel.contains(&self.selected_track_id) {
+            self.track_sel.only(self.selected_track_id);
+        }
+    }
+
+    /// Loop Follows Selection: while stopped, the loop range goes around newly
+    /// selected events.
+    fn follow_selection_loop(&mut self) {
+        let ids = self.arrange.events.items();
+        if ids == self.loop_selection.as_slice() {
+            return;
+        }
+        self.loop_selection = ids.to_vec();
+        if !self.session.loop_follows_selection || self.engine.transport_playing() {
+            return;
+        }
+        if let Some((start, end)) = self.session.events_span(&self.loop_selection) {
+            self.session.loop_start = start;
+            self.session.loop_end = end;
+        }
     }
 
     fn toggle_record(&mut self) {
@@ -1061,7 +1159,11 @@ impl LightningDawApp {
             match action {
                 UiAction::SelectTrack(id) => {
                     self.selected_track_id = id;
+                    if !self.track_sel.contains(&id) {
+                        self.track_sel.only(id);
+                    }
                 }
+                UiAction::ClickTrack(id) => self.click_track(id),
                 UiAction::ClearAllMutes => {
                     for tr in &mut self.session.tracks {
                         tr.mute = false;
@@ -1093,26 +1195,14 @@ impl LightningDawApp {
                     self.session.tracks.push(tr);
                 }
                 UiAction::DeleteTrack(id) => {
-                    if id == 0 {
-                        continue;
-                    }
-                    if let Some(pos) = self.session.tracks.iter().position(|t| t.id == id) {
-                        let removed = self.session.tracks.remove(pos);
-                        for tr in &mut self.session.tracks {
-                            if tr.output == TrackOutputRoute::Bus(id) {
-                                tr.output = TrackOutputRoute::Master;
-                            }
-                            tr.sends.retain(|s| s.target_bus_id != id);
-                        }
-                        self.engine.sync_session(&self.session);
-                        let retired_ids: Vec<InsertId> =
-                            removed.plugin_slots().map(|i| i.id).collect();
-                        self.retire_plugins(&retired_ids);
-
-                        if self.selected_track_id == id {
-                            self.selected_track_id =
-                                self.session.tracks.first().map(|t| t.id).unwrap_or(0);
-                        }
+                    // On a selected track, the whole selection goes
+                    let ids = if self.track_sel.contains(&id) {
+                        self.track_sel.items().to_vec()
+                    } else {
+                        vec![id]
+                    };
+                    for id in ids {
+                        self.delete_track(id);
                     }
                 }
                 UiAction::InsertPlugin { track_id, plugin } => {
@@ -1217,7 +1307,7 @@ impl LightningDawApp {
                         self.session.tracks.first().map(|t| t.id).unwrap_or(0);
                     self.instantiate_all_session_plugins();
                     self.editor.clip = None;
-                    self.arrange.selected_clip = None;
+                    self.arrange.events.clear();
                     self.engine.transport_stop();
                     self.engine.transport_locate(0.0);
                     self.reset_history();
@@ -1282,7 +1372,7 @@ impl LightningDawApp {
                         self.editor.open(&clip);
                         tr.clips.push(clip);
                         self.selected_track_id = track_id;
-                        self.arrange.selected_clip = Some(clip_id);
+                        self.arrange.events.only(clip_id);
                         self.lower = Some(LowerView::Editor);
                     }
                 }
@@ -1291,41 +1381,6 @@ impl LightningDawApp {
                         let clip = clip.clone();
                         self.editor.open(&clip);
                         self.lower = Some(LowerView::Editor);
-                    }
-                }
-                UiAction::DeleteClip(id) => {
-                    self.session.take_clip(id);
-                    if self.arrange.selected_clip == Some(id) {
-                        self.arrange.selected_clip = None;
-                    }
-                    if self.editor.clip == Some(id) {
-                        self.editor.clip = None;
-                    }
-                }
-                UiAction::DuplicateClip(id) => {
-                    let new_id = self.session.alloc_clip_id();
-                    let found = self
-                        .session
-                        .find_clip(id)
-                        .map(|(t, c)| (t.id, c.clone()));
-                    if let Some((tid, mut copy)) = found {
-                        copy.id = new_id;
-                        copy.start = copy.end();
-                        copy.shared = None;
-                        if let Some(tr) = self.session.find_track_mut(tid) {
-                            tr.clips.push(copy);
-                        }
-                        self.arrange.selected_clip = Some(new_id);
-                    }
-                }
-                UiAction::DuplicateClipShared(id) => {
-                    if let Some(new_id) = self.session.duplicate_shared(id) {
-                        self.arrange.selected_clip = Some(new_id);
-                    }
-                }
-                UiAction::ToggleClipMute(id) => {
-                    if let Some(c) = self.session.find_clip_mut(id) {
-                        c.muted = !c.muted;
                     }
                 }
                 UiAction::Locate(beat) => {
@@ -1517,6 +1572,8 @@ impl eframe::App for LightningDawApp {
 
         let was_settings_open = self.show_settings;
         let mut actions = Vec::new();
+        self.modifiers = ctx.input(|i| i.modifiers);
+        self.sync_track_selection();
         self.pointer = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
         let ran_key = self.handle_keys(ctx.wants_keyboard_input(), &mut actions);
         if std::mem::take(&mut self.quit_requested) {
@@ -1629,7 +1686,7 @@ impl eframe::App for LightningDawApp {
                     )
                     .show(ctx, |ui| {
                         let mut cstate = ConsoleState {
-                            selected_track_id: self.selected_track_id,
+                            tracks: &self.track_sel,
                             meters: &meters,
                             peak_holds: &holds,
                             open_editor_ids: &open_editor_ids,
@@ -1715,7 +1772,7 @@ impl eframe::App for LightningDawApp {
                         pool: &self.engine.audio_pool,
                         playhead,
                         playing: self.engine.transport_playing(),
-                        selected_track_id: self.selected_track_id,
+                        tracks: &self.track_sel,
                         dragging_plugin: &mut self.dragging_plugin,
                         file_hover,
                         allow_drop,
@@ -1800,7 +1857,9 @@ impl eframe::App for LightningDawApp {
 
         let had_actions = !actions.is_empty();
         self.handle_actions(actions);
+        self.sync_track_selection();
         self.follow_selection_arm();
+        self.follow_selection_loop();
         self.poll_recording();
         let editor_shown = self.lower == Some(LowerView::Editor) && self.editor.clip.is_some();
         self.editor.release_previews(&self.engine, editor_shown);

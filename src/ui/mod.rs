@@ -7,6 +7,7 @@ pub mod inspector;
 pub mod keys;
 pub mod piano_roll;
 pub mod prompt;
+pub mod selection;
 pub mod settings_modal;
 pub mod top_bar;
 
@@ -49,6 +50,11 @@ pub enum EditCmd {
     Transpose(i8),
     /// Quantize halfway to the grid
     QuantizeHalf,
+    /// Arrow keys among the notes
+    Navigate(command::Dir, command::NavMode),
+    InvertSelection,
+    /// Put a dragged selection back (Esc)
+    CancelDrag,
 }
 
 /// Track color swatches (shared by the console, arrange and inspector menus).
@@ -121,7 +127,10 @@ impl Default for BrowserState {
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
+    /// Make this the current track (keeps a multi-selection it belongs to)
     SelectTrack(TrackId),
+    /// A click on a track: Ctrl adds / removes it, Shift selects a range
+    ClickTrack(TrackId),
     AddTrack(TrackKind),
     DeleteTrack(TrackId),
     ClearAllMutes,
@@ -182,11 +191,6 @@ pub enum UiAction {
         beat: f64,
     },
     OpenClipEditor(ClipId),
-    DeleteClip(ClipId),
-    DuplicateClip(ClipId),
-    /// Duplicate Shared: the copy keeps the same notes as the original
-    DuplicateClipShared(ClipId),
-    ToggleClipMute(ClipId),
     Locate(f64),
     /// Ask for a marker's new name
     RenameMarker(u32),

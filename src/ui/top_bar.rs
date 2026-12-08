@@ -125,12 +125,8 @@ pub fn draw_top_bar(
                     ("すべて選択", EditCmd::SelectAll),
                     ("選択を解除", EditCmd::DeselectAll),
                 ] {
-                    // Events have no multi-selection; notes cannot be split
-                    let works = match (edit_area, cmd) {
-                        (EditArea::Arrange, EditCmd::SelectAll) => false,
-                        (EditArea::Editor, EditCmd::Split) => false,
-                        _ => true,
-                    };
+                    // Notes cannot be split
+                    let works = !(edit_area == EditArea::Editor && cmd == EditCmd::Split);
                     let text = command::label(text, Cmd::Edit(cmd));
                     if ui.add_enabled(works, egui::Button::new(text)).clicked() {
                         actions.push(UiAction::Edit(cmd, None));
@@ -149,7 +145,7 @@ pub fn draw_top_bar(
                     )
                     .clicked()
                 {
-                    actions.push(UiAction::DeleteTrack(selected_track_id));
+                    actions.push(UiAction::Cmd(Cmd::RemoveTrack));
                     ui.close_menu();
                 }
             });

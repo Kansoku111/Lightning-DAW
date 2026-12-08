@@ -51,6 +51,11 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     };
     // SAFETY: winit passes a valid MSG pointer for the duration of the call.
     let msg = unsafe { &*(msg as *const MSG) };
+    // Scripted UI checks post mouse messages while the real cursor is elsewhere, and
+    // Windows then reports "mouse left" after every move, which would end drags.
+    if msg.message == windows_sys::Win32::UI::Controls::WM_MOUSELEAVE && scripted() {
+        return true;
+    }
     let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
     if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
         return false;
@@ -75,6 +80,15 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
         queue.push(press);
     }
     false
+}
+
+/// `LIGHTNING_DAW_UI_ONLY=script`: mouse input comes from a test script.
+#[cfg(windows)]
+fn scripted() -> bool {
+    static SCRIPTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCRIPTED.get_or_init(|| {
+        std::env::var("LIGHTNING_DAW_UI_ONLY").is_ok_and(|v| v.contains("script"))
+    })
 }
 
 /// egui windows come from winit; plugin editors (and what they open) do not.

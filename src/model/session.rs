@@ -315,6 +315,9 @@ pub struct Session {
     /// Stop returns the cursor to where playback started
     #[serde(default)]
     pub return_on_stop: bool,
+    /// Selecting events moves the loop range onto them
+    #[serde(default)]
+    pub loop_follows_selection: bool,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -343,6 +346,7 @@ impl Session {
             play_start: None,
             play_start_enabled: false,
             return_on_stop: false,
+            loop_follows_selection: false,
             file_path: None,
         }
     }
@@ -385,23 +389,6 @@ impl Session {
                 }
             }
         }
-    }
-
-    /// Duplicate Shared: puts a copy of `id` right after it, sharing its notes.
-    pub fn duplicate_shared(&mut self, id: ClipId) -> Option<ClipId> {
-        let new_id = self.alloc_clip_id();
-        let (tid, mut copy) = self.find_clip(id).map(|(t, c)| (t.id, c.clone()))?;
-        let group = copy.shared.unwrap_or(id);
-        if copy.is_midi() {
-            copy.shared = Some(group);
-            if let Some(c) = self.find_clip_mut(id) {
-                c.shared = Some(group);
-            }
-        }
-        copy.id = new_id;
-        copy.start = copy.end();
-        self.find_track_mut(tid)?.clips.push(copy);
-        Some(new_id)
     }
 
     pub fn alloc_clip_id(&mut self) -> ClipId {
@@ -883,8 +870,8 @@ mod tests {
             shared: None,
             content: ClipContent::Midi { notes: vec![note] },
         });
-        let copy = session.duplicate_shared(id).unwrap();
-        let copy2 = session.duplicate_shared(copy).unwrap();
+        let copy = session.duplicate_events(&[id], true)[0];
+        let copy2 = session.duplicate_events(&[copy], true)[0];
         assert_eq!(session.find_clip(copy2).unwrap().1.start, 8.0);
 
         // Edit the second copy: the original and the third follow

@@ -8,6 +8,7 @@ use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
 use crate::ui::command::{self, Cmd};
+use crate::ui::selection::Selection;
 use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
@@ -28,7 +29,8 @@ pub struct ArrangeState {
     pub px_per_beat: f32,
     pub scroll_beats: f64,
     pub scroll_y: f32,
-    pub selected_clip: Option<ClipId>,
+    pub events: Selection<ClipId>,
+    rubber: Option<Rubber>,
     /// Last pointer press landed in the arrangement (keyboard shortcuts go here)
     pub focused: bool,
     /// Snap to the grid (N); Shift while dragging still moves freely
@@ -45,17 +47,183 @@ pub struct ArrangeState {
     geom: Option<Geometry>,
 }
 
+/// Dragging the selected events with the mouse.
 struct ClipDrag {
-    clip: ClipId,
+    /// The event under the mouse
+    anchor: ClipId,
     mode: DragMode,
     grab_beat: f64,
-    orig_start: f64,
-    orig_len: f64,
+    items: Vec<DragItem>,
+}
+
+/// A dragged event as it was when the drag started.
+struct DragItem {
+    clip: ClipId,
+    track: TrackId,
+    start: f64,
+    len: f64,
     /// Audio: longest length the file allows from the current offset
     max_len: f64,
     /// Audio: seconds already trimmed from the file start
-    orig_offset: f64,
-    orig_notes: Vec<MidiNote>,
+    offset: f64,
+    notes: Vec<MidiNote>,
+}
+
+impl DragItem {
+    fn collect(session: &Session, ids: &[ClipId], pool: &AudioPool) -> Vec<DragItem> {
+        ids.iter()
+            .filter_map(|id| session.find_clip(*id))
+            .map(|(t, c)| {
+                let (offset, notes, max_len) = match &c.content {
+                    ClipContent::Audio { path, offset_sec } => {
+                        let max = pool.get(path).map_or(c.length, |d| {
+                            (d.duration_sec() - offset_sec).max(0.0) * session.bpm as f64 / 60.0
+                        });
+                        (*offset_sec, Vec::new(), max)
+                    }
+                    ClipContent::Midi { notes } => (0.0, notes.clone(), f64::MAX),
+                };
+                DragItem {
+                    clip: c.id,
+                    track: t.id,
+                    start: c.start,
+                    len: c.length,
+                    max_len,
+                    offset,
+                    notes,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Puts an event on another track.
+fn move_to_track(session: &mut Session, clip: ClipId, to: TrackId) {
+    if session.find_clip(clip).is_none_or(|(t, _)| t.id == to) || session.find_track(to).is_none() {
+        return;
+    }
+    if let Some((_, c)) = session.take_clip(clip) {
+        if let Some(t) = session.find_track_mut(to) {
+            t.clips.push(c);
+        }
+    }
+}
+
+impl ClipDrag {
+    fn resize_end(&self, session: &mut Session, delta: f64, min_len: f64) {
+        for i in &self.items {
+            if let Some(c) = session.find_clip_mut(i.clip) {
+                c.length = (i.len + delta).clamp(min_len.min(i.max_len), i.max_len);
+            }
+        }
+    }
+
+    /// Trims the starts; the content stays where it is.
+    fn resize_start(&self, session: &mut Session, delta: f64, min_len: f64) {
+        let beat_sec = 60.0 / session.bpm.max(1.0) as f64;
+        for i in &self.items {
+            let end = i.start + i.len;
+            // Audio cannot start before the beginning of its file
+            let earliest = if i.max_len != f64::MAX {
+                i.start - i.offset / beat_sec
+            } else {
+                0.0
+            };
+            let start = (i.start + delta)
+                .max(earliest)
+                .max(0.0)
+                .min((end - min_len).max(0.0));
+            let shift = start - i.start;
+            if let Some(c) = session.find_clip_mut(i.clip) {
+                c.start = start;
+                c.length = end - start;
+                match &mut c.content {
+                    ClipContent::Audio { offset_sec, .. } => {
+                        *offset_sec = (i.offset + shift * beat_sec).max(0.0);
+                    }
+                    ClipContent::Midi { notes } => {
+                        // Notes keep their song position
+                        for (n, o) in notes.iter_mut().zip(&i.notes) {
+                            n.start = o.start - shift;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves in time and, when every event has a track of its kind there, up or down.
+    fn move_by(
+        &self,
+        session: &mut Session,
+        delta: f64,
+        rows: &[usize],
+        over_row: Option<usize>,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let first = self.items.iter().map(|i| i.start).fold(f64::MAX, f64::min);
+        let delta = delta.max(-first);
+        for i in &self.items {
+            if let Some(c) = session.find_clip_mut(i.clip) {
+                c.start = (i.start + delta).max(0.0);
+            }
+        }
+        let row_of = |id: TrackId| rows.iter().position(|&ti| session.tracks[ti].id == id);
+        let anchor_row = self
+            .items
+            .iter()
+            .find(|i| i.clip == self.anchor)
+            .and_then(|i| row_of(i.track));
+        let (Some(from), Some(to)) = (anchor_row, over_row) else {
+            return;
+        };
+        let rows_down = to as isize - from as isize;
+        let targets: Option<Vec<(ClipId, TrackId)>> = self
+            .items
+            .iter()
+            .map(|i| {
+                let row = row_of(i.track)?;
+                let &ti = rows.get(row.checked_add_signed(rows_down)?)?;
+                let target = &session.tracks[ti];
+                (session.find_track(i.track)?.kind == target.kind).then_some((i.clip, target.id))
+            })
+            .collect();
+        let Some(targets) = targets else {
+            return;
+        };
+        for (clip, track) in targets {
+            if clip == self.anchor
+                && session.find_clip(clip).is_some_and(|(t, _)| t.id != track)
+            {
+                actions.push(UiAction::SelectTrack(track));
+            }
+            move_to_track(session, clip, track);
+        }
+    }
+
+    /// Esc: everything goes back where it was.
+    fn cancel(self, session: &mut Session) {
+        for i in self.items {
+            move_to_track(session, i.clip, i.track);
+            if let Some(c) = session.find_clip_mut(i.clip) {
+                c.start = i.start;
+                c.length = i.len;
+                match &mut c.content {
+                    ClipContent::Audio { offset_sec, .. } => *offset_sec = i.offset,
+                    ClipContent::Midi { notes } => *notes = i.notes,
+                }
+            }
+        }
+    }
+}
+
+/// Selecting by dragging over empty lane space.
+struct Rubber {
+    beat: f64,
+    /// Screen y plus the vertical scroll
+    y: f32,
+    /// What was selected before (Ctrl / Shift add to it)
+    base: Vec<ClipId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,7 +273,8 @@ impl Default for ArrangeState {
             px_per_beat: 22.0,
             scroll_beats: 0.0,
             scroll_y: 0.0,
-            selected_clip: None,
+            events: Selection::default(),
+            rubber: None,
             focused: false,
             snap: true,
             follow: true,
@@ -162,6 +331,21 @@ impl ArrangeState {
         Some(beat.max(0.0))
     }
 
+    /// Esc: undoes a running drag. Returns false when there was none.
+    pub fn cancel_drag(&mut self, session: &mut Session) -> bool {
+        if let Some(rubber) = self.rubber.take() {
+            self.events.set_all(rubber.base);
+            return true;
+        }
+        match self.drag.take() {
+            Some(drag) => {
+                drag.cancel(session);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Zoom so the song (`end` beats) fills the view (Studio One "Zoom Full").
     pub fn zoom_full(&mut self, end: f64) {
         if let Some(g) = &self.geom {
@@ -201,7 +385,7 @@ pub struct ArrangeCtx<'a> {
     pub pool: &'a AudioPool,
     pub playhead: f64,
     pub playing: bool,
-    pub selected_track_id: TrackId,
+    pub tracks: &'a Selection<TrackId>,
     pub dragging_plugin: &'a mut Option<PluginDescriptor>,
     pub file_hover: bool,
     pub allow_drop: bool,
@@ -325,7 +509,32 @@ pub fn draw_arrange(
         (ri < rows.len()).then_some(ri)
     };
 
+    // Deleted events leave the selection
+    let alive: HashSet<ClipId> = session
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id))
+        .collect();
+    st.events.retain(|id| alive.contains(id));
+    let adding = modifiers.command || modifiers.shift;
+
     // ---------- Interaction: lanes (empty space) ----------
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+    let start_rubber = |st: &mut ArrangeState| {
+        let base = if adding {
+            st.events.items().to_vec()
+        } else {
+            Vec::new()
+        };
+        st.events.set_all(base.clone());
+        // Kept in song coordinates so scrolling does not move the corner
+        let origin = press_origin.unwrap_or_default();
+        st.rubber = Some(Rubber {
+            beat: beat_at(origin.x),
+            y: origin.y + scroll_y,
+            base,
+        });
+    };
     for (ri, &ti) in rows.iter().enumerate() {
         let t = &session.tracks[ti];
         let r = Rect::from_min_size(
@@ -336,20 +545,31 @@ pub fn draw_arrange(
         if r.height() <= 0.0 {
             continue;
         }
-        let resp = ui.interact(r, Id::new(("arr_lane", t.id)), Sense::click());
+        let resp = ui.interact(r, Id::new(("arr_lane", t.id)), Sense::click_and_drag());
         let at = resp
             .interact_pointer_pos()
             .map(|p| beat_at(p.x))
             .unwrap_or(0.0);
         if resp.clicked() {
-            actions.push(UiAction::SelectTrack(t.id));
-            st.selected_clip = None;
+            actions.push(UiAction::ClickTrack(t.id));
+            if !adding {
+                st.events.clear();
+            }
         }
-        if resp.double_clicked() && t.kind == TrackKind::Instrument {
-            actions.push(UiAction::CreateMidiClip {
-                track_id: t.id,
-                beat: (at / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
-            });
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            start_rubber(st);
+            actions.push(UiAction::SelectTrack(t.id));
+        }
+        if resp.double_clicked() {
+            if modifiers.shift {
+                // Studio One: Shift + double-click selects the whole track
+                st.events.set_all(t.clips.iter().map(|c| c.id).collect());
+            } else if t.kind == TrackKind::Instrument {
+                actions.push(UiAction::CreateMidiClip {
+                    track_id: t.id,
+                    beat: (at / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
+                });
+            }
         }
         let (tid, kind) = (t.id, t.kind);
         resp.context_menu(|ui| {
@@ -375,9 +595,12 @@ pub fn draw_arrange(
         lanes.right_bottom(),
     );
     if below.height() > 1.0 {
-        let resp = ui.interact(below, Id::new("arr_below"), Sense::click());
+        let resp = ui.interact(below, Id::new("arr_below"), Sense::click_and_drag());
         if resp.clicked() {
-            st.selected_clip = None;
+            st.events.clear();
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            start_rubber(st);
         }
         resp.context_menu(|ui| {
             add_track_menu(ui, actions);
@@ -390,7 +613,6 @@ pub fn draw_arrange(
     }
 
     // ---------- Interaction: clips ----------
-    let press_origin = ui.input(|i| i.pointer.press_origin());
     let mut cursor = None;
     for (ri, &ti) in rows.iter().enumerate() {
         let t = &session.tracks[ti];
@@ -398,7 +620,7 @@ pub fn draw_arrange(
         for c in &t.clips {
             let r = clip_rect(c, y0, &x_of);
             let vis = r.intersect(lanes);
-            let dragging_this = st.drag.as_ref().map(|d| d.clip == c.id).unwrap_or(false);
+            let dragging_this = st.drag.as_ref().is_some_and(|d| d.anchor == c.id);
             if (vis.width() <= 0.0 || vis.height() <= 0.0) && !dragging_this {
                 continue;
             }
@@ -410,20 +632,13 @@ pub fn draw_arrange(
             }
             if resp.drag_started() {
                 let origin = press_origin.unwrap_or(r.center());
-                let max_len = match &c.content {
-                    ClipContent::Audio { path, offset_sec } => cx
-                        .pool
-                        .get(path)
-                        .map(|d| {
-                            (d.duration_sec() - offset_sec).max(0.0) * session.bpm as f64 / 60.0
-                        })
-                        .unwrap_or(c.length),
-                    ClipContent::Midi { .. } => f64::MAX,
-                };
-                let (orig_offset, orig_notes) = match &c.content {
-                    ClipContent::Audio { offset_sec, .. } => (*offset_sec, Vec::new()),
-                    ClipContent::Midi { notes } => (0.0, notes.clone()),
-                };
+                if !st.events.contains(&c.id) {
+                    if adding {
+                        st.events.insert(c.id);
+                    } else {
+                        st.events.only(c.id);
+                    }
+                }
                 let mode = if origin.x > r.right() - EDGE_GRAB {
                     DragMode::End
                 } else if origin.x < r.left() + EDGE_GRAB {
@@ -432,20 +647,31 @@ pub fn draw_arrange(
                     DragMode::Move
                 };
                 st.drag = Some(ClipDrag {
-                    clip: c.id,
+                    anchor: c.id,
                     mode,
                     grab_beat: beat_at(origin.x),
-                    orig_start: c.start,
-                    orig_len: c.length,
-                    max_len,
-                    orig_offset,
-                    orig_notes,
+                    items: DragItem::collect(session, st.events.items(), cx.pool),
                 });
-                st.selected_clip = Some(c.id);
                 actions.push(UiAction::SelectTrack(t.id));
             }
-            if resp.clicked() || resp.secondary_clicked() {
-                st.selected_clip = Some(c.id);
+            if resp.clicked() {
+                if modifiers.command {
+                    st.events.toggle(c.id);
+                } else if modifiers.shift {
+                    st.events.insert(c.id);
+                } else {
+                    st.events.only(c.id);
+                }
+                actions.push(if adding {
+                    UiAction::SelectTrack(t.id)
+                } else {
+                    UiAction::ClickTrack(t.id)
+                });
+            }
+            if resp.secondary_clicked() {
+                if !st.events.contains(&c.id) {
+                    st.events.only(c.id);
+                }
                 actions.push(UiAction::SelectTrack(t.id));
             }
             if resp.double_clicked() && c.is_midi() {
@@ -461,60 +687,44 @@ pub fn draw_arrange(
                     actions.push(UiAction::OpenClipEditor(cid));
                     ui.close_menu();
                 }
-                for (text, cmd) in [("切り取り", EditCmd::Cut), ("コピー", EditCmd::Copy)] {
-                    if ui.button(command::label(text, Cmd::Edit(cmd))).clicked() {
+                for (text, cmd, enabled) in [
+                    ("切り取り", EditCmd::Cut, true),
+                    ("コピー", EditCmd::Copy, true),
+                    ("複製", EditCmd::Duplicate, true),
+                    ("共有複製", EditCmd::DuplicateShared, is_midi),
+                    ("カーソル位置で分割", EditCmd::Split, can_split),
+                ] {
+                    let button = egui::Button::new(command::label(text, Cmd::Edit(cmd)));
+                    if ui.add_enabled(enabled, button).clicked() {
                         actions.push(UiAction::Edit(cmd, Some(EditArea::Arrange)));
                         ui.close_menu();
                     }
-                }
-                let dup = command::label("複製", Cmd::Edit(EditCmd::Duplicate));
-                if ui.button(dup).clicked() {
-                    actions.push(UiAction::DuplicateClip(cid));
-                    ui.close_menu();
-                }
-                let shared = command::label("共有複製", Cmd::Edit(EditCmd::DuplicateShared));
-                if is_midi && ui.button(shared).clicked() {
-                    actions.push(UiAction::DuplicateClipShared(cid));
-                    ui.close_menu();
-                }
-                let split = command::label("カーソル位置で分割", Cmd::Edit(EditCmd::Split));
-                if ui
-                    .add_enabled(can_split, egui::Button::new(split))
-                    .clicked()
-                {
-                    actions.push(UiAction::Edit(EditCmd::Split, Some(EditArea::Arrange)));
-                    ui.close_menu();
                 }
                 let mute = if muted { "ミュート解除" } else { "ミュート" };
                 if ui
                     .button(command::label(mute, Cmd::ToggleEventMute))
                     .clicked()
                 {
-                    actions.push(UiAction::ToggleClipMute(cid));
+                    actions.push(UiAction::Cmd(Cmd::ToggleEventMute));
                     ui.close_menu();
                 }
                 ui.separator();
                 let delete = command::label("削除", Cmd::Edit(EditCmd::Delete));
                 if ui.button(delete).clicked() {
-                    actions.push(UiAction::DeleteClip(cid));
+                    actions.push(UiAction::Edit(EditCmd::Delete, Some(EditArea::Arrange)));
                     ui.close_menu();
                 }
             });
         }
     }
-    if st
-        .drag
-        .as_ref()
-        .map(|d| d.mode != DragMode::Move)
-        .unwrap_or(false)
-    {
+    if st.drag.as_ref().is_some_and(|d| d.mode != DragMode::Move) {
         cursor = Some(CursorIcon::ResizeHorizontal);
     }
     if let Some(c) = cursor {
         ui.ctx().set_cursor_icon(c);
     }
 
-    // Apply the running clip drag
+    // Apply the running drag: move or trim every selected event
     let primary_down = ui.input(|i| i.pointer.primary_down());
     if let Some(d) = &st.drag {
         if !primary_down {
@@ -526,72 +736,43 @@ pub fn draw_arrange(
             } else {
                 snap_unit.min(1.0)
             };
-            let beat_sec = 60.0 / session.bpm.max(1.0) as f64;
-            if d.mode == DragMode::End {
-                let len = (snap(d.orig_start + d.orig_len + (b - d.grab_beat)) - d.orig_start)
-                    .clamp(min_len.min(d.max_len), d.max_len);
-                if let Some(c) = session.find_clip_mut(d.clip) {
-                    c.length = len;
-                }
-            } else if d.mode == DragMode::Start {
-                let end = d.orig_start + d.orig_len;
-                let earliest = if d.max_len != f64::MAX {
-                    // Audio cannot start before the beginning of its file
-                    d.orig_start - d.orig_offset / beat_sec
-                } else {
-                    0.0
-                };
-                let start = snap(d.orig_start + (b - d.grab_beat))
-                    .max(earliest)
-                    .max(0.0)
-                    .min(end - min_len);
-                let shift = start - d.orig_start;
-                if let Some(c) = session.find_clip_mut(d.clip) {
-                    c.start = start;
-                    c.length = end - start;
-                    match &mut c.content {
-                        ClipContent::Audio { offset_sec, .. } => {
-                            *offset_sec = (d.orig_offset + shift * beat_sec).max(0.0);
-                        }
-                        ClipContent::Midi { notes } => {
-                            // Notes keep their song position
-                            for (n, o) in notes.iter_mut().zip(&d.orig_notes) {
-                                n.start = o.start - shift;
-                            }
-                        }
+            if let Some(a) = d.items.iter().find(|i| i.clip == d.anchor) {
+                // The grabbed event decides how far; it is the one that snaps
+                match d.mode {
+                    DragMode::End => {
+                        let len = snap(a.start + a.len + (b - d.grab_beat)) - a.start;
+                        d.resize_end(session, len - a.len, min_len);
                     }
-                }
-            } else {
-                let start = snap(d.orig_start + (b - d.grab_beat)).max(0.0);
-                let target_row = row_at(p.y).map(|ri| rows[ri]);
-                let cur = session
-                    .tracks
-                    .iter()
-                    .position(|t| t.clips.iter().any(|c| c.id == d.clip));
-                if let Some(cur) = cur {
-                    if let Some(c) = session.tracks[cur]
-                        .clips
-                        .iter_mut()
-                        .find(|c| c.id == d.clip)
-                    {
-                        c.start = start;
+                    DragMode::Start => {
+                        let start = snap(a.start + (b - d.grab_beat));
+                        d.resize_start(session, start - a.start, min_len);
                     }
-                    // Move to another track of the same kind
-                    if let Some(to) = target_row {
-                        if to != cur && session.tracks[to].kind == session.tracks[cur].kind {
-                            if let Some(pos) = session.tracks[cur]
-                                .clips
-                                .iter()
-                                .position(|c| c.id == d.clip)
-                            {
-                                let clip = session.tracks[cur].clips.remove(pos);
-                                session.tracks[to].clips.push(clip);
-                                actions.push(UiAction::SelectTrack(session.tracks[to].id));
-                            }
-                        }
+                    DragMode::Move => {
+                        let start = snap(a.start + (b - d.grab_beat));
+                        d.move_by(session, start - a.start, &rows, row_at(p.y), actions);
                     }
                 }
             }
+        }
+    }
+
+    // Rubber band over the lanes
+    if let Some(rubber) = &st.rubber {
+        if !primary_down {
+            st.rubber = None;
+        } else if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let origin = Pos2::new(x_of(rubber.beat), rubber.y - scroll_y);
+            let band = Rect::from_two_pos(origin, p);
+            let mut picked = rubber.base.clone();
+            for (ri, &ti) in rows.iter().enumerate() {
+                for c in &session.tracks[ti].clips {
+                    if clip_rect(c, row_top(ri), &x_of).intersects(band) && !picked.contains(&c.id)
+                    {
+                        picked.push(c.id);
+                    }
+                }
+            }
+            st.events.set_all(picked);
         }
     }
 
@@ -676,7 +857,7 @@ pub fn draw_arrange(
             Pos2::new(lanes.left(), row_top(ri)),
             Vec2::new(lanes.width(), ROW_H),
         );
-        let selected = session.tracks[ti].id == cx.selected_track_id;
+        let selected = cx.tracks.contains(&session.tracks[ti].id);
         lp.rect_filled(
             r.shrink2(Vec2::new(0.0, 0.5)),
             CornerRadius::ZERO,
@@ -719,13 +900,36 @@ pub fn draw_arrange(
                 lanes,
                 c,
                 col,
-                st.selected_clip == Some(c.id),
+                st.events.contains(&c.id),
                 cx.pool,
                 session.bpm,
                 &x_of,
                 &beat_at,
             );
         }
+    }
+
+    // Keyboard focus moved off the selection (Ctrl + arrows): dashed outline
+    if let Some(focus) = st.events.focus().filter(|f| !st.events.contains(f)) {
+        for (ri, &ti) in rows.iter().enumerate() {
+            if let Some(c) = session.tracks[ti].clips.iter().find(|c| c.id == focus) {
+                dashed_outline(&lp, clip_rect(c, row_top(ri), &x_of));
+            }
+        }
+    }
+    if let (Some(rubber), Some(p)) = (&st.rubber, ui.input(|i| i.pointer.interact_pos())) {
+        let band = Rect::from_two_pos(Pos2::new(x_of(rubber.beat), rubber.y - scroll_y), p);
+        lp.rect_filled(
+            band,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(72, 160, 228, 30),
+        );
+        lp.rect_stroke(
+            band,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+            StrokeKind::Inside,
+        );
     }
 
     // Recording in progress on armed tracks
@@ -855,17 +1059,22 @@ pub fn draw_arrange(
             continue;
         }
         let track = &mut session.tracks[ti];
+        let track_selected = cx.tracks.contains(&track.id);
+        let focus_only = cx.tracks.focus() == Some(track.id) && !track_selected;
         draw_track_header(
             ui,
             r,
             heads,
             ri + 1,
             track,
-            track.id == cx.selected_track_id,
+            track_selected,
             &mut st.renaming,
             cx.open_editor_ids,
             actions,
         );
+        if focus_only {
+            dashed_outline(&ui.painter_at(heads), r.shrink(1.0));
+        }
     }
     painter.line_segment(
         [
@@ -995,7 +1204,7 @@ fn marker_lane(
         if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
             if let MarkerRef::Marker(m) = what {
                 st.selected_marker = Some(m);
-                st.selected_clip = None;
+                st.events.clear();
             }
         }
         if resp.clicked() {
@@ -1101,6 +1310,22 @@ fn play_start_flag(
         ],
         S1Colors::PLAY_GREEN,
         Stroke::NONE,
+    ));
+}
+
+pub(crate) fn dashed_outline(p: &Painter, r: Rect) {
+    let corners = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    p.extend(Shape::dashed_line(
+        &corners,
+        Stroke::new(1.0_f32, Color32::WHITE),
+        4.0,
+        3.0,
     ));
 }
 
@@ -1331,7 +1556,9 @@ fn draw_track_header(
     if resp.double_clicked() {
         *renaming = Some(tid);
         actions.push(UiAction::SelectTrack(tid));
-    } else if resp.clicked() || resp.secondary_clicked() {
+    } else if resp.clicked() {
+        actions.push(UiAction::ClickTrack(tid));
+    } else if resp.secondary_clicked() {
         actions.push(UiAction::SelectTrack(tid));
     }
     resp.context_menu(|ui| {

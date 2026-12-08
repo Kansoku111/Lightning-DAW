@@ -3,6 +3,7 @@ use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
     AudioInputRoute, InsertId, Session, Track, TrackId, TrackKind, TrackOutputRoute,
 };
+use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_insert_slot, s1_pan_bar,
     s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
@@ -33,7 +34,7 @@ const INSTRUMENTS_W: f32 = 150.0;
 const BOTTOM_FIXED: f32 = 156.0;
 
 pub struct ConsoleState<'a> {
-    pub selected_track_id: TrackId,
+    pub tracks: &'a Selection<TrackId>,
     pub meters: &'a HashMap<TrackId, MeterLevels>,
     pub peak_holds: &'a HashMap<TrackId, (f32, f32)>,
     pub open_editor_ids: &'a HashSet<InsertId>,
@@ -81,7 +82,7 @@ pub fn draw_console(
             actions,
         );
         if *state.show_channel_list {
-            draw_channel_list(ui, h, session, state.selected_track_id, actions);
+            draw_channel_list(ui, h, session, state.tracks, actions);
         }
         if *state.show_instruments {
             draw_instrument_panel(
@@ -102,7 +103,7 @@ pub fn draw_console(
             strip_h: h,
             narrow: *state.narrow_mode,
         };
-        let selected_id = state.selected_track_id;
+        let selected_tracks = state.tracks;
         let meters = state.meters;
         let holds = state.peak_holds;
 
@@ -124,7 +125,7 @@ pub fn draw_console(
                                     ui,
                                     track,
                                     &format!("{}", idx + 1),
-                                    track.id == selected_id,
+                                    selected_tracks.contains(&track.id),
                                     lv,
                                     hold,
                                     &cx,
@@ -146,7 +147,7 @@ pub fn draw_console(
             ui,
             &mut session.master,
             "",
-            selected_id == 0,
+            selected_tracks.contains(&0),
             lv,
             hold,
             &cx,
@@ -257,7 +258,7 @@ fn draw_channel_list(
     ui: &mut Ui,
     h: f32,
     session: &Session,
-    selected: TrackId,
+    selected: &Selection<TrackId>,
     actions: &mut Vec<UiAction>,
 ) {
     let (mut panel, _) = side_panel(ui, h, LIST_W, "console_channel_list");
@@ -279,13 +280,13 @@ fn draw_channel_list(
                     Sense::click(),
                 );
                 if resp.clicked() {
-                    actions.push(UiAction::SelectTrack(t.id));
+                    actions.push(UiAction::ClickTrack(t.id));
                 }
                 if !ui.is_rect_visible(r) {
                     continue;
                 }
                 let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-                if t.id == selected {
+                if selected.contains(&t.id) {
                     p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_STRIP_SELECTED);
                 } else if resp.hovered() {
                     p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
@@ -436,7 +437,7 @@ fn draw_channel_strip(
     // The strip background is allocated first, so every control drawn on top of it wins the click.
     let (rect, bg_resp) = ui.allocate_exact_size(Vec2::new(strip_w, cx.strip_h), Sense::click());
     if bg_resp.clicked() {
-        actions.push(UiAction::SelectTrack(track_id));
+        actions.push(UiAction::ClickTrack(track_id));
     }
     let drop_hover = cx.allow_drop && dragging_plugin.is_some() && pointer_in(ui, rect);
     if let Some(plugin) = take_drop(ui, rect, dragging_plugin, cx.allow_drop) {
@@ -880,7 +881,7 @@ fn draw_nameplate(
         *renaming_track = Some(track_id);
         actions.push(UiAction::SelectTrack(track_id));
     } else if resp.clicked() {
-        actions.push(UiAction::SelectTrack(track_id));
+        actions.push(UiAction::ClickTrack(track_id));
     }
 
     if !is_master {
