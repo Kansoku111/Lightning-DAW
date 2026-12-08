@@ -18,6 +18,8 @@ pub const TRACK_HEAD_W: f32 = 200.0;
 const RULER_H: f32 = 26.0;
 const LOOP_BAND_H: f32 = 9.0;
 const ROW_H: f32 = 48.0;
+/// Marker lane under the ruler, shown while the song has markers
+const MARKER_H: f32 = 15.0;
 const SCROLLBAR_H: f32 = 10.0;
 const CLIP_HEAD_H: f32 = 13.0;
 const EDGE_GRAB: f32 = 6.0;
@@ -33,6 +35,9 @@ pub struct ArrangeState {
     pub snap: bool,
     /// Keep the playhead in view while playing (Autoscroll, F)
     pub follow: bool,
+    /// Marker picked with the mouse (Del removes it)
+    pub selected_marker: Option<u32>,
+    marker_drag: Option<MarkerRef>,
     renaming: Option<TrackId>,
     drag: Option<ClipDrag>,
     loop_drag: Option<LoopDrag>,
@@ -62,6 +67,15 @@ enum DragMode {
     End,
 }
 
+/// A flag in the marker lane or the ruler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerRef {
+    Marker(u32),
+    SongStart,
+    SongEnd,
+    PlayStart,
+}
+
 #[derive(Clone, Copy)]
 enum LoopDrag {
     Start,
@@ -70,6 +84,8 @@ enum LoopDrag {
 }
 
 struct Geometry {
+    /// Top of the ruler
+    top: f32,
     lanes: Rect,
     heads_left: f32,
     rows: Vec<(TrackId, TrackKind, f32, f32)>,
@@ -93,6 +109,8 @@ impl Default for ArrangeState {
             focused: false,
             snap: true,
             follow: true,
+            selected_marker: None,
+            marker_drag: None,
             renaming: None,
             drag: None,
             loop_drag: None,
@@ -110,6 +128,38 @@ impl ArrangeState {
         } else {
             BEATS_PER_BAR
         }
+    }
+
+    /// Beats shown from left to right.
+    pub fn view_beats(&self) -> f64 {
+        self.geom
+            .as_ref()
+            .map_or(0.0, |g| (g.lanes.width() / self.px_per_beat) as f64)
+    }
+
+    /// Scrolls so `beat` can be seen.
+    pub fn reveal(&mut self, beat: f64) {
+        let view = self.view_beats();
+        if beat < self.scroll_beats || beat > self.scroll_beats + view * 0.95 {
+            self.scroll_beats = (beat - view * 0.05).max(0.0);
+        }
+    }
+
+    /// The song position under `pos` (snapped like events), if it is over the timeline.
+    pub fn beat_at_pointer(&self, pos: Pos2) -> Option<f64> {
+        let g = self.geom.as_ref()?;
+        let timeline = Rect::from_min_max(Pos2::new(g.lanes.left(), g.top), g.lanes.max);
+        if !timeline.contains(pos) {
+            return None;
+        }
+        let beat = self.scroll_beats + ((pos.x - g.lanes.left()) / self.px_per_beat) as f64;
+        let unit = self.snap_unit();
+        let beat = if self.snap {
+            (beat / unit).round() * unit
+        } else {
+            beat
+        };
+        Some(beat.max(0.0))
     }
 
     /// Zoom so the song (`end` beats) fills the view (Studio One "Zoom Full").
@@ -183,10 +233,21 @@ pub fn draw_arrange(
     });
     if pressed {
         st.focused = press_pos.map(|p| full.contains(p)).unwrap_or(false);
+        if st.focused {
+            st.selected_marker = None;
+        }
     }
 
+    let marker_h = if session.markers.is_empty()
+        && session.song_start.is_none()
+        && session.song_end.is_none()
+    {
+        0.0
+    } else {
+        MARKER_H
+    };
     let heads = Rect::from_min_max(
-        Pos2::new(full.left(), full.top() + RULER_H),
+        Pos2::new(full.left(), full.top() + RULER_H + marker_h),
         Pos2::new(full.left() + TRACK_HEAD_W, full.bottom()),
     );
     let ruler = Rect::from_min_max(
@@ -194,10 +255,10 @@ pub fn draw_arrange(
         Pos2::new(full.right(), full.top() + RULER_H),
     );
     let lanes = Rect::from_min_max(
-        Pos2::new(ruler.left(), ruler.bottom()),
+        Pos2::new(ruler.left(), ruler.bottom() + marker_h),
         Pos2::new(full.right(), full.bottom() - SCROLLBAR_H),
     );
-    let corner = Rect::from_min_max(full.min, Pos2::new(heads.right(), ruler.bottom()));
+    let corner = Rect::from_min_max(full.min, Pos2::new(heads.right(), heads.top()));
     let sbar = Rect::from_min_max(Pos2::new(lanes.left(), lanes.bottom()), full.right_bottom());
 
     let rows: Vec<usize> = session
@@ -254,12 +315,13 @@ pub fn draw_arrange(
             (b / snap_unit).round() * snap_unit
         }
     };
-    let row_top = |ri: usize| lanes.top() - st.scroll_y + ri as f32 * ROW_H;
+    let scroll_y = st.scroll_y;
+    let row_top = |ri: usize| lanes.top() - scroll_y + ri as f32 * ROW_H;
     let row_at = |y: f32| -> Option<usize> {
         if y < lanes.top() {
             return None;
         }
-        let ri = ((y - lanes.top() + st.scroll_y) / ROW_H).floor() as usize;
+        let ri = ((y - lanes.top() + scroll_y) / ROW_H).floor() as usize;
         (ri < rows.len()).then_some(ri)
     };
 
@@ -753,6 +815,17 @@ pub fn draw_arrange(
         Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
     );
 
+    if marker_h > 0.0 {
+        let lane = Rect::from_min_max(
+            Pos2::new(ruler.left(), ruler.bottom()),
+            Pos2::new(ruler.right(), lanes.top()),
+        );
+        marker_lane(ui, session, st, lane, &x_of, &beat_at, &snap, actions);
+    }
+    if session.play_start_enabled {
+        play_start_flag(ui, session, st, ruler, &x_of, &beat_at, &snap);
+    }
+
     // Playhead
     let px = x_of(cx.playhead);
     if px >= lanes.left() && px <= lanes.right() {
@@ -859,6 +932,7 @@ pub fn draw_arrange(
     );
 
     st.geom = Some(Geometry {
+        top: full.top(),
         lanes,
         heads_left: heads.left(),
         rows: rows
@@ -872,6 +946,162 @@ pub fn draw_arrange(
         scroll_beats: scroll,
         px_per_beat: ppb,
     });
+}
+
+/// Markers and the song start / end under the ruler: click to go there, drag to
+/// move, double-click to rename.
+#[allow(clippy::too_many_arguments)]
+fn marker_lane(
+    ui: &mut Ui,
+    session: &mut Session,
+    st: &mut ArrangeState,
+    lane: Rect,
+    x_of: &impl Fn(f64) -> f32,
+    beat_at: &impl Fn(f32) -> f64,
+    snap: &impl Fn(f64) -> f64,
+    actions: &mut Vec<UiAction>,
+) {
+    let p = ui.painter_at(lane);
+    p.rect_filled(lane, CornerRadius::ZERO, S1Colors::BG_LCD);
+    let mut flags: Vec<(MarkerRef, f64, String)> = session
+        .markers
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (MarkerRef::Marker(m.id), m.beat, session.marker_label(i)))
+        .collect();
+    flags.extend(session.song_start.map(|b| (MarkerRef::SongStart, b, "Start".into())));
+    flags.extend(session.song_end.map(|b| (MarkerRef::SongEnd, b, "End".into())));
+    flags.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    for (what, beat, label) in flags {
+        let x = x_of(beat);
+        let text = p.layout_no_wrap(label, FontId::proportional(10.0), Color32::BLACK);
+        let r = Rect::from_min_size(
+            Pos2::new(x, lane.top() + 1.0),
+            Vec2::new(text.size().x + 8.0, lane.height() - 2.0),
+        );
+        let visible = r.intersect(lane);
+        let dragging = st.marker_drag == Some(what);
+        if visible.width() <= 0.0 && !dragging {
+            continue;
+        }
+        let id = match what {
+            MarkerRef::Marker(m) => Id::new(("marker", m)),
+            MarkerRef::SongStart => Id::new("song_start"),
+            _ => Id::new("song_end"),
+        };
+        let resp = ui.interact(visible, id, Sense::click_and_drag());
+        if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+            if let MarkerRef::Marker(m) = what {
+                st.selected_marker = Some(m);
+                st.selected_clip = None;
+            }
+        }
+        if resp.clicked() {
+            actions.push(UiAction::Locate(beat));
+        }
+        if resp.drag_started() {
+            st.marker_drag = Some(what);
+        }
+        if let (true, Some(pos)) = (resp.dragged(), pointer) {
+            move_marker(session, what, snap(beat_at(pos.x)).max(0.0));
+        }
+        if resp.drag_stopped() {
+            st.marker_drag = None;
+            session.sort_markers();
+        }
+        if let MarkerRef::Marker(m) = what {
+            if resp.double_clicked() {
+                actions.push(UiAction::RenameMarker(m));
+            }
+        }
+        resp.context_menu(|ui| {
+            if let MarkerRef::Marker(m) = what {
+                if ui.button("名前を変更").clicked() {
+                    actions.push(UiAction::RenameMarker(m));
+                    ui.close_menu();
+                }
+            }
+            if ui.button("削除").clicked() {
+                match what {
+                    MarkerRef::Marker(m) => session.markers.retain(|x| x.id != m),
+                    MarkerRef::SongStart => session.song_start = None,
+                    _ => session.song_end = None,
+                }
+                ui.close_menu();
+            }
+        });
+
+        let selected = matches!(what, MarkerRef::Marker(m) if st.selected_marker == Some(m));
+        let fill = match what {
+            MarkerRef::Marker(_) if selected => Color32::WHITE,
+            MarkerRef::Marker(_) => S1Colors::TEXT_SECONDARY,
+            _ => S1Colors::SOLO_YELLOW,
+        };
+        p.rect_filled(r, CornerRadius::same(2), fill);
+        p.galley(
+            Pos2::new(r.left() + 4.0, r.center().y - text.size().y / 2.0),
+            text,
+            Color32::BLACK,
+        );
+    }
+}
+
+fn move_marker(session: &mut Session, what: MarkerRef, beat: f64) {
+    match what {
+        MarkerRef::Marker(id) => {
+            if let Some(m) = session.markers.iter_mut().find(|m| m.id == id) {
+                m.beat = beat;
+            }
+        }
+        MarkerRef::SongStart => session.song_start = Some(beat),
+        MarkerRef::SongEnd => session.song_end = Some(beat),
+        MarkerRef::PlayStart => session.play_start = Some(beat),
+    }
+}
+
+/// The play start marker: a green triangle on the ruler that can be dragged.
+fn play_start_flag(
+    ui: &mut Ui,
+    session: &mut Session,
+    st: &mut ArrangeState,
+    ruler: Rect,
+    x_of: &impl Fn(f64) -> f32,
+    beat_at: &impl Fn(f32) -> f64,
+    snap: &impl Fn(f64) -> f64,
+) {
+    let Some(beat) = session.play_start else {
+        return;
+    };
+    let x = x_of(beat);
+    let r = Rect::from_min_max(
+        Pos2::new(x, ruler.top() + LOOP_BAND_H),
+        Pos2::new(x + 10.0, ruler.bottom()),
+    );
+    let visible = r.intersect(ruler);
+    if visible.width() <= 0.0 && st.marker_drag != Some(MarkerRef::PlayStart) {
+        return;
+    }
+    let resp = ui.interact(visible, Id::new("play_start"), Sense::drag());
+    if resp.drag_started() {
+        st.marker_drag = Some(MarkerRef::PlayStart);
+    }
+    if let (true, Some(pos)) = (resp.dragged(), ui.input(|i| i.pointer.interact_pos())) {
+        move_marker(session, MarkerRef::PlayStart, snap(beat_at(pos.x)).max(0.0));
+    }
+    if resp.drag_stopped() {
+        st.marker_drag = None;
+    }
+    ui.painter_at(ruler).add(Shape::convex_polygon(
+        vec![
+            Pos2::new(x, r.top() + 2.0),
+            Pos2::new(x + 9.0, r.center().y + 1.0),
+            Pos2::new(x, r.bottom()),
+        ],
+        S1Colors::PLAY_GREEN,
+        Stroke::NONE,
+    ));
 }
 
 fn clip_rect(c: &Clip, row_y: f32, x_of: &impl Fn(f64) -> f32) -> Rect {

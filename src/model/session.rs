@@ -1,3 +1,4 @@
+use crate::model::markers::Marker;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -296,6 +297,24 @@ pub struct Session {
     pub loop_start: f64,
     #[serde(default = "default_loop_end")]
     pub loop_end: f64,
+    /// Kept in song order
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    #[serde(default)]
+    pub next_marker_id: u32,
+    /// Song start / end markers
+    #[serde(default)]
+    pub song_start: Option<f64>,
+    #[serde(default)]
+    pub song_end: Option<f64>,
+    /// Play start marker: playback starts there while it is enabled
+    #[serde(default)]
+    pub play_start: Option<f64>,
+    #[serde(default)]
+    pub play_start_enabled: bool,
+    /// Stop returns the cursor to where playback started
+    #[serde(default)]
+    pub return_on_stop: bool,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -317,6 +336,13 @@ impl Session {
             loop_enabled: false,
             loop_start: 0.0,
             loop_end: default_loop_end(),
+            markers: Vec::new(),
+            next_marker_id: 0,
+            song_start: None,
+            song_end: None,
+            play_start: None,
+            play_start_enabled: false,
+            return_on_stop: false,
             file_path: None,
         }
     }

@@ -27,8 +27,8 @@ pub struct EditorState {
     /// Snap notes to the grid (N); Shift while dragging still moves freely
     pub snap: bool,
     pub focused: bool,
-    /// Width of the note area last frame (zoom to fit)
-    view_w: f32,
+    /// Ruler and note area last frame (zoom to fit, pointer position)
+    view: Option<Rect>,
     selected: HashSet<usize>,
     drag: Option<NoteDrag>,
     rubber: Option<Pos2>,
@@ -59,7 +59,7 @@ impl Default for EditorState {
             grid: 0.25,
             snap: true,
             focused: false,
-            view_w: 0.0,
+            view: None,
             selected: HashSet::new(),
             drag: None,
             rubber: None,
@@ -92,10 +92,27 @@ impl EditorState {
 
     /// Zoom so the part (`start`, `length` in beats) fills the view.
     pub fn zoom_full(&mut self, start: f64, length: f64) {
-        if self.view_w > 0.0 {
-            self.px_per_beat = (self.view_w / length.max(1.0) as f32).clamp(8.0, 600.0);
+        if let Some(view) = self.view {
+            self.px_per_beat = (view.width() / length.max(1.0) as f32).clamp(8.0, 600.0);
             self.scroll_beats = start;
         }
+    }
+
+    /// Beats the editor shows from left to right.
+    pub fn view_beats(&self) -> f64 {
+        self.view.map_or(0.0, |v| (v.width() / self.px_per_beat) as f64)
+    }
+
+    /// The song position under `pos` (snapped like the editor), if it is over the notes.
+    pub fn beat_at_pointer(&self, pos: Pos2) -> Option<f64> {
+        let view = self.view.filter(|v| self.clip.is_some() && v.contains(pos))?;
+        let beat = self.scroll_beats + ((pos.x - view.left()) / self.px_per_beat) as f64;
+        let beat = if self.snap {
+            (beat / self.grid).round() * self.grid
+        } else {
+            beat
+        };
+        Some(beat.max(0.0))
     }
 
     pub fn open(&mut self, clip: &Clip) {
@@ -298,7 +315,7 @@ pub fn draw_piano_roll(
     let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / ROW_H).floor() as i32 };
     let grid_len = st.grid;
     let free = modifiers.shift || !st.snap;
-    st.view_w = grid.width();
+    st.view = Some(Rect::from_min_max(ruler.min, grid.max));
     let note_rect = |n: &MidiNote| {
         let x0 = x_of(clip_start + n.start);
         Rect::from_min_max(

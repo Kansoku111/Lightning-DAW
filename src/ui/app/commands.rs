@@ -2,11 +2,13 @@
 //! (the area used last).
 
 use super::LightningDawApp;
+use crate::model::markers::parse_position;
 use crate::model::session::{TrackId, TrackKind, BEATS_PER_BAR};
 use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
+use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::top_bar::toggle_lower;
-use crate::ui::{BrowserTab, EditArea, EditCmd, LowerView, UiAction};
+use crate::ui::{format_bbt, BrowserTab, EditArea, EditCmd, LowerView, UiAction};
 
 impl LightningDawApp {
     /// Runs the commands of the keys pressed since the last frame.
@@ -106,9 +108,9 @@ impl LightningDawApp {
             Cmd::Autoscroll => self.arrange.follow = !self.arrange.follow,
 
             // ---- Transport ----
-            Cmd::TogglePlay => self.engine.transport_toggle(),
-            Cmd::Play => self.engine.transport_play(),
-            Cmd::Stop => self.engine.transport_stop(),
+            Cmd::TogglePlay => self.toggle_play(),
+            Cmd::Play => self.play(),
+            Cmd::Stop => self.stop(),
             Cmd::Record => actions.push(UiAction::ToggleRecord),
             Cmd::Rewind | Cmd::RewindBar => {
                 self.engine.transport_locate((pos - BEATS_PER_BAR).max(0.0))
@@ -150,6 +152,69 @@ impl LightningDawApp {
                     self.session.loop_enabled = true;
                 }
             }
+
+            Cmd::ReturnOnStop => {
+                self.session.return_on_stop = !self.session.return_on_stop;
+                self.report_toggle("停止で再生開始位置に戻る", self.session.return_on_stop);
+            }
+            Cmd::SetPlayStart => {
+                self.session.play_start = Some(pos);
+                self.session.play_start_enabled = true;
+            }
+            Cmd::PlayStartMarker => {
+                let on = !self.session.play_start_enabled;
+                self.session.play_start_enabled = on;
+                if on && self.session.play_start.is_none() {
+                    self.session.play_start = Some(pos);
+                }
+                self.report_toggle("再生開始マーカー", on);
+            }
+            Cmd::GotoTime => {
+                self.prompt = Some(Prompt::new(PromptKind::GotoTime, format_bbt(pos)));
+            }
+            Cmd::LocateMouse => {
+                if let Some(beat) = self.pointer.and_then(|p| self.beat_at_pointer(p)) {
+                    self.engine.transport_locate(beat);
+                }
+            }
+            Cmd::PreviousHotspot => {
+                let to = self.session.previous_hotspot(pos, &[self.selected_track_id]);
+                self.locate_found(to);
+            }
+            Cmd::NextEvent => {
+                let to = self.session.next_event_start(pos, &[self.selected_track_id]);
+                self.locate_found(to);
+            }
+            Cmd::PreviousEvent => {
+                let to = self.session.previous_event_start(pos, &[self.selected_track_id]);
+                self.locate_found(to);
+            }
+
+            // ---- Markers ----
+            Cmd::InsertMarker => {
+                self.session.add_marker(pos, "");
+            }
+            Cmd::InsertNamedMarker => {
+                self.prompt = Some(Prompt::new(PromptKind::NewMarker(pos), ""));
+            }
+            Cmd::StartEndToSelection => {
+                if let Some((start, end)) = selected_range {
+                    self.session.song_start = Some(start);
+                    self.session.song_end = Some(end);
+                }
+            }
+            Cmd::NextMarker => {
+                let to = self.session.next_marker(pos);
+                self.locate_found(to);
+            }
+            Cmd::PreviousMarker => {
+                let to = self.session.previous_marker(pos);
+                self.locate_found(to);
+            }
+            Cmd::RecallMarker => {
+                self.prompt = Some(Prompt::new(PromptKind::RecallMarker, ""));
+            }
+            Cmd::Marker(n) => self.recall_marker(n as usize),
 
             // ---- Tracks and events ----
             Cmd::Mute | Cmd::Solo | Cmd::Monitor => {
@@ -211,6 +276,116 @@ impl LightningDawApp {
         }
     }
 
+    /// Starts playback, from the play start marker while that is enabled.
+    pub(super) fn play(&mut self) {
+        if !self.engine.transport_playing() {
+            self.play_origin = self.engine.transport_position();
+            if self.session.play_start_enabled {
+                if let Some(start) = self.session.play_start {
+                    self.engine.transport_locate(start);
+                    self.play_origin = start;
+                }
+            }
+        }
+        self.engine.transport_play();
+    }
+
+    /// Stop; stopping while stopped goes back to the beginning.
+    pub(super) fn stop(&mut self) {
+        let was_playing = self.engine.transport_playing();
+        self.engine.transport_stop();
+        if was_playing && self.session.return_on_stop {
+            self.engine.transport_locate(self.play_origin);
+        }
+    }
+
+    pub(super) fn toggle_play(&mut self) {
+        if self.engine.transport_playing() {
+            self.stop();
+        } else {
+            self.play();
+        }
+    }
+
+    /// Moves the cursor and scrolls the arrangement to it.
+    pub(super) fn locate(&mut self, beat: f64) {
+        self.engine.transport_locate(beat);
+        self.arrange.reveal(beat);
+    }
+
+    fn locate_found(&mut self, beat: Option<f64>) {
+        if let Some(beat) = beat {
+            self.locate(beat);
+        }
+    }
+
+    /// `number`: counted from 1.
+    fn recall_marker(&mut self, number: usize) {
+        let marker = number.checked_sub(1).and_then(|i| self.session.markers.get(i));
+        let beat = marker.map(|m| m.beat);
+        self.locate_found(beat);
+    }
+
+    /// The song position under the mouse, in the arrangement or the editor.
+    fn beat_at_pointer(&self, pos: egui::Pos2) -> Option<f64> {
+        let editor = (self.lower == Some(LowerView::Editor))
+            .then(|| self.editor.beat_at_pointer(pos))
+            .flatten();
+        editor.or_else(|| self.arrange.beat_at_pointer(pos))
+    }
+
+    pub(super) fn answer_prompt(&mut self, kind: PromptKind, text: &str) {
+        match kind {
+            PromptKind::NewMarker(beat) => {
+                self.session.add_marker(beat, text.trim());
+            }
+            PromptKind::RenameMarker(id) => {
+                if let Some(m) = self.session.markers.iter_mut().find(|m| m.id == id) {
+                    m.name = text.trim().to_string();
+                }
+            }
+            PromptKind::RecallMarker => {
+                if let Ok(n) = text.trim().parse() {
+                    self.recall_marker(n);
+                }
+            }
+            PromptKind::GotoTime => match parse_position(text, self.session.bpm) {
+                Some(beat) => self.locate(beat),
+                None => self.status_message = format!("位置が読めません: {}", text.trim()),
+            },
+        }
+    }
+
+    fn report_toggle(&mut self, what: &str, on: bool) {
+        self.status_message = format!("{}: {}", what, if on { "オン" } else { "オフ" });
+    }
+
+    /// Home / End / Page Up / Page Down: the song cursor.
+    fn move_cursor(&mut self, dir: Dir, in_editor: bool) {
+        let pos = self.engine.transport_position();
+        let page = if in_editor {
+            self.editor.view_beats()
+        } else {
+            self.arrange.view_beats()
+        };
+        match dir {
+            Dir::Home => self.locate(self.session.start_position()),
+            Dir::End => self.locate(self.session.end_position()),
+            Dir::PageUp | Dir::PageDown => {
+                let delta = if dir == Dir::PageUp { -page } else { page };
+                let to = (pos + delta).max(0.0);
+                self.engine.transport_locate(to);
+                let scroll = if in_editor {
+                    &mut self.editor.scroll_beats
+                } else {
+                    &mut self.arrange.scroll_beats
+                };
+                *scroll = (*scroll + to - pos).max(0.0);
+            }
+            _ => {}
+        }
+    }
+
     fn show_browser_tab(&mut self, tab: BrowserTab) {
         self.show_browser = true;
         self.browser.tab = tab;
@@ -219,6 +394,9 @@ impl LightningDawApp {
     /// Arrow keys: notes in the editor, channels / tracks elsewhere.
     fn navigate(&mut self, dir: Dir, mode: NavMode, in_editor: bool) {
         match (dir, mode) {
+            (Dir::Home | Dir::End | Dir::PageUp | Dir::PageDown, NavMode::Move) => {
+                self.move_cursor(dir, in_editor)
+            }
             (Dir::Up | Dir::Down, _) if in_editor => {
                 // A semitone; Shift: an octave
                 let step = if mode == NavMode::Extend { 12 } else { 1 };

@@ -6,6 +6,7 @@ pub mod console;
 pub mod inspector;
 pub mod keys;
 pub mod piano_roll;
+pub mod prompt;
 pub mod settings_modal;
 pub mod top_bar;
 
@@ -187,6 +188,8 @@ pub enum UiAction {
     DuplicateClipShared(ClipId),
     ToggleClipMute(ClipId),
     Locate(f64),
+    /// Ask for a marker's new name
+    RenameMarker(u32),
     Undo,
     Redo,
     /// None = the area that was used last

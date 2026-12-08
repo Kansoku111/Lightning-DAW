@@ -7,6 +7,7 @@ use crate::model::session::{
 };
 use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::{draw_piano_roll, EditorState};
+use crate::ui::prompt::{draw_prompt, Prompt, PromptKind};
 use crate::audio::recorder::Recorder;
 use crate::ui::{EditArea, EditCmd, LowerView};
 use std::path::PathBuf;
@@ -67,6 +68,11 @@ pub struct LightningDawApp {
     last_area: EditArea,
     clip_clipboard: Option<Clip>,
     quit_requested: bool,
+    /// Mouse position in the window, for commands that act where the pointer is
+    pointer: Option<egui::Pos2>,
+    /// Where playback started (Return to Start on Stop)
+    play_origin: f64,
+    prompt: Option<Prompt>,
     recorder: Option<Recorder>,
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
@@ -140,6 +146,9 @@ impl LightningDawApp {
             last_area: EditArea::Arrange,
             clip_clipboard: None,
             quit_requested: false,
+            pointer: None,
+            play_origin: 0.0,
+            prompt: None,
             recorder: None,
             dragging_plugin: None,
             new_scan_path_input: String::new(),
@@ -780,6 +789,12 @@ impl LightningDawApp {
             }
             return;
         }
+        if cmd == EditCmd::Delete {
+            if let Some(id) = self.arrange.selected_marker.take() {
+                self.session.markers.retain(|m| m.id != id);
+                return;
+            }
+        }
         let selected = self.arrange.selected_clip;
         match cmd {
             EditCmd::Copy | EditCmd::Cut => {
@@ -920,7 +935,8 @@ impl LightningDawApp {
             return;
         }
         let _ = self.engine.drain_recorded();
-        self.recorder = Some(Recorder::new(self.engine.transport_position()));
+        self.play_origin = self.engine.transport_position();
+        self.recorder = Some(Recorder::new(self.play_origin));
         self.engine.set_recording(true);
         self.engine.transport_play();
     }
@@ -1315,6 +1331,11 @@ impl LightningDawApp {
                 UiAction::Locate(beat) => {
                     self.engine.transport_locate(beat);
                 }
+                UiAction::RenameMarker(id) => {
+                    if let Some(m) = self.session.markers.iter().find(|m| m.id == id) {
+                        self.prompt = Some(Prompt::new(PromptKind::RenameMarker(id), m.name.clone()));
+                    }
+                }
                 UiAction::Undo => self.undo(),
                 UiAction::Redo => self.redo(),
                 UiAction::Edit(cmd, area) => {
@@ -1496,6 +1517,7 @@ impl eframe::App for LightningDawApp {
 
         let was_settings_open = self.show_settings;
         let mut actions = Vec::new();
+        self.pointer = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
         let ran_key = self.handle_keys(ctx.wants_keyboard_input(), &mut actions);
         if std::mem::take(&mut self.quit_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1740,6 +1762,10 @@ impl eframe::App for LightningDawApp {
             &mut self.new_scan_path_input,
             &mut actions,
         );
+
+        if let Some((kind, text)) = draw_prompt(ctx, &mut self.prompt) {
+            self.answer_prompt(kind, &text);
+        }
 
         // Floating drag-and-drop ghost pill
         if let Some(ref dragged) = self.dragging_plugin {

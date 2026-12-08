@@ -3,7 +3,7 @@ use crate::model::session::{Session, TrackId};
 use crate::theme::{
     flat_widgets, s1_icon_button, s1_tab_button, S1Colors, S1Icon,
 };
-use crate::ui::command::{self, Cmd};
+use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, UiAction};
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -11,6 +11,7 @@ use egui::{
 };
 
 const BAR_H: f32 = 24.0;
+const TO_START: Cmd = Cmd::Nav(Dir::Home, NavMode::Move);
 
 fn check(on: bool, label: &str) -> String {
     format!("{} {}", if on { "✔" } else { "   " }, label)
@@ -344,10 +345,10 @@ pub fn draw_bottom_transport(
         ui.spacing_mut().item_spacing.x = 2.0;
         let playing = engine.transport_playing();
         if s1_icon_button(ui, S1Icon::ToStart, false, S1Colors::ACCENT_BLUE, b)
-            .on_hover_text("Home")
+            .on_hover_text(command::key_of(TO_START))
             .clicked()
         {
-            actions.push(UiAction::Cmd(Cmd::ReturnToZero));
+            actions.push(UiAction::Cmd(TO_START));
         }
         if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT_BLUE, b).clicked() {
             actions.push(UiAction::Cmd(Cmd::Stop));

@@ -630,15 +630,6 @@ impl AudioEngine {
         }
     }
 
-    pub fn transport_toggle(&self) {
-        if self.transport_playing() {
-            self.stop_recording();
-            self.transport.playing.store(false, Ordering::Release);
-        } else {
-            self.transport_play();
-        }
-    }
-
     pub fn transport_recording(&self) -> bool {
         matches!(
             self.transport.rec_state.load(Ordering::Acquire),
