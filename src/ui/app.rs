@@ -87,20 +87,12 @@ impl LightningDawApp {
 
         let plugin_cache = PluginCache::load_from_disk();
 
-        let mut session = Session::new_song();
+        let session = Session::new_song();
         let mut engine = AudioEngine::new(&session);
         let devices = AudioEngine::list_devices();
         let midi_ports = MidiManager::list_input_ports();
         let mut midi = MidiManager::new();
-
-        if let Some(first_midi) = midi_ports.first() {
-            if midi
-                .connect(Some(first_midi), engine.midi_tx.clone())
-                .is_ok()
-            {
-                session.audio_config.midi_input_port = Some(first_midi.clone());
-            }
-        }
+        midi.connect(session.audio_config.midi_input_port.as_deref(), &engine.midi_tx);
 
         // UI-only mode for layout work: no audio device, no plugin loading, no auto scan.
         let ui_only = std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_some();
@@ -1310,9 +1302,9 @@ impl LightningDawApp {
                     let prev_sr = self.engine.actual_sample_rate;
                     self.devices = AudioEngine::list_devices();
                     self.midi_ports = MidiManager::list_input_ports();
-                    let midi_res = self.midi.connect(
+                    let midi_errors = self.midi.connect(
                         self.session.audio_config.midi_input_port.as_deref(),
-                        self.engine.midi_tx.clone(),
+                        &self.engine.midi_tx,
                     );
                     match self.engine.start(&self.session.audio_config) {
                         Ok(()) => {
@@ -1328,11 +1320,13 @@ impl LightningDawApp {
                                     }
                                 }
                             }
-                            let midi_info = match midi_res {
-                                Ok(Some(p)) => format!(" / MIDI: {}", p),
-                                Ok(None) => String::new(),
-                                Err(e) => format!(" / MIDI Err: {}", e),
-                            };
+                            let mut midi_info = format!(
+                                " / MIDI: {}",
+                                self.midi.connected_ports().join(", ")
+                            );
+                            if !midi_errors.is_empty() {
+                                midi_info += &format!(" / MIDI エラー: {}", midi_errors.join(", "));
+                            }
                             self.status_message = format!(
                                 "設定適用完了: {} ({} Hz){}",
                                 self.engine.active_output_name, new_sr, midi_info
@@ -1403,6 +1397,11 @@ impl eframe::App for LightningDawApp {
             self.instantiate_all_session_plugins();
         }
         self.refresh_changed_latencies();
+
+        if self.midi.poll_hotplug(&self.engine.midi_tx) {
+            self.midi_ports = MidiManager::list_input_ports();
+            self.status_message = format!("MIDI: {}", self.midi.connected_ports().join(", "));
+        }
 
         if let Some(off_at) = self.test_note_off_at {
             if Instant::now() >= off_at {

@@ -83,14 +83,14 @@ pub fn draw_settings_modal(
             let midi_label = audio_cfg
                 .midi_input_port
                 .clone()
-                .unwrap_or_else(|| "None".to_string());
+                .unwrap_or_else(|| "すべて".to_string());
             ui.horizontal(|ui| {
                 ui.label("MIDI ポート:");
                 egui::ComboBox::from_id_salt("cfg_midi_port")
                     .selected_text(midi_label)
                     .width(320.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut audio_cfg.midi_input_port, None, "None");
+                        ui.selectable_value(&mut audio_cfg.midi_input_port, None, "すべて");
                         for p in midi_ports {
                             ui.selectable_value(
                                 &mut audio_cfg.midi_input_port,
