@@ -1,6 +1,8 @@
 //! Editing several events at once.
 
-use crate::model::session::{Clip, ClipContent, ClipId, Session, TrackId, TrackKind};
+use crate::model::session::{
+    Clip, ClipContent, ClipId, MidiNote, Session, TrackId, TrackKind,
+};
 use std::path::PathBuf;
 
 impl Session {
@@ -123,6 +125,189 @@ impl Session {
         }
         made
     }
+
+    /// Separate Shared Copies: the events stop sharing their notes.
+    pub fn separate_shared(&mut self, ids: &[ClipId]) {
+        for &id in ids {
+            if let Some(c) = self.find_clip_mut(id) {
+                c.shared = None;
+            }
+        }
+        // A copy left alone in its group is not shared any more
+        let groups: Vec<ClipId> = self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter_map(|c| c.shared)
+            .collect();
+        for c in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            if c.shared
+                .is_some_and(|g| groups.iter().filter(|&&o| o == g).count() < 2)
+            {
+                c.shared = None;
+            }
+        }
+    }
+
+    /// Moves the events to the next track of their kind above or below. `order`
+    /// holds the tracks as shown. Nothing moves unless all of them can.
+    pub fn move_events_vertically(&mut self, ids: &[ClipId], up: bool, order: &[TrackId]) -> bool {
+        let targets: Option<Vec<(ClipId, TrackId)>> = ids
+            .iter()
+            .map(|&id| {
+                let (track, _) = self.find_clip(id)?;
+                let kind = track.kind;
+                let at = order.iter().position(|&t| t == track.id)?;
+                let fits = |t: &&TrackId| self.find_track(**t).is_some_and(|t| t.kind == kind);
+                let to = if up {
+                    order[..at].iter().rev().find(fits)
+                } else {
+                    order[at + 1..].iter().find(fits)
+                };
+                to.map(|&t| (id, t))
+            })
+            .collect();
+        let Some(targets) = targets.filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        for (id, to) in targets {
+            if let Some((_, clip)) = self.take_clip(id) {
+                if let Some(t) = self.find_track_mut(to) {
+                    t.clips.push(clip);
+                }
+            }
+        }
+        true
+    }
+
+    /// Merge Events: on every track with two or more of the events, they become one.
+    /// Muted events add nothing unless all of them are muted. Audio events that are
+    /// not neighbouring pieces of one file need new audio from `render`, which gets
+    /// the events with the range to cover and returns the file. Returns the merged
+    /// events; nothing changes when `render` fails.
+    pub fn merge_events(
+        &mut self,
+        ids: &[ClipId],
+        mut render: impl FnMut(&[Clip], f64, f64) -> Result<PathBuf, String>,
+    ) -> Result<Vec<ClipId>, String> {
+        let mut merges: Vec<(TrackId, Vec<ClipId>, Clip)> = Vec::new();
+        for track in &self.tracks {
+            let mut parts: Vec<Clip> = track
+                .clips
+                .iter()
+                .filter(|c| ids.contains(&c.id))
+                .cloned()
+                .collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            parts.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let start = parts[0].start;
+            let end = parts.iter().map(Clip::end).fold(start, f64::max);
+            let muted = parts.iter().all(|c| c.muted);
+            let old: Vec<ClipId> = parts.iter().map(|c| c.id).collect();
+            let name = parts[0].name.clone();
+            if !muted {
+                parts.retain(|c| !c.muted);
+            }
+            let content = if parts.iter().all(Clip::is_midi) {
+                ClipContent::Midi {
+                    notes: joined_notes(&parts, start),
+                }
+            } else {
+                match rejoined_audio(&parts, self.bpm).filter(|_| {
+                    parts[0].start == start && parts[parts.len() - 1].end() == end
+                }) {
+                    Some(content) => content,
+                    None => ClipContent::Audio {
+                        // The new file covers the whole range, muted ends included
+                        path: render(&parts, start, end)?,
+                        offset_sec: 0.0,
+                    },
+                }
+            };
+            let mut merged = Clip::new(0, name, content);
+            (merged.start, merged.length, merged.muted) = (start, end - start, muted);
+            merges.push((track.id, old, merged));
+        }
+        let mut made = Vec::new();
+        for (track, old, mut merged) in merges {
+            merged.id = self.alloc_clip_id();
+            made.push(merged.id);
+            if let Some(t) = self.find_track_mut(track) {
+                t.clips.retain(|c| !old.contains(&c.id));
+                t.clips.push(merged);
+            }
+        }
+        Ok(made)
+    }
+}
+
+/// The notes the parts play, counted from `start`.
+fn joined_notes(parts: &[Clip], start: f64) -> Vec<MidiNote> {
+    let mut all = Vec::new();
+    for part in parts {
+        let ClipContent::Midi { notes } = &part.content else {
+            continue;
+        };
+        for n in notes {
+            if n.start >= 0.0 && n.start < part.length {
+                all.push(MidiNote {
+                    start: n.start + part.start - start,
+                    length: n.length.min(part.length - n.start),
+                    ..*n
+                });
+            }
+        }
+    }
+    all.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    all
+}
+
+/// Neighbouring pieces of one file (after a split) join back without new audio.
+fn rejoined_audio(parts: &[Clip], bpm: f32) -> Option<ClipContent> {
+    let beat_sec = 60.0 / bpm.max(1.0) as f64;
+    let piece = |c: &Clip| match &c.content {
+        ClipContent::Audio { path, offset_sec } => Some((path.clone(), *offset_sec)),
+        _ => None,
+    };
+    for pair in parts.windows(2) {
+        let (a, b) = (piece(&pair[0])?, piece(&pair[1])?);
+        let follows = (pair[0].end() - pair[1].start).abs() < 1e-6
+            && (a.1 + pair[0].length * beat_sec - b.1).abs() < 1e-4;
+        if a.0 != b.0 || !follows {
+            return None;
+        }
+    }
+    piece(&parts[0]).map(|(path, offset_sec)| ClipContent::Audio { path, offset_sec })
+}
+
+/// Merge Notes: selected notes of the same pitch become one. Returns the new
+/// selection.
+pub fn merge_notes(notes: &mut Vec<MidiNote>, selected: &[usize]) -> Vec<usize> {
+    let mut picked: Vec<usize> = selected.to_vec();
+    picked.sort_by(|&a, &b| {
+        (notes[a].pitch, notes[a].start)
+            .partial_cmp(&(notes[b].pitch, notes[b].start))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut merged: Vec<MidiNote> = Vec::new();
+    for &i in &picked {
+        let n = notes[i];
+        match merged.last_mut() {
+            Some(m) if m.pitch == n.pitch => {
+                m.length = (n.start + n.length).max(m.start + m.length) - m.start;
+            }
+            _ => merged.push(n),
+        }
+    }
+    picked.sort_unstable_by(|a, b| b.cmp(a));
+    for i in picked {
+        notes.remove(i);
+    }
+    let first = notes.len();
+    notes.extend(merged);
+    (first..notes.len()).collect()
 }
 
 #[cfg(test)]
@@ -150,6 +335,7 @@ mod tests {
                     muted: false,
                     shared: None,
                     content: ClipContent::Midi { notes: Vec::new() },
+                    quantized_by: 0.0,
                 });
             }
             s.tracks.push(t);
@@ -178,6 +364,97 @@ mod tests {
         let shared = s.duplicate_events(&ids[..1], true);
         assert_eq!(s.find_clip(shared[0]).unwrap().1.shared, Some(ids[0]));
         assert_eq!(s.find_clip(ids[0]).unwrap().1.shared, Some(ids[0]));
+    }
+
+    #[test]
+    fn merging_parts_keeps_the_notes_where_they_sound() {
+        let (mut s, ids) = song();
+        for (id, at) in [(ids[0], 0.5), (ids[1], 1.0)] {
+            s.find_clip_mut(id).unwrap().content = ClipContent::Midi {
+                notes: vec![MidiNote::new(60, at, 4.0, 90), MidiNote::new(61, 3.0, 1.0, 90)],
+            };
+        }
+        // The two parts of the first track merge; the one on the other track stays
+        let made = s.merge_events(&ids, |_, _, _| Err("no audio".into())).unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(s.tracks[0].clips.len(), 1);
+        assert_eq!(s.tracks[1].clips.len(), 1);
+        let (_, merged) = s.find_clip(made[0]).unwrap();
+        assert_eq!((merged.start, merged.length), (0.0, 6.0));
+        let ClipContent::Midi { notes } = &merged.content else {
+            panic!("not a part");
+        };
+        // Notes outside their part were silent and are dropped; lengths stop at its end
+        let got: Vec<_> = notes.iter().map(|n| (n.start, n.length)).collect();
+        assert_eq!(got, [(0.5, 1.5), (5.0, 1.0)]);
+    }
+
+    #[test]
+    fn merging_audio_rejoins_cuts_and_renders_the_rest() {
+        let (mut s, _) = song();
+        let audio = s.tracks[2].id;
+        let add = |s: &mut Session, start: f64, offset_sec: f64| {
+            let id = s.alloc_clip_id();
+            let content = ClipContent::Audio {
+                path: PathBuf::from("a.wav"),
+                offset_sec,
+            };
+            let mut c = Clip::new(id, "a", content);
+            (c.start, c.length) = (start, 2.0);
+            s.find_track_mut(audio).unwrap().clips.push(c);
+            id
+        };
+        // 120 BPM: two beats are one second
+        let cut = [add(&mut s, 0.0, 0.0), add(&mut s, 2.0, 1.0)];
+        let made = s.merge_events(&cut, |_, _, _| Err("not needed".into())).unwrap();
+        let (_, c) = s.find_clip(made[0]).unwrap();
+        assert_eq!(c.length, 4.0);
+        assert!(matches!(&c.content, ClipContent::Audio { offset_sec, .. } if *offset_sec == 0.0));
+
+        let apart = [made[0], add(&mut s, 8.0, 0.0)];
+        assert!(s.merge_events(&apart, |_, _, _| Err("fail".into())).is_err());
+        assert_eq!(s.find_track(audio).unwrap().clips.len(), 2);
+        let made = s
+            .merge_events(&apart, |parts, start, end| {
+                assert_eq!((parts.len(), start, end), (2, 0.0, 10.0));
+                Ok(PathBuf::from("new.wav"))
+            })
+            .unwrap();
+        assert_eq!(s.find_clip(made[0]).unwrap().1.length, 10.0);
+    }
+
+    #[test]
+    fn notes_of_one_pitch_merge() {
+        let mut notes = vec![
+            MidiNote::new(60, 0.0, 1.0, 90),
+            MidiNote::new(62, 0.5, 1.0, 90),
+            MidiNote::new(60, 2.0, 1.0, 50),
+        ];
+        let selected = merge_notes(&mut notes, &[0, 1, 2]);
+        let got: Vec<_> = selected
+            .iter()
+            .map(|&i| (notes[i].pitch, notes[i].start, notes[i].length))
+            .collect();
+        assert_eq!(got, [(60, 0.0, 3.0), (62, 0.5, 1.0)]);
+    }
+
+    #[test]
+    fn separating_leaves_no_group_of_one() {
+        let (mut s, ids) = song();
+        let copies = s.duplicate_events(&ids[..1], true);
+        s.separate_shared(&copies);
+        assert!(s.find_clip(ids[0]).unwrap().1.shared.is_none());
+        assert!(s.find_clip(copies[0]).unwrap().1.shared.is_none());
+    }
+
+    #[test]
+    fn events_move_to_the_next_track_of_their_kind() {
+        let (mut s, ids) = song();
+        let order: Vec<TrackId> = s.tracks.iter().map(|t| t.id).collect();
+        // The audio track below cannot take parts, so nothing moves
+        assert!(!s.move_events_vertically(&ids[1..], false, &order));
+        assert!(s.move_events_vertically(&ids[2..], true, &order));
+        assert_eq!(s.find_clip(ids[2]).unwrap().0.id, order[0]);
     }
 
     #[test]

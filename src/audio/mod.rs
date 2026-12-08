@@ -1,3 +1,4 @@
+pub mod bounce;
 pub mod engine;
 pub mod media;
 pub mod midi;

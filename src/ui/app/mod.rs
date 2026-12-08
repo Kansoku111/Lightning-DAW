@@ -1,7 +1,9 @@
+use crate::audio::bounce::{mix_events, save_new_audio};
 use crate::audio::media::is_audio_file;
 use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
 use crate::model::prefs::Prefs;
+use crate::model::ripple::Origin;
 use crate::model::session::{
     Clip, ClipContent, ClipId, InsertId, InsertSlot, Session, TrackId, TrackKind, TrackOutputRoute,
     BEATS_PER_BAR,
@@ -307,6 +309,10 @@ impl LightningDawApp {
 
     /// Records the finished change (if any) as one undo step.
     fn commit_history(&mut self) {
+        // Settings are not edits: bring them into the last step before comparing
+        if self.committed.keep_settings(&self.session) {
+            self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
+        }
         let json = serde_json::to_string(&self.session).unwrap_or_default();
         if json != self.committed_json {
             let prev = std::mem::replace(&mut self.committed, self.session.clone());
@@ -346,7 +352,7 @@ impl LightningDawApp {
         }
         snap.file_path = self.session.file_path.clone();
         snap.audio_config = self.session.audio_config.clone();
-        snap.hidden_tracks = self.session.hidden_tracks.clone();
+        snap.keep_settings(&self.session);
         self.session = snap;
         self.committed = self.session.clone();
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
@@ -818,6 +824,7 @@ impl LightningDawApp {
                         path: path.clone(),
                         offset_sec: 0.0,
                     },
+                    quantized_by: 0.0,
                 });
             }
             self.select_track(tid);
@@ -837,10 +844,22 @@ impl LightningDawApp {
 
     fn apply_edit(&mut self, cmd: EditCmd, area: EditArea) {
         if area == EditArea::Editor {
-            if self.editor_shown() && self.editor.clip.is_some() {
-                self.editor.pending.push(cmd);
+            match cmd {
+                // These work on events: on the part that is open
+                EditCmd::SeparateShared => {
+                    if let Some(id) = self.editor.clip {
+                        self.session.separate_shared(&[id]);
+                    }
+                    return;
+                }
+                EditCmd::SplitLoop => {}
+                _ => {
+                    if self.editor_shown() && self.editor.clip.is_some() {
+                        self.editor.pending.push(cmd);
+                    }
+                    return;
+                }
             }
-            return;
         }
         if cmd == EditCmd::Delete {
             if let Some(id) = self.arrange.selected_marker.take() {
@@ -865,9 +884,20 @@ impl LightningDawApp {
                 }
             }
             EditCmd::Paste => self.paste_clips(cursor),
-            EditCmd::Duplicate | EditCmd::DuplicateShared => {
+            EditCmd::PasteOriginal => {
+                let first = self.clip_clipboard.iter().map(|(_, c)| c.start);
+                if let Some(first) = first.reduce(f64::min) {
+                    self.paste_clips(first);
+                }
+            }
+            EditCmd::Duplicate | EditCmd::DuplicateShared | EditCmd::DuplicateInsert => {
                 let shared = cmd == EditCmd::DuplicateShared;
-                let made = self.session.duplicate_events(&ids, shared);
+                // With Ripple Edit every duplicate is inserted
+                let made = if cmd == EditCmd::DuplicateInsert || self.session.ripple_edit {
+                    self.session.duplicate_insert(&ids, shared)
+                } else {
+                    self.session.duplicate_events(&ids, shared)
+                };
                 if !made.is_empty() {
                     self.arrange.events.set_all(made);
                 }
@@ -885,20 +915,47 @@ impl LightningDawApp {
             }
             EditCmd::Nudge { forward, bar } => {
                 let step = if bar { BEATS_PER_BAR } else { 1.0 };
-                self.session
-                    .shift_events(&ids, if forward { step } else { -step });
+                let delta = if forward { step } else { -step };
+                if self.session.ripple_edit {
+                    self.session.ripple_shift(&ids, delta);
+                } else {
+                    self.session.shift_events(&ids, delta);
+                }
             }
             EditCmd::MoveToCursor => {
                 if let Some((first, _)) = self.session.events_span(&ids) {
+                    let from: Vec<Origin> = ids
+                        .iter()
+                        .filter_map(|id| self.session.find_clip(*id))
+                        .map(|(t, c)| (c.id, t.id, c.start))
+                        .collect();
                     self.session.shift_events(&ids, cursor - first);
+                    if self.session.ripple_edit {
+                        self.session.ripple_drop(&from);
+                    }
                 }
             }
+            // Events have no pitch: up / down is the next track
+            EditCmd::NudgeVertical { up } | EditCmd::NudgeFine { up } => {
+                let order = self.shown_tracks();
+                if self.session.move_events_vertically(&ids, up, &order) {
+                    if let Some((t, _)) = ids.first().and_then(|id| self.session.find_clip(*id)) {
+                        let track = t.id;
+                        self.select_track(track);
+                        self.arrange.reveal_track = Some(track);
+                    }
+                }
+            }
+            EditCmd::QuantizeHalf => {
+                let grid = self.session.quantize.grid();
+                self.session.quantize_events(&ids, grid, 0.5);
+            }
+            EditCmd::RestoreTiming => self.session.restore_event_timing(&ids),
+            EditCmd::SplitLoop => self.split_loop(&ids),
+            EditCmd::Merge => self.merge_events(&ids),
+            EditCmd::SeparateShared => self.session.separate_shared(&ids),
             // Note editing only
-            EditCmd::NudgeVertical { .. }
-            | EditCmd::Transpose(_)
-            | EditCmd::QuantizeHalf
-            | EditCmd::Navigate(..)
-            | EditCmd::CancelDrag => {}
+            EditCmd::Transpose(_) | EditCmd::Navigate(..) | EditCmd::CancelDrag => {}
         }
     }
 
@@ -913,6 +970,9 @@ impl LightningDawApp {
     }
 
     fn delete_events(&mut self, ids: &[ClipId]) {
+        if self.session.ripple_edit {
+            self.session.ripple_delete(ids);
+        }
         for &id in ids {
             self.session.take_clip(id);
             if self.editor.clip == Some(id) {
@@ -935,41 +995,73 @@ impl LightningDawApp {
             return;
         };
         self.select_track(track);
-        self.arrange
-            .events
-            .set_all(made.into_iter().map(|m| m.1).collect());
+        let made: Vec<ClipId> = made.into_iter().map(|m| m.1).collect();
+        if self.session.ripple_edit {
+            self.session.insert_events(&made);
+        }
+        self.arrange.events.set_all(made);
     }
 
     /// Splits the events at `beat` (Studio One: Alt+X at the song cursor);
     /// the right halves stay selected.
     fn split_events(&mut self, ids: &[ClipId], beat: f64) {
-        let mut right_halves = Vec::new();
-        for &id in ids {
-            let Some((tid, clip)) = self.session.find_clip(id).map(|(t, c)| (t.id, c.clone()))
-            else {
-                continue;
-            };
-            if beat <= clip.start || beat >= clip.end() {
-                continue;
-            }
-            let new_id = self.session.alloc_clip_id();
-            let Some((left, right)) = clip.split(beat, self.session.bpm, new_id) else {
-                continue;
-            };
-            if let Some(tr) = self.session.find_track_mut(tid) {
-                if let Some(slot) = tr.clips.iter_mut().find(|c| c.id == id) {
-                    *slot = left;
-                }
-                tr.clips.push(right);
-            }
-            right_halves.push(new_id);
-        }
+        let right_halves = self.session.split_events_at(ids, beat);
         if right_halves.is_empty() {
             if !ids.is_empty() {
                 self.status_message = "カーソルがイベントの中にありません".to_string();
             }
         } else {
             self.arrange.events.set_all(right_halves);
+        }
+    }
+
+    /// Split Loop: cuts the selected events (all of them when none are selected)
+    /// at both ends of the loop range; what is inside stays selected.
+    fn split_loop(&mut self, ids: &[ClipId]) {
+        let mut ids = if ids.is_empty() {
+            self.all_events(|_, _| true)
+        } else {
+            ids.to_vec()
+        };
+        let (start, end) = (self.session.loop_start, self.session.loop_end);
+        let mut made = self.session.split_events_at(&ids, start);
+        ids.extend_from_slice(&made);
+        made.extend(self.session.split_events_at(&ids, end));
+        if made.is_empty() {
+            return;
+        }
+        ids.extend_from_slice(&made);
+        ids.retain(|id| {
+            self.session
+                .find_clip(*id)
+                .is_some_and(|(_, c)| c.start >= start - 1e-9 && c.end() <= end + 1e-9)
+        });
+        ids.dedup();
+        self.arrange.events.set_all(ids);
+    }
+
+    /// Merge Events: new audio, when needed, goes where recordings go.
+    fn merge_events(&mut self, ids: &[ClipId]) {
+        let dir = self.recordings_dir();
+        let bpm = self.session.bpm;
+        let pool = &mut self.engine.audio_pool;
+        let merged = self.session.merge_events(ids, |parts, start, end| {
+            let data = mix_events(parts, start, end, bpm, pool)?;
+            let name = format!("{} merged", parts[0].name);
+            save_new_audio(data, &dir, &name, pool)
+        });
+        match merged {
+            Ok(made) if !made.is_empty() => {
+                if self.editor.clip.is_some_and(|id| self.session.find_clip(id).is_none()) {
+                    self.editor.clip = None;
+                }
+                let mut selected: Vec<ClipId> = ids.to_vec();
+                selected.retain(|id| self.session.find_clip(*id).is_some());
+                selected.extend(made);
+                self.arrange.events.set_all(selected);
+            }
+            Ok(_) => {}
+            Err(e) => self.status_message = format!("結合できませんでした: {}", e),
         }
     }
 
@@ -1170,6 +1262,7 @@ impl LightningDawApp {
                         path,
                         offset_sec: 0.0,
                     },
+                    quantized_by: 0.0,
                 });
                 made += 1;
             }
@@ -1185,6 +1278,7 @@ impl LightningDawApp {
                     muted: false,
                     shared: None,
                     content: ClipContent::Midi { notes: part.notes },
+                    quantized_by: 0.0,
                 });
                 made += 1;
             }
@@ -1416,6 +1510,7 @@ impl LightningDawApp {
                             muted: false,
                             shared: None,
                             content: ClipContent::Midi { notes: Vec::new() },
+                            quantized_by: 0.0,
                         };
                         self.editor.open(&clip);
                         tr.clips.push(clip);

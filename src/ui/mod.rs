@@ -57,6 +57,20 @@ pub enum EditCmd {
     InvertSelection,
     /// Put a dragged selection back (Esc)
     CancelDrag,
+    /// Cut at both ends of the loop range
+    SplitLoop,
+    /// Duplicate, pushing what follows to the right
+    DuplicateInsert,
+    /// Paste where it was copied from in time
+    PasteOriginal,
+    /// Make one of the selection
+    Merge,
+    /// Stop sharing notes with the other copies
+    SeparateShared,
+    /// Back to the timing before quantizing
+    RestoreTiming,
+    /// Fine nudge up / down (editor: velocity)
+    NudgeFine { up: bool },
 }
 
 /// Track color swatches (shared by the console, arrange and inspector menus).

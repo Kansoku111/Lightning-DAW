@@ -161,6 +161,7 @@ mod tests {
                     muted: false,
                     shared: None,
                     content: ClipContent::Midi { notes: Vec::new() },
+                    quantized_by: 0.0,
                 });
             }
             s.tracks.push(t);

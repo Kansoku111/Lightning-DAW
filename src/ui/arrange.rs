@@ -5,6 +5,7 @@ use crate::model::session::{
 };
 use std::collections::HashSet;
 use std::time::Instant;
+use crate::model::ripple::Origin;
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
@@ -210,6 +211,29 @@ impl ClipDrag {
                 actions.push(UiAction::SelectTrack(track));
             }
             move_to_track(session, clip, track);
+        }
+    }
+
+    /// Ripple Edit: when the mouse is let go, the other events follow.
+    fn ripple(&self, session: &mut Session) {
+        match self.mode {
+            DragMode::Move => {
+                let from: Vec<Origin> = self
+                    .items
+                    .iter()
+                    .map(|i| (i.clip, i.track, i.start))
+                    .collect();
+                session.ripple_drop(&from);
+            }
+            DragMode::End => {
+                let old: Vec<(ClipId, f64)> = self
+                    .items
+                    .iter()
+                    .map(|i| (i.clip, i.start + i.len))
+                    .collect();
+                session.ripple_trim(&old);
+            }
+            DragMode::Start => {}
         }
     }
 
@@ -755,10 +779,9 @@ pub fn draw_arrange(
             if resp.double_clicked() && c.is_midi() {
                 actions.push(UiAction::OpenClipEditor(c.id));
             }
-            if resp.drag_stopped() {
-                st.drag = None;
-            }
             let (cid, is_midi, muted) = (c.id, c.is_midi(), c.muted);
+            let shared = c.shared.is_some();
+            let several = st.events.items().len() > 1;
             let can_split = cx.playhead > c.start && cx.playhead < c.end();
             resp.context_menu(|ui| {
                 if is_midi && ui.button("エディタで開く").clicked() {
@@ -774,6 +797,15 @@ pub fn draw_arrange(
                 ] {
                     let button = egui::Button::new(command::label(text, Cmd::Edit(cmd)));
                     if ui.add_enabled(enabled, button).clicked() {
+                        actions.push(UiAction::Edit(cmd, Some(EditArea::Arrange)));
+                        ui.close_menu();
+                    }
+                }
+                for (text, cmd, shown) in [
+                    ("結合", EditCmd::Merge, several),
+                    ("共有を解除", EditCmd::SeparateShared, shared),
+                ] {
+                    if shown && ui.button(command::label(text, Cmd::Edit(cmd))).clicked() {
                         actions.push(UiAction::Edit(cmd, Some(EditArea::Arrange)));
                         ui.close_menu();
                     }
@@ -804,10 +836,15 @@ pub fn draw_arrange(
 
     // Apply the running drag: move or trim every selected event
     let primary_down = ui.input(|i| i.pointer.primary_down());
+    if !primary_down {
+        if let Some(d) = st.drag.take() {
+            if session.ripple_edit {
+                d.ripple(session);
+            }
+        }
+    }
     if let Some(d) = &st.drag {
-        if !primary_down {
-            st.drag = None;
-        } else if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let b = beat_at(p.x);
             let min_len = if free {
                 1.0 / 16.0
@@ -1217,6 +1254,13 @@ pub fn draw_arrange(
         {
             st.follow = !st.follow;
         }
+        let ripple = session.ripple_edit;
+        if s1_icon_button(ui, S1Icon::Ripple, ripple, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+            .on_hover_text(command::label("リップル編集", Cmd::ToggleRipple))
+            .clicked()
+        {
+            session.ripple_edit = !ripple;
+        }
     });
 
     // Horizontal scrollbar
@@ -1518,6 +1562,22 @@ pub(crate) fn paint_ruler_numbers(
     }
 }
 
+/// Studio One's mark on shared parts.
+fn paint_ghost(p: &Painter, c: Pos2, ink: Color32, back: Color32) {
+    p.circle_filled(c - Vec2::new(0.0, 0.5), 3.5, ink);
+    p.rect_filled(
+        Rect::from_min_max(c + Vec2::new(-3.5, -0.5), c + Vec2::new(3.5, 4.5)),
+        CornerRadius::ZERO,
+        ink,
+    );
+    for dx in [-1.4, 1.4] {
+        p.circle_filled(c + Vec2::new(dx, -1.0), 0.9, back);
+    }
+    for dx in [-1.75, 1.75] {
+        p.circle_filled(c + Vec2::new(dx, 4.7), 1.1, back);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_clip(
     p: &Painter,
@@ -1561,6 +1621,9 @@ fn paint_clip(
         FontId::proportional(10.0),
         text_on(base),
     );
+    if c.shared.is_some() && r.width() > 16.0 {
+        paint_ghost(p, Pos2::new(r.right() - 7.0, head.center().y), text_on(base), base);
+    }
 
     let content = Rect::from_min_max(
         Pos2::new(r.left(), head.bottom() + 1.0),

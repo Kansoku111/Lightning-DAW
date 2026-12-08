@@ -224,6 +224,8 @@ pub enum S1Icon {
     Keyboard,
     /// Autoscroll (follow the playhead)
     Follow,
+    /// Ripple Edit: what follows closes up
+    Ripple,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -345,6 +347,24 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 col,
                 Stroke::NONE,
             ));
+        }
+        S1Icon::Ripple => {
+            p.line_segment([Pos2::new(c.x - 6.0, c.y - 5.0), Pos2::new(c.x - 6.0, c.y + 5.0)], stroke);
+            p.line_segment([Pos2::new(c.x - 2.0, c.y), Pos2::new(c.x + 1.0, c.y)], stroke);
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 4.5, c.y),
+                    Pos2::new(c.x - 1.5, c.y - 3.0),
+                    Pos2::new(c.x - 1.5, c.y + 3.0),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(c.x + 2.0, c.y - 4.0), Pos2::new(c.x + 6.5, c.y + 4.0)),
+                CornerRadius::ZERO,
+                col,
+            );
         }
         S1Icon::Info => {
             p.circle_filled(Pos2::new(c.x, c.y - 4.5), 1.3, col);

@@ -1,5 +1,6 @@
 use crate::model::markers::Marker;
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
+use crate::model::quantize::Quantize;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -18,6 +19,25 @@ pub struct MidiNote {
     pub start: f64,
     pub length: f64,
     pub velocity: u8,
+    /// How far quantizing moved the start (Restore Timing takes it back)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub quantized_by: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl MidiNote {
+    pub fn new(pitch: u8, start: f64, length: f64, velocity: u8) -> Self {
+        Self {
+            pitch,
+            start,
+            length,
+            velocity,
+            quantized_by: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,10 +66,27 @@ pub struct Clip {
     /// Copies made with Duplicate Shared carry the same id and keep the same notes
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<ClipId>,
+    /// Audio events moved by quantizing remember how far
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub quantized_by: f64,
     pub content: ClipContent,
 }
 
 impl Clip {
+    /// An event at the start of the song with no length yet.
+    pub fn new(id: ClipId, name: impl Into<String>, content: ClipContent) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            start: 0.0,
+            length: 0.0,
+            muted: false,
+            shared: None,
+            quantized_by: 0.0,
+            content,
+        }
+    }
+
     pub fn end(&self) -> f64 {
         self.start + self.length
     }
@@ -321,6 +358,12 @@ pub struct Session {
     /// Tracks hidden from the arrangement and the console (not part of undo)
     #[serde(default)]
     pub hidden_tracks: Vec<TrackId>,
+    /// Quantize programs A-G (a setting, not part of undo)
+    #[serde(default)]
+    pub quantize: Quantize,
+    /// Ripple Edit mode (a setting, not part of undo)
+    #[serde(default)]
+    pub ripple_edit: bool,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -351,6 +394,8 @@ impl Session {
             return_on_stop: false,
             loop_follows_selection: false,
             hidden_tracks: Vec::new(),
+            quantize: Quantize::default(),
+            ripple_edit: false,
             file_path: None,
         }
     }
@@ -451,6 +496,24 @@ impl Session {
         } else {
             self.tracks.iter_mut().find(|t| t.id == id)
         }
+    }
+
+    /// Takes over the settings of `from` that undo leaves alone. True when one
+    /// of them was different.
+    pub fn keep_settings(&mut self, from: &Session) -> bool {
+        let differs = self.hidden_tracks != from.hidden_tracks
+            || self.quantize != from.quantize
+            || self.ripple_edit != from.ripple_edit
+            || self.return_on_stop != from.return_on_stop
+            || self.loop_follows_selection != from.loop_follows_selection;
+        if differs {
+            self.hidden_tracks = from.hidden_tracks.clone();
+            self.quantize = from.quantize.clone();
+            self.ripple_edit = from.ripple_edit;
+            self.return_on_stop = from.return_on_stop;
+            self.loop_follows_selection = from.loop_follows_selection;
+        }
+        differs
     }
 
     pub fn is_hidden(&self, id: TrackId) -> bool {
@@ -611,6 +674,7 @@ mod tests {
                 path: PathBuf::from("x.wav"),
                 offset_sec: 0.5,
             },
+            quantized_by: 0.0,
         };
         assert!(audio.split(4.0, 120.0, 2).is_none());
         assert!(audio.split(12.0, 120.0, 2).is_none());
@@ -627,6 +691,7 @@ mod tests {
             start,
             length: 0.5,
             velocity: 100,
+            quantized_by: 0.0,
         };
         let part = Clip {
             id: 3,
@@ -638,6 +703,7 @@ mod tests {
             content: ClipContent::Midi {
                 notes: vec![note(1.0), note(3.5), note(4.0), note(6.0)],
             },
+            quantized_by: 0.0,
         };
         let (l, r) = part.split(4.0, 120.0, 4).unwrap();
         let starts = |c: &Clip| match &c.content {
@@ -683,8 +749,10 @@ mod tests {
                     start: 0.0,
                     length: 1.0,
                     velocity: 100,
+                    quantized_by: 0.0,
                 }],
             },
+            quantized_by: 0.0,
         });
         let json = serde_json::to_string(&session).expect("serialize");
         let restored: Session = serde_json::from_str(&json).expect("deserialize");
@@ -868,6 +936,7 @@ mod tests {
             start: 0.0,
             length: 1.0,
             velocity: 100,
+            quantized_by: 0.0,
         };
         session.find_track_mut(tid).unwrap().clips.push(Clip {
             id,
@@ -877,6 +946,7 @@ mod tests {
             muted: false,
             shared: None,
             content: ClipContent::Midi { notes: vec![note] },
+            quantized_by: 0.0,
         });
         let copy = session.duplicate_events(&[id], true)[0];
         let copy2 = session.duplicate_events(&[copy], true)[0];

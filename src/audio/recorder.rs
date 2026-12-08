@@ -157,12 +157,7 @@ impl Recorder {
 }
 
 fn note_of(pitch: u8, start: f64, end: f64, velocity: u8) -> MidiNote {
-    MidiNote {
-        pitch,
-        start,
-        length: (end - start).max(1.0 / 64.0),
-        velocity,
-    }
+    MidiNote::new(pitch, start, (end - start).max(1.0 / 64.0), velocity)
 }
 
 #[cfg(test)]

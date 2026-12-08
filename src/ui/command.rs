@@ -51,6 +51,7 @@ pub enum Cmd {
     ZoomFull,
     Snap,
     Autoscroll,
+    ToggleRipple,
     FloatingWindows,
     OptionalViews,
     Fullscreen,
@@ -144,6 +145,8 @@ pub enum Cmd {
     Edit(EditCmd),
     /// Quantize grid 1/1 (1) to 1/32 (6)
     Grid(u8),
+    /// Quantize settings A (1) to G (7)
+    QuantizeProgram(u8),
 }
 
 /// (command, name, keys). The first key is the one menus show.
@@ -167,6 +170,7 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::ZoomFull, "全体を表示", &["Alt+Z"]),
     (Cmd::Snap, "スナップ", &["N"]),
     (Cmd::Autoscroll, "オートスクロール", &["F"]),
+    (Cmd::ToggleRipple, "リップル編集", &["Ctrl+Alt+R"]),
     (Cmd::FloatingWindows, "別ウィンドウを隠す / 出す", &["F12"]),
     (Cmd::OptionalViews, "周りの表示を隠す / 出す", &["Shift+F12"]),
     (Cmd::Fullscreen, "全画面表示", &["Shift+F"]),
@@ -303,6 +307,21 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Edit(EditCmd::NudgeVertical { up: true }), "上へずらす", &["Alt+Up Arrow"]),
     (Cmd::Edit(EditCmd::NudgeVertical { up: false }), "下へずらす", &["Alt+Down Arrow"]),
     (Cmd::Edit(EditCmd::QuantizeHalf), "クオンタイズ 50%", &["Alt+Q"]),
+    (Cmd::Edit(EditCmd::RestoreTiming), "タイミングを戻す", &["Shift+Q"]),
+    (Cmd::Edit(EditCmd::NudgeFine { up: true }), "細かく上へ", &["Shift+Alt+Up Arrow"]),
+    (Cmd::Edit(EditCmd::NudgeFine { up: false }), "細かく下へ", &["Shift+Alt+Down Arrow"]),
+    (Cmd::Edit(EditCmd::SplitLoop), "ループの両端で分割", &["Ctrl+Shift+X"]),
+    (Cmd::Edit(EditCmd::DuplicateInsert), "複製して挿入", &["Alt+D"]),
+    (Cmd::Edit(EditCmd::PasteOriginal), "元の位置に貼り付け", &["Ctrl+Shift+V"]),
+    (Cmd::Edit(EditCmd::Merge), "結合", &["G"]),
+    (Cmd::Edit(EditCmd::SeparateShared), "共有を解除", &["Alt+C"]),
+    (Cmd::QuantizeProgram(1), "クオンタイズ設定 A", &["Ctrl+Alt+1"]),
+    (Cmd::QuantizeProgram(2), "クオンタイズ設定 B", &["Ctrl+Alt+2"]),
+    (Cmd::QuantizeProgram(3), "クオンタイズ設定 C", &["Ctrl+Alt+3"]),
+    (Cmd::QuantizeProgram(4), "クオンタイズ設定 D", &["Ctrl+Alt+4"]),
+    (Cmd::QuantizeProgram(5), "クオンタイズ設定 E", &["Ctrl+Alt+5"]),
+    (Cmd::QuantizeProgram(6), "クオンタイズ設定 F", &["Ctrl+Alt+6"]),
+    (Cmd::QuantizeProgram(7), "クオンタイズ設定 G", &["Ctrl+Alt+7"]),
     (Cmd::Grid(1), "グリッド 1/1", &["1"]),
     (Cmd::Grid(2), "グリッド 1/2", &["2"]),
     (Cmd::Grid(3), "グリッド 1/4", &["3"]),

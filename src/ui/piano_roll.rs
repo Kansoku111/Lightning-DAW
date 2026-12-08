@@ -1,4 +1,6 @@
 use crate::audio::AudioEngine;
+use crate::model::events::merge_notes;
+use crate::model::quantize::{grid_name, Quantize};
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
@@ -29,8 +31,6 @@ pub struct EditorState {
     /// Height of a note row
     pub row_h: f32,
     zooms: ZoomHistory,
-    /// Quantize grid in beats
-    pub grid: f64,
     /// Snap notes to the grid (N); Shift while dragging still moves freely
     pub snap: bool,
     pub focused: bool,
@@ -47,6 +47,8 @@ pub struct EditorState {
     /// Edit commands from keys and menus, run when the editor is drawn
     pub pending: Vec<EditCmd>,
     clipboard: Vec<MidiNote>,
+    /// Song position the clipboard was copied from
+    clipboard_at: f64,
 }
 
 struct NoteDrag {
@@ -65,7 +67,6 @@ impl Default for EditorState {
             scroll_y: 0.0,
             row_h: DEFAULT_ROW_H,
             zooms: ZoomHistory::default(),
-            grid: 0.25,
             snap: true,
             focused: false,
             view: None,
@@ -79,6 +80,7 @@ impl Default for EditorState {
             note_preview: None,
             pending: Vec::new(),
             clipboard: Vec::new(),
+            clipboard_at: 0.0,
         }
     }
 }
@@ -187,11 +189,11 @@ impl EditorState {
     }
 
     /// The song position under `pos` (snapped like the editor), if it is over the notes.
-    pub fn beat_at_pointer(&self, pos: Pos2) -> Option<f64> {
+    pub fn beat_at_pointer(&self, pos: Pos2, grid: f64) -> Option<f64> {
         let view = self.view.filter(|v| self.clip.is_some() && v.contains(pos))?;
         let beat = self.scroll_beats + ((pos.x - view.left()) / self.px_per_beat) as f64;
         let beat = if self.snap {
-            (beat / self.grid).round() * self.grid
+            (beat / grid).round() * grid
         } else {
             beat
         };
@@ -348,13 +350,13 @@ pub fn draw_piano_roll(
         if s1_toggle_button(
             &mut tb,
             label,
-            (st.grid - g).abs() < 1e-9,
+            (session.quantize.grid() - g).abs() < 1e-9,
             S1Colors::ACCENT_BLUE,
             Vec2::new(34.0, 18.0),
         )
         .clicked()
         {
-            st.grid = g;
+            session.quantize.set_grid(g);
         }
     }
     tb.add_space(6.0);
@@ -364,6 +366,29 @@ pub fn draw_piano_roll(
     {
         st.snap = !st.snap;
     }
+    // Quantize program A-G, left of the grid it holds
+    let current = session.quantize.current;
+    let programs = session.quantize.programs;
+    let letter = Quantize::letter(current).to_string();
+    egui::menu::menu_custom_button(
+        &mut tb,
+        egui::Button::new(egui::RichText::new(letter).size(10.0)).min_size(Vec2::new(20.0, 18.0)),
+        |ui| {
+            for (i, &g) in programs.iter().enumerate() {
+                let cmd = Cmd::QuantizeProgram(i as u8 + 1);
+                let text = format!("{}  {}", Quantize::letter(i), grid_name(g));
+                if ui
+                    .selectable_label(i == current, command::label(&text, cmd))
+                    .clicked()
+                {
+                    session.quantize.current = i;
+                    ui.close_menu();
+                }
+            }
+        },
+    )
+    .response
+    .on_hover_text("クオンタイズ設定");
 
     let body_top = toolbar.bottom();
     let ruler = Rect::from_min_max(
@@ -416,7 +441,7 @@ pub fn draw_piano_roll(
     let beat_at = |x: f32| scroll + ((x - grid.left()) / ppb) as f64;
     let y_of = |pitch: u8| grid.top() + (127 - pitch as i32) as f32 * row_h - scroll_y;
     let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / row_h).floor() as i32 };
-    let grid_len = st.grid;
+    let grid_len = session.quantize.grid();
     let free = modifiers.shift || !st.snap;
     st.view = Some(Rect::from_min_max(ruler.min, grid.max));
     let note_rect = |n: &MidiNote| {
@@ -563,12 +588,8 @@ pub fn draw_piano_roll(
                     let pitch = pitch_at(p.y);
                     if rel >= 0.0 && (0..=127).contains(&pitch) {
                         let pitch = pitch as u8;
-                        notes.push(MidiNote {
-                            pitch,
-                            start: rel,
-                            length: st.last_len.max(1.0 / 64.0),
-                            velocity: 100,
-                        });
+                        let length = st.last_len.max(1.0 / 64.0);
+                        notes.push(MidiNote::new(pitch, rel, length, 100));
                         st.selected.clear();
                         st.selected.insert(notes.len() - 1);
                         if let Some((t, old, _)) = st.note_preview.take() {
@@ -635,6 +656,16 @@ pub fn draw_piano_roll(
             quantize = Some(0.5);
             ui.close_menu();
         }
+        for (text, cmd, enabled) in [
+            ("タイミングを戻す", EditCmd::RestoreTiming, true),
+            ("結合", EditCmd::Merge, st.selected.items().len() > 1),
+        ] {
+            let button = egui::Button::new(command::label(text, Cmd::Edit(cmd)));
+            if ui.add_enabled(enabled, button).clicked() {
+                st.pending.push(cmd);
+                ui.close_menu();
+            }
+        }
         if ui
             .button(command::label("すべて選択", Cmd::Edit(EditCmd::SelectAll)))
             .clicked()
@@ -652,6 +683,7 @@ pub fn draw_piano_roll(
             EditCmd::Copy | EditCmd::Cut => {
                 if !sel.is_empty() {
                     let base = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
+                    st.clipboard_at = clip_start + base;
                     st.clipboard = sel
                         .iter()
                         .map(|&j| MidiNote {
@@ -664,10 +696,15 @@ pub fn draw_piano_roll(
                     }
                 }
             }
-            EditCmd::Paste => {
+            EditCmd::Paste | EditCmd::PasteOriginal => {
                 if !st.clipboard.is_empty() {
-                    // At the song cursor, like Studio One
-                    let at = (((playhead - clip_start) / grid_len).round() * grid_len).max(0.0);
+                    // At the song cursor (like Studio One), or where they were
+                    let at = if cmd == EditCmd::Paste {
+                        ((playhead - clip_start) / grid_len).round() * grid_len
+                    } else {
+                        st.clipboard_at - clip_start
+                    };
+                    let at = at.max(0.0);
                     st.selected.clear();
                     for n in st.clipboard.clone() {
                         notes.push(MidiNote {
@@ -678,7 +715,7 @@ pub fn draw_piano_roll(
                     }
                 }
             }
-            EditCmd::Duplicate | EditCmd::DuplicateShared => {
+            EditCmd::Duplicate | EditCmd::DuplicateShared | EditCmd::DuplicateInsert => {
                 if !sel.is_empty() {
                     let first = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
                     let last = sel
@@ -687,6 +724,13 @@ pub fn draw_piano_roll(
                         .fold(f64::MIN, f64::max);
                     // Shift by the selection span rounded up to the grid
                     let span = ((last - first) / grid_len).ceil().max(1.0) * grid_len;
+                    if cmd == EditCmd::DuplicateInsert {
+                        for (j, n) in notes.iter_mut().enumerate() {
+                            if !sel.contains(&j) && n.start >= first + span - 1e-9 {
+                                n.start += span;
+                            }
+                        }
+                    }
                     st.selected.clear();
                     for j in sel {
                         let n = notes[j];
@@ -752,7 +796,29 @@ pub fn draw_piano_roll(
             EditCmd::NudgeVertical { up } => transpose(notes, &sel, if up { 1 } else { -1 }),
             EditCmd::Transpose(step) => transpose(notes, &sel, step as i32),
             EditCmd::QuantizeHalf => quantize = Some(0.5),
-            EditCmd::Split => {}
+            EditCmd::RestoreTiming => {
+                let all = sel.is_empty();
+                for (j, n) in notes.iter_mut().enumerate() {
+                    if all || sel.contains(&j) {
+                        n.restore_timing();
+                    }
+                }
+            }
+            // Finer than a semitone: the velocity
+            EditCmd::NudgeFine { up } => {
+                for &j in &sel {
+                    let v = i32::from(notes[j].velocity) + if up { 1 } else { -1 };
+                    notes[j].velocity = v.clamp(1, 127) as u8;
+                }
+            }
+            EditCmd::Merge => {
+                if sel.len() > 1 {
+                    let merged = merge_notes(notes, &sel);
+                    st.selected.set_all(merged);
+                }
+            }
+            // Event commands (the app runs them)
+            EditCmd::Split | EditCmd::SplitLoop | EditCmd::SeparateShared => {}
         }
     }
     if delete_selected {
@@ -765,9 +831,7 @@ pub fn draw_piano_roll(
             st.selected.iter().copied().collect()
         };
         for j in targets {
-            let abs = clip_start + notes[j].start;
-            let target = (abs / grid_len).round() * grid_len;
-            notes[j].start = (abs + (target - abs) * strength - clip_start).max(0.0);
+            notes[j].quantize(clip_start, grid_len, strength);
         }
     }
 

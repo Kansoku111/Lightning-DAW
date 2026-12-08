@@ -3,6 +3,7 @@
 
 use super::LightningDawApp;
 use crate::model::markers::parse_position;
+use crate::model::quantize::{grid_name, Quantize};
 use crate::model::session::{ClipId, TrackId, TrackKind, BEATS_PER_BAR};
 use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
@@ -118,6 +119,10 @@ impl LightningDawApp {
                 }
             }
             Cmd::Autoscroll => self.arrange.follow = !self.arrange.follow,
+            Cmd::ToggleRipple => {
+                self.session.ripple_edit = !self.session.ripple_edit;
+                self.report_toggle("リップル編集", self.session.ripple_edit);
+            }
 
             // ---- Transport ----
             Cmd::TogglePlay => self.toggle_play(),
@@ -316,8 +321,17 @@ impl LightningDawApp {
             }
             Cmd::Grid(n) => {
                 if in_editor {
-                    self.editor.grid = 4.0 / f64::from(1u32 << (n.clamp(1, 6) - 1));
+                    let grid = 4.0 / f64::from(1u32 << (n.clamp(1, 6) - 1));
+                    self.session.quantize.set_grid(grid);
                 }
+            }
+            Cmd::QuantizeProgram(n) => {
+                self.session.quantize.current = usize::from(n.clamp(1, 7) - 1);
+                self.status_message = format!(
+                    "クオンタイズ {}: {}",
+                    Quantize::letter(self.session.quantize.current),
+                    grid_name(self.session.quantize.grid())
+                );
             }
         }
     }
@@ -381,7 +395,7 @@ impl LightningDawApp {
         };
         let editor = in_editor
             .filter(|_| self.editor_shown())
-            .and_then(|p| self.editor.beat_at_pointer(p));
+            .and_then(|p| self.editor.beat_at_pointer(p, self.session.quantize.grid()));
         editor.or_else(|| self.pointer.and_then(|p| self.arrange.beat_at_pointer(p)))
     }
 
