@@ -284,6 +284,12 @@ pub enum UiAction {
     /// An empty pattern event
     CreatePattern { track_id: TrackId, beat: f64 },
     PatternToPart(ClipId),
+    /// Type words at a place of the lyrics track
+    NewLyric(f64),
+    EditLyric(u32),
+    /// Paste lines of text from a place on
+    PasteLyrics(f64),
+    ToggleLyrics,
     /// Put a scratch pad (None: the song) on the timeline
     ShowPad(Option<u32>),
     RenamePad(u32),

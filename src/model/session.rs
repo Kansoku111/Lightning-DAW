@@ -1,4 +1,5 @@
 use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
+use crate::model::lyrics::Lyric;
 use crate::model::markers::Marker;
 use crate::model::mixer::{Group, Scene, SceneRecall};
 use crate::model::pattern::Pattern;
@@ -433,6 +434,14 @@ pub struct Session {
     pub scratch_pads: Vec<ScratchPad>,
     #[serde(default)]
     pub next_pad_id: u32,
+    /// The lyrics track, in song order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lyrics: Vec<Lyric>,
+    #[serde(default)]
+    pub next_lyric_id: u32,
+    /// Whether the lyrics track is shown (a setting, not part of undo)
+    #[serde(default)]
+    pub show_lyrics: bool,
     /// The scratch pad on the timeline instead of the song
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown_pad: Option<u32>,
@@ -475,6 +484,9 @@ impl Session {
             groups_suspended: false,
             scenes: Vec::new(),
             scene_recall: SceneRecall::default(),
+            lyrics: Vec::new(),
+            next_lyric_id: 0,
+            show_lyrics: false,
             scratch_pads: Vec::new(),
             next_pad_id: 0,
             shown_pad: None,
@@ -697,6 +709,7 @@ impl Session {
             || self.suspended_groups != from.suspended_groups
             || self.groups_suspended != from.groups_suspended
             || self.scene_recall != from.scene_recall
+            || self.show_lyrics != from.show_lyrics
             || self.return_on_stop != from.return_on_stop
             || self.loop_follows_selection != from.loop_follows_selection;
         if differs {
@@ -708,6 +721,7 @@ impl Session {
             self.suspended_groups = from.suspended_groups.clone();
             self.groups_suspended = from.groups_suspended;
             self.scene_recall = from.scene_recall;
+            self.show_lyrics = from.show_lyrics;
             self.return_on_stop = from.return_on_stop;
             self.loop_follows_selection = from.loop_follows_selection;
         }

@@ -134,6 +134,9 @@ impl Session {
         for m in &mut self.markers {
             m.beat = map(m.beat);
         }
+        for l in &mut self.lyrics {
+            l.beat = map(l.beat);
+        }
         for at in [&mut self.song_start, &mut self.song_end, &mut self.play_start] {
             if let Some(beat) = at {
                 *beat = map(*beat);

@@ -1031,6 +1031,12 @@ impl LightningDawApp {
             }
         }
         if cmd == EditCmd::Delete {
+            if self.arrange.events.is_empty() {
+                if let Some(id) = self.arrange.selected_lyric.take() {
+                    self.session.lyrics.retain(|l| l.id != id);
+                    return;
+                }
+            }
             if let Some(id) = self.arrange.selected_marker.take() {
                 self.session.markers.retain(|m| m.id != id);
                 return;
@@ -1878,6 +1884,16 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::CreatePattern { track_id, beat } => self.create_pattern(track_id, beat),
+                UiAction::NewLyric(beat) => {
+                    self.prompt = Some(Prompt::new(PromptKind::NewLyric(beat), ""));
+                }
+                UiAction::EditLyric(id) => {
+                    if let Some(l) = self.session.lyrics.iter().find(|l| l.id == id) {
+                        self.prompt = Some(Prompt::new(PromptKind::EditLyric(id), l.text.clone()));
+                    }
+                }
+                UiAction::PasteLyrics(beat) => self.paste_lyrics(beat),
+                UiAction::ToggleLyrics => self.session.show_lyrics = !self.session.show_lyrics,
                 UiAction::ShowPad(pad) => self.show_pad(pad),
                 UiAction::DeletePad(id) => self.delete_pad(id),
                 UiAction::RenamePad(id) => {

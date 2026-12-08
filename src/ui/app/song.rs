@@ -198,6 +198,39 @@ impl LightningDawApp {
         self.history_dirty = true;
     }
 
+    /// Alt+Return: the selected lyric moves to the cursor and the next one is
+    /// selected, so a whole text can be put in place while the song plays.
+    pub(super) fn align_lyric(&mut self) {
+        let at = self.engine.transport_position();
+        let selected = self
+            .arrange
+            .selected_lyric
+            .filter(|id| self.session.lyrics.iter().any(|l| l.id == *id));
+        let Some(id) = selected else {
+            // Nothing picked: start with the lyric at the cursor
+            self.arrange.selected_lyric = self
+                .session
+                .lyric_at(at)
+                .or_else(|| self.session.lyrics.first().map(|l| l.id));
+            if self.arrange.selected_lyric.is_none() {
+                self.status_message = "歌詞がありません".to_string();
+            }
+            self.session.show_lyrics = true;
+            return;
+        };
+        self.arrange.selected_lyric = self.session.align_lyric(id, at);
+        self.session.show_lyrics = true;
+        self.history_dirty = true;
+    }
+
+    pub(super) fn paste_lyrics(&mut self, beat: f64) {
+        self.song_window = Some(SongWindow::Lyrics {
+            text: String::new(),
+            beat,
+            fresh: true,
+        });
+    }
+
     pub(super) fn open_add_tracks(&mut self) {
         self.song_window = Some(SongWindow::AddTracks {
             new: new_tracks_defaults(),
@@ -275,6 +308,11 @@ impl LightningDawApp {
             SongRequest::AddTracks(new) => self.add_new_tracks(new),
             SongRequest::Setup(setup) => self.apply_song_setup(setup),
             SongRequest::Import(import) => self.import_from_song(*import),
+            SongRequest::Lyrics { text, beat } => {
+                let made = self.session.add_lines(beat, &text);
+                self.arrange.selected_lyric = made.first().copied();
+                self.session.show_lyrics = true;
+            }
             SongRequest::Close { save } => {
                 if !save || self.save_current() {
                     self.finish_close();

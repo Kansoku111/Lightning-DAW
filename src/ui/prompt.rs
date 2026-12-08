@@ -19,6 +19,8 @@ pub enum PromptKind {
     /// Name of the copy Save New Version writes
     NewVersion,
     RenamePad(u32),
+    NewLyric(f64),
+    EditLyric(u32),
 }
 
 pub struct Prompt {
@@ -53,6 +55,7 @@ pub fn draw_prompt(ctx: &Context, prompt: &mut Option<Prompt>) -> Option<(Prompt
         PromptKind::RenameScene(_) => "シーン名",
         PromptKind::NewVersion => "バージョン名",
         PromptKind::RenamePad(_) => "スクラッチパッド名",
+        PromptKind::NewLyric(_) | PromptKind::EditLyric(_) => "歌詞",
     };
     let mut open = true;
     let mut done = false;

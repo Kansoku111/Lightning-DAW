@@ -33,6 +33,7 @@ const TWO_LINE_H: f32 = 44.0;
 const PPB_RANGE: (f32, f32) = (1.5, 400.0);
 /// Marker lane under the ruler, shown while the song has markers
 const MARKER_H: f32 = 15.0;
+const LYRIC_H: f32 = 18.0;
 const SCROLLBAR_H: f32 = 10.0;
 const CLIP_HEAD_H: f32 = 13.0;
 const EDGE_GRAB: f32 = 6.0;
@@ -62,6 +63,8 @@ pub struct ArrangeState {
     /// Marker picked with the mouse (Del removes it)
     pub selected_marker: Option<u32>,
     marker_drag: Option<MarkerRef>,
+    /// Align Lyrics and Delete act on this one
+    pub selected_lyric: Option<u32>,
     renaming: Option<TrackId>,
     drag: Option<ClipDrag>,
     loop_drag: Option<LoopDrag>,
@@ -455,6 +458,7 @@ impl Default for ArrangeState {
             follow: true,
             selected_marker: None,
             marker_drag: None,
+            selected_lyric: None,
             renaming: None,
             drag: None,
             loop_drag: None,
@@ -677,16 +681,22 @@ pub fn draw_arrange(
     } else {
         MARKER_H
     };
+    let lyric_h = if session.show_lyrics { LYRIC_H } else { 0.0 };
+    let top_h = RULER_H + marker_h + lyric_h;
     let heads = Rect::from_min_max(
-        Pos2::new(full.left(), full.top() + RULER_H + marker_h),
+        Pos2::new(full.left(), full.top() + top_h),
         Pos2::new(full.left() + TRACK_HEAD_W, full.bottom()),
     );
+    // A lyric stays selected while the cursor is moved on the ruler
+    if pressed && press_pos.is_some_and(|p| full.contains(p) && p.y >= heads.top()) {
+        st.selected_lyric = None;
+    }
     let ruler = Rect::from_min_max(
         Pos2::new(heads.right() + 1.0, full.top()),
         Pos2::new(full.right(), full.top() + RULER_H),
     );
     let lanes = Rect::from_min_max(
-        Pos2::new(ruler.left(), ruler.bottom() + marker_h),
+        Pos2::new(ruler.left(), full.top() + top_h),
         Pos2::new(full.right(), full.bottom() - SCROLLBAR_H),
     );
     let corner = Rect::from_min_max(full.min, Pos2::new(heads.right(), heads.top()));
@@ -1761,9 +1771,17 @@ pub fn draw_arrange(
     if marker_h > 0.0 {
         let lane = Rect::from_min_max(
             Pos2::new(ruler.left(), ruler.bottom()),
-            Pos2::new(ruler.right(), lanes.top()),
+            Pos2::new(ruler.right(), ruler.bottom() + marker_h),
         );
         marker_lane(ui, session, st, lane, &x_of, &beat_at, &snap, actions);
+    }
+    if lyric_h > 0.0 {
+        let lane = Rect::from_min_max(
+            Pos2::new(ruler.left(), lanes.top() - lyric_h),
+            Pos2::new(ruler.right(), lanes.top()),
+        );
+        let singing = session.lyric_at(cx.playhead).filter(|_| cx.playing);
+        lyric_lane(ui, session, st, lane, singing, &x_of, &beat_at, &snap, actions);
     }
     if session.play_start_enabled {
         play_start_flag(ui, session, st, ruler, &x_of, &beat_at, &snap);
@@ -1854,9 +1872,20 @@ pub fn draw_arrange(
 
     // Corner above the track list: add track
     painter.rect_filled(corner, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    if lyric_h > 0.0 {
+        painter.text(
+            Pos2::new(corner.right() - 8.0, corner.bottom() - lyric_h / 2.0),
+            Align2::RIGHT_CENTER,
+            "歌詞",
+            FontId::proportional(10.0),
+            S1Colors::TEXT_MUTED,
+        );
+    }
+    // The buttons stay level with the ruler; the lanes under it label themselves
+    let buttons = Rect::from_min_size(corner.min, Vec2::new(corner.width(), RULER_H));
     let mut cui = ui.new_child(
         UiBuilder::new()
-            .max_rect(corner.shrink2(Vec2::new(6.0, 2.0)))
+            .max_rect(buttons.shrink2(Vec2::new(6.0, 2.0)))
             .layout(Layout::left_to_right(Align::Center)),
     );
     flat_widgets(&mut cui);
@@ -2059,6 +2088,114 @@ fn marker_lane(
             text,
             Color32::BLACK,
         );
+    }
+}
+
+/// The lyrics track: double-click to write, drag to move.
+#[allow(clippy::too_many_arguments)]
+fn lyric_lane(
+    ui: &mut Ui,
+    session: &mut Session,
+    st: &mut ArrangeState,
+    lane: Rect,
+    singing: Option<u32>,
+    x_of: &impl Fn(f64) -> f32,
+    beat_at: &impl Fn(f32) -> f64,
+    snap: &impl Fn(f64) -> f64,
+    actions: &mut Vec<UiAction>,
+) {
+    let p = ui.painter_at(lane);
+    p.rect_filled(lane, CornerRadius::ZERO, S1Colors::BG_DEEP);
+    p.line_segment(
+        [lane.left_bottom(), lane.right_bottom()],
+        Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
+    );
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let back = ui.interact(lane, Id::new("lyric_lane"), Sense::click());
+    if let Some(pos) = pointer {
+        let beat = snap(beat_at(pos.x)).max(0.0);
+        if back.double_clicked() {
+            actions.push(UiAction::NewLyric(beat));
+        }
+        if back.secondary_clicked() {
+            ui.data_mut(|d| d.insert_temp(back.id, beat));
+        }
+    }
+    let at: f64 = ui.data(|d| d.get_temp(back.id)).unwrap_or(0.0);
+    back.context_menu(|ui| {
+        if ui.button("歌詞を追加…").clicked() {
+            actions.push(UiAction::NewLyric(at));
+            ui.close_menu();
+        }
+        if ui.button("テキストを貼り付け…").clicked() {
+            actions.push(UiAction::PasteLyrics(at));
+            ui.close_menu();
+        }
+    });
+
+    let lyrics = session.lyrics.clone();
+    let mut remove = None;
+    for (i, lyric) in lyrics.iter().enumerate() {
+        let x = x_of(lyric.beat);
+        let text = p.layout_no_wrap(
+            lyric.text.clone(),
+            FontId::proportional(10.5),
+            S1Colors::TEXT_PRIMARY,
+        );
+        // Up to the next lyric
+        let room = lyrics
+            .get(i + 1)
+            .map_or(f32::MAX, |n| (x_of(n.beat) - x - 1.0).max(6.0));
+        let r = Rect::from_min_size(
+            Pos2::new(x, lane.top() + 1.0),
+            Vec2::new((text.size().x + 8.0).min(room), lane.height() - 3.0),
+        );
+        let visible = r.intersect(lane);
+        if visible.width() <= 0.0 {
+            continue;
+        }
+        let resp = ui.interact(visible, Id::new(("lyric", lyric.id)), Sense::click_and_drag());
+        if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+            st.selected_lyric = Some(lyric.id);
+            st.events.clear();
+        }
+        if let (true, Some(pos)) = (resp.dragged(), pointer) {
+            if let Some(l) = session.lyrics.iter_mut().find(|l| l.id == lyric.id) {
+                l.beat = snap(beat_at(pos.x)).max(0.0);
+            }
+        }
+        if resp.drag_stopped() {
+            session.sort_lyrics();
+        }
+        if resp.double_clicked() {
+            actions.push(UiAction::EditLyric(lyric.id));
+        }
+        resp.context_menu(|ui| {
+            if ui.button("編集").clicked() {
+                actions.push(UiAction::EditLyric(lyric.id));
+                ui.close_menu();
+            }
+            if ui.button("削除").clicked() {
+                remove = Some(lyric.id);
+                ui.close_menu();
+            }
+        });
+        let fill = if st.selected_lyric == Some(lyric.id) {
+            S1Colors::ACCENT_BLUE
+        } else if singing == Some(lyric.id) {
+            Color32::from_gray(110)
+        } else {
+            Color32::from_gray(62)
+        };
+        p.rect_filled(r, CornerRadius::same(2), fill);
+        p.with_clip_rect(visible).galley(
+            Pos2::new(r.left() + 4.0, r.center().y - text.size().y / 2.0),
+            text,
+            S1Colors::TEXT_PRIMARY,
+        );
+    }
+    if let Some(id) = remove {
+        session.lyrics.retain(|l| l.id != id);
     }
 }
 

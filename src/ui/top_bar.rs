@@ -196,6 +196,10 @@ pub fn draw_top_bar(
                     actions.push(UiAction::Cmd(Cmd::Console));
                     ui.close_menu();
                 }
+                if ui.button(check(session.show_lyrics, "歌詞")).clicked() {
+                    actions.push(UiAction::ToggleLyrics);
+                    ui.close_menu();
+                }
                 ui.separator();
                 let narrow = command::label("Narrow コンソール", Cmd::NarrowConsole);
                 if ui.button(check(*console_narrow, &narrow)).clicked() {

@@ -13,6 +13,12 @@ pub enum SongWindow {
     Import(Box<SongImport>),
     /// Closing a song with unsaved changes
     Close,
+    /// Lines of text for the lyrics track, from `beat` on
+    Lyrics {
+        text: String,
+        beat: f64,
+        fresh: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -47,6 +53,7 @@ pub enum SongRequest {
     Import(Box<SongImport>),
     /// Close, saving first or not
     Close { save: bool },
+    Lyrics { text: String, beat: f64 },
 }
 
 pub fn new_tracks_defaults() -> NewTracks {
@@ -104,6 +111,28 @@ pub fn draw_song_window(
     let mut answer = Answer::Open;
     let mut save = true;
     match current {
+        SongWindow::Lyrics { text, fresh, .. } => {
+            window(ctx, "歌詞を貼り付け", &mut open, |ui| {
+                let edit = ui.add(
+                    TextEdit::multiline(text)
+                        .desired_rows(10)
+                        .desired_width(300.0),
+                );
+                if std::mem::take(fresh) {
+                    edit.request_focus();
+                }
+                // Enter starts a new line here, so only the buttons answer
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Answer::Ok;
+                    }
+                    let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                    if ui.button("キャンセル").clicked() || esc {
+                        answer = Answer::Cancel;
+                    }
+                });
+            });
+        }
         SongWindow::AddTracks { new, fresh } => window(ctx, "トラックを追加", &mut open, |ui| {
             add_tracks_fields(ui, new, std::mem::take(fresh), buses);
             answer = ok_cancel(ui);
@@ -161,6 +190,7 @@ pub fn draw_song_window(
             SongWindow::Setup(setup) => SongRequest::Setup(setup),
             SongWindow::Import(import) => SongRequest::Import(import),
             SongWindow::Close => SongRequest::Close { save },
+            SongWindow::Lyrics { text, beat, .. } => SongRequest::Lyrics { text, beat },
         }),
         _ => {
             *state = None;

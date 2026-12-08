@@ -1,5 +1,6 @@
 pub mod automation;
 pub mod events;
+pub mod lyrics;
 pub mod markers;
 pub mod mixer;
 pub mod pattern;
