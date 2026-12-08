@@ -17,6 +17,8 @@ use crate::ui::selection::Selection;
 use crate::ui::event_fx::draw_event_fx;
 use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::mixer_windows::ScenesWindow;
+use crate::model::song::kind_name;
+use crate::ui::song_windows::SongWindow;
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
 use crate::ui::qwerty::Qwerty;
@@ -45,6 +47,7 @@ mod commands;
 mod events;
 mod mixer;
 mod render;
+mod song;
 mod views;
 
 use views::{Activity, Float, Levels};
@@ -174,6 +177,10 @@ pub struct LightningDawApp {
     key_window: isize,
     /// The preset file each plugin was last set from
     preset_at: HashMap<InsertId, PathBuf>,
+    /// A window of the song as a whole (add tracks, setup, import, closing)
+    song_window: Option<SongWindow>,
+    /// The song as it was last saved or opened, to know about unsaved changes
+    saved: String,
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
 }
@@ -288,6 +295,8 @@ impl LightningDawApp {
             group_held: HashMap::new(),
             key_window: 0,
             preset_at: HashMap::new(),
+            song_window: None,
+            saved: String::new(),
             plugin_latency: HashMap::new(),
         };
 
@@ -335,6 +344,7 @@ impl LightningDawApp {
         }
 
         app.reset_history();
+        app.mark_saved();
         app
     }
 
@@ -770,18 +780,62 @@ impl LightningDawApp {
         }
     }
 
-    fn save_session_as(&mut self) {
+    /// Asks where to save. Returns true when the song was written.
+    fn save_session_as(&mut self) -> bool {
         self.capture_all_plugin_states();
-        if let Some(path) = rfd::FileDialog::new()
+        let picked = rfd::FileDialog::new()
             .add_filter("Lightning Session", &["ldaw"])
             .set_file_name(format!("{}.ldaw", self.session.display_name()))
-            .save_file()
-        {
-            match self.session.save_to_file(path) {
-                Ok(()) => self.status_message = "セッションを保存しました".to_string(),
-                Err(e) => self.status_message = format!("保存エラー: {}", e),
+            .save_file();
+        picked.is_some_and(|path| self.write_song(path))
+    }
+
+    /// Saves to the song's own file, asking for one the first time.
+    fn save_current(&mut self) -> bool {
+        let Some(path) = self.session.file_path.clone() else {
+            return self.save_session_as();
+        };
+        self.capture_all_plugin_states();
+        self.write_song(path)
+    }
+
+    fn write_song(&mut self, path: PathBuf) -> bool {
+        match self.session.save_to_file(path) {
+            Ok(()) => {
+                self.mark_saved();
+                self.status_message = "セッションを保存しました".to_string();
+                true
+            }
+            Err(e) => {
+                self.status_message = format!("保存エラー: {}", e);
+                false
             }
         }
+    }
+
+    /// Replaces the song with an empty one. Returns false while that is not
+    /// possible.
+    fn new_song(&mut self) -> bool {
+        if self.song_switch_blocked() {
+            return false;
+        }
+        let keep_audio_cfg = self.session.audio_config.clone();
+        self.session = Session::new_song();
+        self.session.audio_config = keep_audio_cfg;
+        self.engine.sync_session(&self.session);
+        self.retire_all_plugins();
+        self.test_note_off_at = None;
+        self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+        self.instantiate_all_session_plugins();
+        self.editor.clip = None;
+        self.arrange.events.clear();
+        self.forget_song_windows();
+        self.engine.transport_stop();
+        self.engine.transport_locate(0.0);
+        self.reset_history();
+        self.mark_saved();
+        self.status_message = "新規ソング".to_string();
+        true
     }
 
     /// Replaces the current session with a file (keeps the audio settings).
@@ -807,6 +861,7 @@ impl LightningDawApp {
         self.scenes = None;
         self.console_page = 0;
         self.group_held.clear();
+        self.song_window = None;
     }
 
     fn load_session(&mut self, path: PathBuf, instantiate: bool) {
@@ -839,7 +894,9 @@ impl LightningDawApp {
                     self.instantiate_all_session_plugins();
                 }
                 self.reset_history();
-                self.status_message = format!("セッションを読み込みました: {}", self.session.name);
+                self.mark_saved();
+                self.status_message =
+                    format!("セッションを読み込みました: {}", self.session.display_name());
             }
             Err(e) => self.status_message = format!("読込エラー: {}", e),
         }
@@ -1642,20 +1699,7 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::AddTrack(kind) => {
-                    let prefix = match kind {
-                        TrackKind::Audio => "Audio",
-                        TrackKind::Instrument => "Inst",
-                        TrackKind::FxBus => "FX Bus",
-                        TrackKind::Master => "Main",
-                    };
-                    let mut n = 1usize;
-                    let default_name = loop {
-                        let cand = format!("{} {}", prefix, n);
-                        if !self.session.tracks.iter().any(|t| t.name == cand) {
-                            break cand;
-                        }
-                        n += 1;
-                    };
+                    let default_name = self.session.free_track_name(kind_name(kind));
                     let tr = self.session.create_track(default_name, kind);
                     self.selected_track_id = tr.id;
                     self.session.tracks.push(tr);
@@ -1730,40 +1774,16 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::NewSong => {
-                    if self.song_switch_blocked() {
-                        continue;
-                    }
-                    let keep_audio_cfg = self.session.audio_config.clone();
-                    self.session = Session::new_song();
-                    self.session.audio_config = keep_audio_cfg;
-                    self.engine.sync_session(&self.session);
-                    self.retire_all_plugins();
-                    self.test_note_off_at = None;
-                    self.selected_track_id =
-                        self.session.tracks.first().map(|t| t.id).unwrap_or(0);
-                    self.instantiate_all_session_plugins();
-                    self.editor.clip = None;
-                    self.arrange.events.clear();
-                    self.forget_song_windows();
-                    self.engine.transport_stop();
-                    self.engine.transport_locate(0.0);
-                    self.reset_history();
-                    self.status_message = "新規ソング".to_string();
+                    self.new_song();
                 }
                 UiAction::SaveSession => {
-                    self.capture_all_plugin_states();
-                    if let Some(path) = self.session.file_path.clone() {
-                        match self.session.save_to_file(path) {
-                            Ok(()) => self.status_message = "セッションを保存しました".to_string(),
-                            Err(e) => self.status_message = format!("保存エラー: {}", e),
-                        }
-                    } else {
-                        self.save_session_as();
-                    }
+                    self.save_current();
                 }
                 UiAction::SaveSessionAs => {
                     self.save_session_as();
                 }
+                UiAction::CloseSong => self.close_song(),
+                UiAction::ImportSongData => self.pick_song_to_import(),
                 UiAction::OpenSession => {
                     if self.song_switch_blocked() {
                         continue;
@@ -2314,6 +2334,7 @@ impl eframe::App for LightningDawApp {
         );
         self.draw_render_windows(ctx);
         self.draw_mixer_windows(ctx, &open_editor_ids, &mut actions);
+        self.draw_song_windows(ctx);
 
         // Floating drag-and-drop ghost pill
         let ghost = self

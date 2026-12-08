@@ -1,0 +1,266 @@
+//! The song as a whole: tracks added in numbers, song setup, closing, versions
+//! and bringing tracks in from another song.
+
+use super::LightningDawApp;
+use crate::model::markers::parse_position;
+use crate::model::session::{AudioConfig, InsertId, Session, TrackId, TrackKind};
+use crate::model::song::{next_version, version_path, NewTracks};
+use crate::ui::format_bbt;
+use crate::ui::prompt::{Prompt, PromptKind};
+use crate::ui::song_windows::{
+    draw_song_window, new_tracks_defaults, SongImport, SongRequest, SongSetup, SongWindow,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+/// What of a song counts as a change: not the audio device, and not which
+/// instrument is listening to the keyboard.
+fn fingerprint(session: &Session) -> String {
+    let mut s = session.clone();
+    s.audio_config = AudioConfig::default();
+    for t in &mut s.tracks {
+        if t.kind == TrackKind::Instrument {
+            t.arm = false;
+            t.monitor = false;
+        }
+    }
+    serde_json::to_string(&s).unwrap_or_default()
+}
+
+impl LightningDawApp {
+    /// The song now counts as unchanged.
+    pub(super) fn mark_saved(&mut self) {
+        self.capture_all_plugin_states();
+        self.saved = fingerprint(&self.session);
+    }
+
+    /// Ctrl+W: asks about unsaved changes, then leaves an empty song.
+    pub(super) fn close_song(&mut self) {
+        if self.song_switch_blocked() {
+            return;
+        }
+        self.capture_all_plugin_states();
+        if fingerprint(&self.session) != self.saved {
+            self.song_window = Some(SongWindow::Close);
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        if self.new_song() {
+            self.status_message = "ソングを閉じました".to_string();
+        }
+    }
+
+    /// Ctrl+Shift+Alt+S: a copy of the song as it is now, kept beside it. The
+    /// open song stays the one being worked on.
+    pub(super) fn ask_new_version(&mut self) {
+        if self.session.file_path.is_none() && !self.save_current() {
+            return;
+        }
+        if let Some(song) = &self.session.file_path {
+            self.prompt = Some(Prompt::new(PromptKind::NewVersion, next_version(song)));
+        }
+    }
+
+    pub(super) fn save_version(&mut self, version: &str) {
+        let Some(song) = self.session.file_path.clone() else {
+            return;
+        };
+        if version.trim().is_empty() {
+            return;
+        }
+        self.capture_all_plugin_states();
+        let path = version_path(&song, version);
+        let mut copy = self.session.clone();
+        let saved = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|()| copy.save_to_file(path.clone()));
+        self.status_message = match saved {
+            Ok(()) => format!("バージョンを保存しました: {}", path.display()),
+            Err(e) => format!("保存エラー: {}", e),
+        };
+    }
+
+    /// Ctrl+Shift+I: picks a song; the window then asks what to bring in.
+    pub(super) fn pick_song_to_import(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Lightning Session", &["ldaw"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.open_import(path);
+        }
+    }
+
+    fn open_import(&mut self, path: PathBuf) {
+        match Session::load_from_file(path) {
+            Ok(song) => {
+                self.song_window = Some(SongWindow::Import(Box::new(SongImport::new(song))));
+            }
+            Err(e) => self.status_message = format!("読込エラー: {}", e),
+        }
+    }
+
+    fn import_from_song(&mut self, import: SongImport) {
+        let picked: Vec<TrackId> = import
+            .tracks
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(id, _)| *id)
+            .collect();
+        let before: HashSet<InsertId> = self.session.all_slots().map(|s| s.id).collect();
+        let syncroom_running = self
+            .session
+            .all_slots()
+            .any(|s| !s.deactivated && s.plugin.is_syncroom());
+        let after = self.selected_for_insert();
+        let made = self
+            .session
+            .import_tracks(&import.song, &picked, &import.options, after);
+        if syncroom_running {
+            // It runs once per process: a second one comes in switched off
+            self.session
+                .all_slots_mut()
+                .filter(|s| !before.contains(&s.id) && s.plugin.is_syncroom())
+                .for_each(|s| s.deactivated = true);
+        }
+        self.show_new_tracks(&made);
+        self.instantiate_all_session_plugins();
+        self.status_message = format!(
+            "{} から {} トラックを読み込みました",
+            import.song.display_name(),
+            made.len()
+        );
+    }
+
+    pub(super) fn open_add_tracks(&mut self) {
+        self.song_window = Some(SongWindow::AddTracks {
+            new: new_tracks_defaults(),
+            fresh: true,
+        });
+    }
+
+    /// New tracks go below the selected one (at the end when Main is selected).
+    fn selected_for_insert(&self) -> Option<TrackId> {
+        Some(self.selected_track_id).filter(|id| *id != self.session.master.id)
+    }
+
+    fn add_new_tracks(&mut self, new: NewTracks) {
+        let after = self.selected_for_insert();
+        let made = self.session.add_tracks(&new, after);
+        self.show_new_tracks(&made);
+        self.status_message = format!("{} トラックを追加しました", made.len());
+    }
+
+    /// New tracks become the selection and scroll into view.
+    fn show_new_tracks(&mut self, made: &[TrackId]) {
+        if let Some(&first) = made.first() {
+            self.select_track(first);
+            self.track_sel.add_all(made.iter().copied());
+            self.arrange.reveal_track = Some(first);
+        }
+        self.engine.sync_session(&self.session);
+    }
+
+    pub(super) fn open_song_setup(&mut self) {
+        let position = |beat: Option<f64>| beat.map(format_bbt).unwrap_or_default();
+        self.song_window = Some(SongWindow::Setup(SongSetup {
+            title: self.session.name.clone(),
+            bpm: self.session.bpm,
+            start: position(self.session.song_start),
+            end: position(self.session.song_end),
+        }));
+    }
+
+    fn apply_song_setup(&mut self, setup: SongSetup) {
+        let title = setup.title.trim();
+        if !title.is_empty() {
+            self.session.name = title.to_string();
+        }
+        self.session.bpm = setup.bpm;
+        let start = typed_marker(&setup.start, self.session.song_start, setup.bpm);
+        let end = typed_marker(&setup.end, self.session.song_end, setup.bpm);
+        match (start, end) {
+            (Ok(start), Ok(end)) if !matches!((start, end), (Some(a), Some(b)) if b <= a) => {
+                self.session.song_start = start;
+                self.session.song_end = end;
+            }
+            (Ok(_), Ok(_)) => self.status_message = "終了は開始より後にしてください".to_string(),
+            _ => self.status_message = "位置が読めません".to_string(),
+        }
+        self.engine.sync_session(&self.session);
+    }
+
+    pub(super) fn draw_song_windows(&mut self, ctx: &egui::Context) {
+        if self.song_window.is_none() {
+            return;
+        }
+        let buses: Vec<(TrackId, String)> = self
+            .session
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::FxBus)
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
+        let name = self.session.display_name();
+        let Some(request) = draw_song_window(ctx, &mut self.song_window, &name, &buses) else {
+            return;
+        };
+        match request {
+            SongRequest::AddTracks(new) => self.add_new_tracks(new),
+            SongRequest::Setup(setup) => self.apply_song_setup(setup),
+            SongRequest::Import(import) => self.import_from_song(*import),
+            SongRequest::Close { save } => {
+                if !save || self.save_current() {
+                    self.finish_close();
+                }
+                return;
+            }
+        }
+        self.history_dirty = true;
+    }
+}
+
+/// A start or end marker as typed: empty removes it, an unchanged text keeps the
+/// exact position (the text only shows sixteenths).
+fn typed_marker(text: &str, old: Option<f64>, bpm: f32) -> Result<Option<f64>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if old.is_some_and(|beat| format_bbt(beat) == text) {
+        return Ok(old);
+    }
+    parse_position(text, bpm).map(Some).ok_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_markers() {
+        // Off the grid: shown as 2.1.1, and left alone when not retyped
+        assert_eq!(typed_marker("2.1.1", Some(4.1), 120.0), Ok(Some(4.1)));
+        assert_eq!(typed_marker("3", Some(4.1), 120.0), Ok(Some(8.0)));
+        assert_eq!(typed_marker("  ", Some(4.0), 120.0), Ok(None));
+        assert_eq!(typed_marker("0", None, 120.0), Err(()));
+    }
+
+    #[test]
+    fn listening_instrument_is_not_a_change() {
+        let mut s = Session::new_song();
+        let t = s.create_track("Inst", TrackKind::Instrument);
+        let id = t.id;
+        s.tracks.push(t);
+        let saved = fingerprint(&s);
+        s.find_track_mut(id).unwrap().arm = true;
+        s.audio_config.buffer_size += 1;
+        assert_eq!(fingerprint(&s), saved);
+        s.bpm += 1.0;
+        assert_ne!(fingerprint(&s), saved);
+    }
+}

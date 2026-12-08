@@ -9,4 +9,5 @@ pub mod render;
 pub mod range;
 pub mod ripple;
 pub mod session;
+pub mod song;
 pub mod takes;

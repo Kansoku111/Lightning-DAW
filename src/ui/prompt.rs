@@ -16,6 +16,8 @@ pub enum PromptKind {
     SuspendGroup,
     RenameGroup(u32),
     RenameScene(usize),
+    /// Name of the copy Save New Version writes
+    NewVersion,
 }
 
 pub struct Prompt {
@@ -48,6 +50,7 @@ pub fn draw_prompt(ctx: &Context, prompt: &mut Option<Prompt>) -> Option<(Prompt
         PromptKind::SuspendGroup => "グループ番号 / 名前",
         PromptKind::RenameGroup(_) => "グループ名",
         PromptKind::RenameScene(_) => "シーン名",
+        PromptKind::NewVersion => "バージョン名",
     };
     let mut open = true;
     let mut done = false;

@@ -16,6 +16,7 @@ pub mod qwerty;
 pub mod record_panel;
 pub mod selection;
 pub mod settings_modal;
+pub mod song_windows;
 pub mod top_bar;
 pub mod zoom;
 
@@ -277,6 +278,9 @@ pub enum UiAction {
     Scene(SceneAction),
     /// Ask for a group's new name
     RenameGroup(u32),
+    CloseSong,
+    /// File dialog, then the window that picks what to bring in
+    ImportSongData,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -291,6 +295,12 @@ pub enum SceneAction {
 }
 
 pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
+    let several = command::label("トラックを追加…", command::Cmd::AddTracks);
+    if ui.button(several).clicked() {
+        actions.push(UiAction::Cmd(command::Cmd::AddTracks));
+        ui.close_menu();
+    }
+    ui.separator();
     for (label, kind) in [
         ("Audio トラック", TrackKind::Audio),
         ("Instrument トラック", TrackKind::Instrument),

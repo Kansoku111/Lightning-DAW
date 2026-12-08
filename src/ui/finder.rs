@@ -126,7 +126,7 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
                         | NextChannel | RemoveTrack | UndoVisibility | RedoVisibility | Undo | Redo
                         | ChannelEditor | GroupTracks | DissolveGroup | NextBank | PreviousBank
                         | Scenes | Scene(_) | SuspendAllGroups | SuspendGroup
-                        | SuspendGroupNumber(_) | NextPreset | PreviousPreset
+                        | SuspendGroupNumber(_) | NextPreset | PreviousPreset | AddTracks
                 )
         }
         Place::Browser => matches!(

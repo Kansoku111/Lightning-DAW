@@ -46,6 +46,10 @@ impl LightningDawApp {
             if typing && cmd != Cmd::Save {
                 continue;
             }
+            // A song window is answered first: its Enter must not start playback
+            if self.song_window.is_some() && cmd != Cmd::Cancel {
+                continue;
+            }
             let area = self.focused_area();
             self.key_window = press.window;
             self.run(cmd, area, actions);
@@ -78,6 +82,11 @@ impl LightningDawApp {
             Cmd::ImportFile => actions.push(UiAction::ImportAudioDialog),
             Cmd::Save => actions.push(UiAction::SaveSession),
             Cmd::Options => self.show_settings = true,
+            Cmd::SongSetup => self.open_song_setup(),
+            Cmd::CloseSong => actions.push(UiAction::CloseSong),
+            Cmd::SaveNewVersion => self.ask_new_version(),
+            Cmd::ImportSongData => actions.push(UiAction::ImportSongData),
+            Cmd::AddTracks => self.open_add_tracks(),
             Cmd::Quit => self.quit_requested = true,
 
             // ---- View ----
@@ -627,6 +636,7 @@ impl LightningDawApp {
                     group.name = text.trim().to_string();
                 }
             }
+            PromptKind::NewVersion => self.save_version(text),
             PromptKind::RenameScene(index) => {
                 let scene = self.session.scenes.get_mut(index);
                 if let Some(scene) = scene.filter(|_| !text.trim().is_empty()) {
@@ -855,6 +865,7 @@ impl LightningDawApp {
             || self.export.take().is_some()
             || self.event_fx.take().is_some()
             || self.scenes.take().is_some()
+            || self.song_window.take().is_some()
             || std::mem::take(&mut self.channel_editor)
             || self.arrange.lane.cancel(&mut self.session)
             || self.arrange.cancel_drag(&mut self.session)

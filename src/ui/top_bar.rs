@@ -75,6 +75,10 @@ pub fn draw_top_bar(
                     actions.push(UiAction::OpenSession);
                     ui.close_menu();
                 }
+                if ui.button(command::label("閉じる", Cmd::CloseSong)).clicked() {
+                    actions.push(UiAction::CloseSong);
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui.button(command::label("保存", Cmd::Save)).clicked() {
                     actions.push(UiAction::SaveSession);
@@ -84,6 +88,11 @@ pub fn draw_top_bar(
                     actions.push(UiAction::SaveSessionAs);
                     ui.close_menu();
                 }
+                let version = command::label("別バージョンとして保存…", Cmd::SaveNewVersion);
+                if ui.button(version).clicked() {
+                    actions.push(UiAction::Cmd(Cmd::SaveNewVersion));
+                    ui.close_menu();
+                }
                 ui.separator();
                 let import = command::label("オーディオファイルを読み込み…", Cmd::ImportFile);
                 if ui.button(import).clicked() {
@@ -91,6 +100,7 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 for (text, cmd) in [
+                    ("別のソングから読み込み…", Cmd::ImportSongData),
                     ("ミックスダウンを書き出し…", Cmd::ExportMixdown),
                     ("ステムを書き出し…", Cmd::ExportStems),
                 ] {
@@ -100,6 +110,10 @@ pub fn draw_top_bar(
                     }
                 }
                 ui.separator();
+                if ui.button(command::label("ソング設定…", Cmd::SongSetup)).clicked() {
+                    actions.push(UiAction::Cmd(Cmd::SongSetup));
+                    ui.close_menu();
+                }
                 if ui.button(command::label("オプション…", Cmd::Options)).clicked() {
                     *show_settings = true;
                     ui.close_menu();

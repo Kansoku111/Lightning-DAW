@@ -91,21 +91,7 @@ pub fn reversed(data: &AudioData, offset_sec: f64, length_sec: f64) -> AudioData
 
 /// A file name in `dir` that is not taken: "name.wav", "name (2).wav", ...
 pub fn free_wav_path(dir: &Path, name: &str) -> PathBuf {
-    let safe: String = name
-        .chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
-        .collect();
-    let safe = match safe.trim().trim_end_matches('.') {
-        "" => "Audio",
-        s => s,
-    };
-    let mut path = dir.join(format!("{safe}.wav"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{safe} ({n}).wav"));
-        n += 1;
-    }
-    path
+    crate::model::song::free_path(dir, name, "wav", "Audio")
 }
 
 /// Writes `data` as a new file in `dir` and keeps it in the pool.
