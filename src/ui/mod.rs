@@ -1,6 +1,7 @@
 pub mod app;
 pub mod arrange;
 pub mod browser;
+pub mod command;
 pub mod console;
 pub mod inspector;
 pub mod keys;
@@ -41,6 +42,12 @@ pub enum EditCmd {
     DuplicateShared,
     /// Move the selection to the song cursor
     MoveToCursor,
+    /// Nudge up / down (editor: a semitone)
+    NudgeVertical { up: bool },
+    /// Move the selected notes by semitones
+    Transpose(i8),
+    /// Quantize halfway to the grid
+    QuantizeHalf,
 }
 
 /// Track color swatches (shared by the console, arrange and inspector menus).
@@ -185,6 +192,8 @@ pub enum UiAction {
     /// None = the area that was used last
     Edit(EditCmd, Option<EditArea>),
     ToggleRecord,
+    /// A command picked from a menu or button
+    Cmd(command::Cmd),
 }
 
 pub fn add_track_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {

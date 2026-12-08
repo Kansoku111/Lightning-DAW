@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
 };
+use crate::ui::command::{self, Cmd};
 use crate::ui::{add_track_menu, track_color_swatches, EditArea, EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
@@ -102,6 +103,15 @@ impl Default for ArrangeState {
 }
 
 impl ArrangeState {
+    /// Grid events snap to: a beat, or a bar when zoomed far out.
+    pub fn snap_unit(&self) -> f64 {
+        if self.px_per_beat >= 9.0 {
+            1.0
+        } else {
+            BEATS_PER_BAR
+        }
+    }
+
     /// Zoom so the song (`end` beats) fills the view (Studio One "Zoom Full").
     pub fn zoom_full(&mut self, end: f64) {
         if let Some(g) = &self.geom {
@@ -235,7 +245,7 @@ pub fn draw_arrange(
     let scroll = st.scroll_beats;
     let x_of = |b: f64| lanes.left() + ((b - scroll) as f32) * ppb;
     let beat_at = |x: f32| scroll + ((x - lanes.left()) / ppb) as f64;
-    let snap_unit = if ppb >= 9.0 { 1.0 } else { BEATS_PER_BAR };
+    let snap_unit = st.snap_unit();
     let free = modifiers.shift || !st.snap;
     let snap = |b: f64| {
         if free {
@@ -389,43 +399,41 @@ pub fn draw_arrange(
                     actions.push(UiAction::OpenClipEditor(cid));
                     ui.close_menu();
                 }
-                for (label, cmd) in [
-                    ("切り取り    Ctrl+X", EditCmd::Cut),
-                    ("コピー    Ctrl+C", EditCmd::Copy),
-                ] {
-                    if ui.button(label).clicked() {
+                for (text, cmd) in [("切り取り", EditCmd::Cut), ("コピー", EditCmd::Copy)] {
+                    if ui.button(command::label(text, Cmd::Edit(cmd))).clicked() {
                         actions.push(UiAction::Edit(cmd, Some(EditArea::Arrange)));
                         ui.close_menu();
                     }
                 }
-                if ui.button("複製    D").clicked() {
+                let dup = command::label("複製", Cmd::Edit(EditCmd::Duplicate));
+                if ui.button(dup).clicked() {
                     actions.push(UiAction::DuplicateClip(cid));
                     ui.close_menu();
                 }
-                if is_midi && ui.button("共有複製    Shift+D").clicked() {
+                let shared = command::label("共有複製", Cmd::Edit(EditCmd::DuplicateShared));
+                if is_midi && ui.button(shared).clicked() {
                     actions.push(UiAction::DuplicateClipShared(cid));
                     ui.close_menu();
                 }
+                let split = command::label("カーソル位置で分割", Cmd::Edit(EditCmd::Split));
                 if ui
-                    .add_enabled(can_split, egui::Button::new("カーソル位置で分割    Alt+X"))
+                    .add_enabled(can_split, egui::Button::new(split))
                     .clicked()
                 {
                     actions.push(UiAction::Edit(EditCmd::Split, Some(EditArea::Arrange)));
                     ui.close_menu();
                 }
+                let mute = if muted { "ミュート解除" } else { "ミュート" };
                 if ui
-                    .button(if muted {
-                        "ミュート解除"
-                    } else {
-                        "ミュート"
-                    })
+                    .button(command::label(mute, Cmd::ToggleEventMute))
                     .clicked()
                 {
                     actions.push(UiAction::ToggleClipMute(cid));
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("削除    Del").clicked() {
+                let delete = command::label("削除", Cmd::Edit(EditCmd::Delete));
+                if ui.button(delete).clicked() {
                     actions.push(UiAction::DeleteClip(cid));
                     ui.close_menu();
                 }
@@ -809,13 +817,13 @@ pub fn draw_arrange(
     .on_hover_text("トラックを追加");
     cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
-            .on_hover_text("スナップ    N")
+            .on_hover_text(command::label("スナップ", Cmd::Snap))
             .clicked()
         {
             st.snap = !st.snap;
         }
         if s1_icon_button(ui, S1Icon::Follow, st.follow, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
-            .on_hover_text("オートスクロール    F")
+            .on_hover_text(command::label("オートスクロール", Cmd::Autoscroll))
             .clicked()
         {
             st.follow = !st.follow;
@@ -1208,7 +1216,7 @@ fn draw_track_header(
         let inst = track.instrument.as_ref().filter(|i| !i.deactivated);
         let open = inst.is_some_and(|i| open_editor_ids.contains(&i.id));
         let resp = s1_icon_button(&mut bui, S1Icon::Keyboard, open, S1Colors::INSTRUMENT_VIOLET, b)
-            .on_hover_text("Shift+F11");
+            .on_hover_text(command::key_of(Cmd::InstrumentEditor));
         if resp.clicked() {
             actions.push(UiAction::SelectTrack(tid));
             if let Some(i) = inst {

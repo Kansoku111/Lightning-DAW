@@ -7,7 +7,6 @@ use crate::model::session::{
 };
 use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState, DropTarget};
 use crate::ui::piano_roll::{draw_piano_roll, EditorState};
-use crate::ui::top_bar::toggle_lower;
 use crate::audio::recorder::Recorder;
 use crate::ui::{EditArea, EditCmd, LowerView};
 use std::path::PathBuf;
@@ -18,7 +17,6 @@ use crate::ui::inspector::draw_inspector;
 use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
-use crate::ui::keys::{self, Numpad};
 use crate::ui::{BrowserState, BrowserTab, UiAction};
 use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
@@ -28,6 +26,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod commands;
 
 struct PeakHoldEntry {
     hold_l: f32,
@@ -66,8 +66,7 @@ pub struct LightningDawApp {
     history_dirty: bool,
     last_area: EditArea,
     clip_clipboard: Option<Clip>,
-    /// Text put on the OS clipboard after a copy, so Ctrl+V reaches us as a paste
-    pending_copy_text: Option<String>,
+    quit_requested: bool,
     recorder: Option<Recorder>,
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
@@ -86,6 +85,8 @@ pub struct LightningDawApp {
 impl LightningDawApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_studio_one_theme(&cc.egui_ctx);
+        // Ctrl++ / Ctrl+- zoom the timeline, not the whole window
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let plugin_cache = PluginCache::load_from_disk();
 
@@ -138,7 +139,7 @@ impl LightningDawApp {
             history_dirty: false,
             last_area: EditArea::Arrange,
             clip_clipboard: None,
-            pending_copy_text: None,
+            quit_requested: false,
             recorder: None,
             dragging_plugin: None,
             new_scan_path_input: String::new(),
@@ -775,7 +776,7 @@ impl LightningDawApp {
     fn apply_edit(&mut self, cmd: EditCmd, area: EditArea) {
         if area == EditArea::Editor {
             if self.lower == Some(LowerView::Editor) && self.editor.clip.is_some() {
-                self.editor.pending_cmd = Some(cmd);
+                self.editor.pending.push(cmd);
             }
             return;
         }
@@ -784,7 +785,6 @@ impl LightningDawApp {
             EditCmd::Copy | EditCmd::Cut => {
                 if let Some((_, c)) = selected.and_then(|id| self.session.find_clip(id)) {
                     self.clip_clipboard = Some(c.clone());
-                    self.pending_copy_text = Some(c.name.clone());
                     if cmd == EditCmd::Cut {
                         self.handle_actions(vec![UiAction::DeleteClip(c.id)]);
                     }
@@ -811,7 +811,11 @@ impl LightningDawApp {
                     self.split_clip(id, self.engine.transport_position());
                 }
             }
-            EditCmd::SelectAll => {}
+            // Editor commands, and selecting all events (one at a time for now)
+            EditCmd::SelectAll
+            | EditCmd::NudgeVertical { .. }
+            | EditCmd::Transpose(_)
+            | EditCmd::QuantizeHalf => {}
             EditCmd::DeselectAll => self.arrange.selected_clip = None,
             EditCmd::Nudge { forward, bar } => {
                 let step = if bar { BEATS_PER_BAR } else { 1.0 };
@@ -1319,6 +1323,11 @@ impl LightningDawApp {
                     self.apply_edit(cmd, area);
                 }
                 UiAction::ToggleRecord => self.toggle_record(),
+                UiAction::Cmd(cmd) => {
+                    let mut more = Vec::new();
+                    self.run(cmd, Some(self.last_area), &mut more);
+                    self.handle_actions(more);
+                }
                 UiAction::RescanPlugins => {
                     self.start_background_scan();
                 }
@@ -1433,6 +1442,15 @@ impl LightningDawApp {
 }
 
 impl eframe::App for LightningDawApp {
+    /// Tab is a Studio One command, not egui's "focus the next button".
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if !ctx.wants_keyboard_input() {
+            raw_input.events.retain(|e| {
+                !matches!(e, egui::Event::Key { key: egui::Key::Tab, .. })
+            });
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(33));
 
@@ -1478,336 +1496,8 @@ impl eframe::App for LightningDawApp {
 
         let was_settings_open = self.show_settings;
         let mut actions = Vec::new();
-        let mut quit = false;
-        let typing = ctx.wants_keyboard_input();
-        let pad = Numpad::take();
-        ctx.input(|i| {
-            // Shortcuts follow the user's Studio One key scheme (user.keyscheme).
-            use egui::{Key, Modifiers};
-            let m = i.modifiers;
-            let none = m.is_none();
-            let ctrl = m.matches_exact(Modifiers::COMMAND);
-            let shift = m.matches_exact(Modifiers::SHIFT);
-            let alt = m.matches_exact(Modifiers::ALT);
-            let ctrl_shift = m.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT);
-            let key = |k: Key| i.key_pressed(k);
-            // Main-row digit (the numpad digit of the same value has other commands)
-            let digit = |k: Key, n: u32| i.key_pressed(k) && !pad.pressed(n);
-
-            if ctrl && key(Key::S) {
-                actions.push(UiAction::SaveSession);
-            }
-            if typing {
-                return;
-            }
-            let pos = self.engine.transport_position();
-            let selected_clip = self.arrange.selected_clip;
-            let in_editor = self.editor.focused && self.lower == Some(LowerView::Editor);
-
-            // ---- View ----
-            if none && key(Key::F2) {
-                toggle_lower(&mut self.lower, LowerView::Editor);
-            }
-            if none && key(Key::F3) {
-                toggle_lower(&mut self.lower, LowerView::Console);
-            }
-            if shift && key(Key::F3) {
-                self.console_narrow = !self.console_narrow;
-            }
-            if none && key(Key::F4) {
-                self.show_inspector = !self.show_inspector;
-            }
-            if none && key(Key::F5) {
-                self.show_browser = !self.show_browser;
-            }
-            if none && key(Key::F6) {
-                self.show_browser = true;
-                self.browser.tab = BrowserTab::Instruments;
-            }
-            if none && key(Key::F7) {
-                self.show_browser = true;
-                self.browser.tab = BrowserTab::Effects;
-            }
-            if shift && key(Key::F11) {
-                if let Some(ins) = self
-                    .session
-                    .find_track(self.selected_track_id)
-                    .and_then(|t| t.instrument.as_ref())
-                {
-                    actions.push(UiAction::OpenPluginEditor {
-                        track_id: self.selected_track_id,
-                        insert_id: ins.id,
-                    });
-                }
-            }
-
-            // ---- File ----
-            if ctrl && key(Key::N) {
-                actions.push(UiAction::NewSong);
-            }
-            if ctrl && key(Key::O) {
-                actions.push(UiAction::OpenSession);
-            }
-            if ctrl_shift && key(Key::O) {
-                actions.push(UiAction::ImportAudioDialog);
-            }
-            if ctrl && key(Key::Comma) {
-                self.show_settings = true;
-            }
-            if ctrl && key(Key::Q) {
-                quit = true;
-            }
-            if none && key(Key::N) {
-                if in_editor {
-                    self.editor.snap = !self.editor.snap;
-                } else {
-                    self.arrange.snap = !self.arrange.snap;
-                }
-            }
-            if none && key(Key::F) {
-                self.arrange.follow = !self.arrange.follow;
-            }
-            if alt && key(Key::Z) {
-                if in_editor {
-                    let part = self.editor.clip.and_then(|id| self.session.find_clip(id));
-                    if let Some((_, c)) = part {
-                        let (start, len) = (c.start, c.length);
-                        self.editor.zoom_full(start, len);
-                    }
-                } else {
-                    let end = self.session.content_end();
-                    self.arrange.zoom_full(end);
-                }
-            }
-
-            // ---- Transport ----
-            if none && key(Key::Space) {
-                self.engine.transport_toggle();
-            }
-            if none && key(Key::Enter) {
-                self.engine.transport_play();
-            }
-            if none && pad.pressed(0) {
-                self.engine.transport_stop();
-            }
-            if none && key(Key::R) {
-                actions.push(UiAction::ToggleRecord);
-            }
-            if none && (pad.pressed(keys::PAD_DECIMAL) || key(Key::Comma) || key(Key::Home)) {
-                actions.push(UiAction::Locate(0.0));
-            }
-            if none && (key(Key::Slash) || pad.pressed(keys::PAD_DIVIDE)) {
-                self.session.loop_enabled = !self.session.loop_enabled;
-            }
-            if none && key(Key::C) {
-                self.session.metronome_enabled = !self.session.metronome_enabled;
-            }
-            // Rewind / forward (Shift: by bar); a held key keeps stepping
-            if (none || shift) && pad.pressed(keys::PAD_SUBTRACT) {
-                actions.push(UiAction::Locate((pos - BEATS_PER_BAR).max(0.0)));
-            }
-            if (none || shift) && pad.pressed(keys::PAD_ADD) {
-                actions.push(UiAction::Locate(pos + BEATS_PER_BAR));
-            }
-            if none && pad.pressed(1) {
-                actions.push(UiAction::Locate(self.session.loop_start));
-            }
-            if none && pad.pressed(2) {
-                actions.push(UiAction::Locate(self.session.loop_end));
-            }
-            if alt && pad.pressed(1) {
-                self.session.loop_start = pos;
-                if self.session.loop_end <= pos {
-                    self.session.loop_end = pos + BEATS_PER_BAR;
-                }
-            }
-            if alt && pad.pressed(2) && pos > 0.0 {
-                self.session.loop_end = pos;
-                if self.session.loop_start >= pos {
-                    self.session.loop_start = (pos - BEATS_PER_BAR).max(0.0);
-                }
-            }
-            let sel_range = selected_clip
-                .and_then(|id| self.session.find_clip(id))
-                .map(|(_, c)| (c.start, c.end()));
-            if let Some((start, end)) = sel_range {
-                // L: locate selection; P / Shift+P: loop the selection
-                if none && key(Key::L) {
-                    actions.push(UiAction::Locate(start));
-                }
-                if (none || shift) && key(Key::P) {
-                    self.session.loop_start = start;
-                    self.session.loop_end = end;
-                    self.session.loop_enabled = true;
-                }
-            }
-
-            // ---- Track / Console ----
-            if none {
-                let sel = self.selected_track_id;
-                if let Some(tr) = self.session.find_track_mut(sel) {
-                    let is_master = tr.kind == TrackKind::Master;
-                    let is_source = matches!(tr.kind, TrackKind::Audio | TrackKind::Instrument);
-                    if key(Key::M) {
-                        tr.mute = !tr.mute;
-                    }
-                    if key(Key::S) && !is_master {
-                        tr.solo = !tr.solo;
-                    }
-                    if key(Key::U) && is_source {
-                        tr.monitor = !tr.monitor;
-                    }
-                }
-                // [ ] and Left / Right: previous / next channel (Main last)
-                let step = (key(Key::CloseBracket) || key(Key::ArrowRight)) as isize
-                    - (key(Key::OpenBracket) || key(Key::ArrowLeft)) as isize;
-                // Up / Down: previous / next track (the editor uses them for notes)
-                let track_step = if in_editor {
-                    0
-                } else {
-                    key(Key::ArrowDown) as isize - key(Key::ArrowUp) as isize
-                };
-                let mut order: Vec<TrackId> = self.session.tracks.iter().map(|t| t.id).collect();
-                for (step, with_main) in [(step, true), (track_step, false)] {
-                    if step == 0 {
-                        continue;
-                    }
-                    if with_main {
-                        order.push(0);
-                    }
-                    if let Some(pos) = order.iter().position(|id| *id == self.selected_track_id) {
-                        let next = (pos as isize + step).clamp(0, order.len() as isize - 1);
-                        self.selected_track_id = order[next as usize];
-                    } else if let Some(&first) = order.first() {
-                        self.selected_track_id = first;
-                    }
-                    order.retain(|id| *id != 0);
-                }
-            }
-            if shift && key(Key::T) && self.selected_track_id != 0 {
-                actions.push(UiAction::DeleteTrack(self.selected_track_id));
-            }
-            if ctrl_shift && key(Key::M) {
-                actions.push(UiAction::ClearAllMutes);
-            }
-            if ctrl_shift && key(Key::S) {
-                actions.push(UiAction::ClearAllSolos);
-            }
-            if ctrl && key(Key::P) {
-                let tid = self.selected_track_id;
-                if self
-                    .session
-                    .find_track(tid)
-                    .is_some_and(|t| t.kind == TrackKind::Instrument)
-                {
-                    actions.push(UiAction::CreateMidiClip {
-                        track_id: tid,
-                        beat: (pos / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
-                    });
-                }
-            }
-            if shift && key(Key::M) {
-                if let Some(id) = selected_clip {
-                    actions.push(UiAction::ToggleClipMute(id));
-                }
-            }
-
-            // ---- Edit ----
-            // Undo / Redo (Studio One: Ctrl+Z, Ctrl+Shift+Z)
-            if ctrl && key(Key::Z) {
-                actions.push(UiAction::Undo);
-            }
-            if ctrl_shift && key(Key::Z) {
-                actions.push(UiAction::Redo);
-            }
-            // Zoom where the user is working: Ctrl++ in, W / Ctrl+- out
-            let zoom = if ctrl && (key(Key::Plus) || key(Key::Equals)) {
-                1.25
-            } else if (none && key(Key::W)) || (ctrl && key(Key::Minus)) {
-                0.8
-            } else {
-                1.0
-            };
-            if zoom != 1.0 {
-                if in_editor {
-                    self.editor.px_per_beat = (self.editor.px_per_beat * zoom).clamp(8.0, 600.0);
-                } else {
-                    self.arrange.px_per_beat = (self.arrange.px_per_beat * zoom).clamp(1.5, 400.0);
-                }
-            }
-            // 1-6: quantize grid 1/1 .. 1/32 (editor)
-            if in_editor && none {
-                for (k, n, grid) in [
-                    (Key::Num1, 1, 4.0),
-                    (Key::Num2, 2, 2.0),
-                    (Key::Num3, 3, 1.0),
-                    (Key::Num4, 4, 0.5),
-                    (Key::Num5, 5, 0.25),
-                    (Key::Num6, 6, 0.125),
-                ] {
-                    if digit(k, n) {
-                        self.editor.grid = grid;
-                    }
-                }
-            }
-            // Edit commands go to the area that was clicked last (arrange or editor)
-            let area = if in_editor {
-                Some(EditArea::Editor)
-            } else if self.arrange.focused {
-                Some(EditArea::Arrange)
-            } else {
-                None
-            };
-            if let Some(area) = area {
-                let mut cmds = Vec::new();
-                for ev in &i.events {
-                    match ev {
-                        egui::Event::Copy => cmds.push(EditCmd::Copy),
-                        egui::Event::Cut => cmds.push(EditCmd::Cut),
-                        egui::Event::Paste(_) => cmds.push(EditCmd::Paste),
-                        _ => {}
-                    }
-                }
-                if ctrl && key(Key::V) && !cmds.contains(&EditCmd::Paste) {
-                    cmds.push(EditCmd::Paste);
-                }
-                if none && key(Key::D) {
-                    cmds.push(EditCmd::Duplicate);
-                }
-                if shift && key(Key::D) {
-                    cmds.push(EditCmd::DuplicateShared);
-                }
-                if ctrl && key(Key::D) {
-                    cmds.push(EditCmd::DeselectAll);
-                }
-                if ctrl && key(Key::A) {
-                    cmds.push(EditCmd::SelectAll);
-                }
-                if alt && key(Key::X) {
-                    cmds.push(EditCmd::Split);
-                }
-                if ctrl && key(Key::L) {
-                    cmds.push(EditCmd::MoveToCursor);
-                }
-                // Nudge: Alt+Left/Right by grid, Ctrl+Alt+Left/Right by bar
-                let ctrl_alt = m.matches_exact(Modifiers::COMMAND | Modifiers::ALT);
-                for (bar, held) in [(false, alt), (true, ctrl_alt)] {
-                    if held && key(Key::ArrowLeft) {
-                        cmds.push(EditCmd::Nudge { forward: false, bar });
-                    }
-                    if held && key(Key::ArrowRight) {
-                        cmds.push(EditCmd::Nudge { forward: true, bar });
-                    }
-                }
-                if none && (key(Key::Delete) || key(Key::Backspace)) {
-                    cmds.push(EditCmd::Delete);
-                }
-                for cmd in cmds {
-                    actions.push(UiAction::Edit(cmd, Some(area)));
-                }
-            }
-        });
-        if quit {
+        let ran_key = self.handle_keys(ctx.wants_keyboard_input(), &mut actions);
+        if std::mem::take(&mut self.quit_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.editor.focused {
@@ -2088,9 +1778,8 @@ impl eframe::App for LightningDawApp {
         self.poll_recording();
         let editor_shown = self.lower == Some(LowerView::Editor) && self.editor.clip.is_some();
         self.editor.release_previews(&self.engine, editor_shown);
-        if let Some(text) = self.pending_copy_text.take() {
-            ctx.copy_text(text);
-        }
+        // Media keys reach us without an egui event
+        let had_actions = had_actions || ran_key;
         let ui_active = had_actions
             || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || !i.events.is_empty());
         if ui_active {

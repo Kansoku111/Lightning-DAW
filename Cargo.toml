@@ -20,11 +20,12 @@ vst3 = "0.3"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "flac", "ogg", "vorbis", "aac", "isomp4"] }
 
 [target.'cfg(windows)'.dependencies]
-# Same winit as eframe; used for the window message hook (numpad keys)
+# Same winit as eframe; used for the window message hook (keyboard shortcuts)
 winit = "0.30"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
     "Win32_System_Com",

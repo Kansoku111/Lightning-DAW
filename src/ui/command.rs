@@ -1,0 +1,266 @@
+//! The commands that have a key: one table with the name shown to the user and the
+//! keys, written the way the user's Studio One key scheme (user.keyscheme) has them.
+//! Keys and menus both run commands from here.
+
+use crate::ui::keys::{Chord, KeyPress};
+use crate::ui::EditCmd;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavMode {
+    Move,
+    /// Shift
+    Extend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    // File
+    NewSong,
+    OpenSong,
+    ImportFile,
+    Save,
+    Options,
+    Quit,
+    // View
+    Editor,
+    Console,
+    NarrowConsole,
+    Inspector,
+    Browser,
+    ShowInstruments,
+    ShowEffects,
+    InstrumentEditor,
+    ZoomIn,
+    ZoomOut,
+    ZoomFull,
+    Snap,
+    Autoscroll,
+    // Transport
+    TogglePlay,
+    Play,
+    Stop,
+    Record,
+    Rewind,
+    Forward,
+    RewindBar,
+    ForwardBar,
+    ReturnToZero,
+    Loop,
+    Click,
+    GotoLoopStart,
+    GotoLoopEnd,
+    SetLoopStart,
+    SetLoopEnd,
+    LocateSelection,
+    LoopSelection,
+    LoopSelectionSnapped,
+    // Tracks and events
+    Mute,
+    Solo,
+    Monitor,
+    PreviousChannel,
+    NextChannel,
+    Nav(Dir, NavMode),
+    RemoveTrack,
+    GlobalMute,
+    GlobalSolo,
+    InsertPart,
+    ToggleEventMute,
+    // Editing
+    Undo,
+    Redo,
+    Edit(EditCmd),
+    /// Quantize grid 1/1 (1) to 1/32 (6)
+    Grid(u8),
+}
+
+/// (command, name, keys). The first key is the one menus show.
+pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
+    (Cmd::NewSong, "新規ソング", &["Ctrl+N"]),
+    (Cmd::OpenSong, "ソングを開く", &["Ctrl+O"]),
+    (Cmd::ImportFile, "オーディオファイルを読み込み", &["Ctrl+Shift+O"]),
+    (Cmd::Save, "保存", &["Ctrl+S"]),
+    (Cmd::Options, "オプション", &["Ctrl+,"]),
+    (Cmd::Quit, "終了", &["Ctrl+Q"]),
+    (Cmd::Editor, "エディタ", &["F2"]),
+    (Cmd::Console, "コンソール", &["F3"]),
+    (Cmd::NarrowConsole, "Narrow コンソール", &["Shift+F3"]),
+    (Cmd::Inspector, "インスペクター", &["F4"]),
+    (Cmd::Browser, "ブラウザ", &["F5"]),
+    (Cmd::ShowInstruments, "ブラウザ: インストゥルメント", &["F6"]),
+    (Cmd::ShowEffects, "ブラウザ: エフェクト", &["F7"]),
+    (Cmd::InstrumentEditor, "インストゥルメントの画面", &["Shift+F11"]),
+    (Cmd::ZoomIn, "拡大", &["Ctrl++", "Ctrl+NumPad+"]),
+    (Cmd::ZoomOut, "縮小", &["W", "Ctrl+-", "Ctrl+NumPad-"]),
+    (Cmd::ZoomFull, "全体を表示", &["Alt+Z"]),
+    (Cmd::Snap, "スナップ", &["N"]),
+    (Cmd::Autoscroll, "オートスクロール", &["F"]),
+    (Cmd::TogglePlay, "再生 / 停止", &["Space", "Play Pause"]),
+    (Cmd::Play, "再生", &["Enter"]),
+    (Cmd::Stop, "停止", &["NumPad0", "Stop"]),
+    // The scheme's "Record" media key has no Windows key code
+    (Cmd::Record, "録音", &["R"]),
+    (Cmd::Rewind, "巻き戻し", &["NumPad-", "Rewind"]),
+    (Cmd::Forward, "早送り", &["NumPad+", "Forward"]),
+    (Cmd::RewindBar, "1小節戻る", &["Shift+NumPad-", "Shift+Rewind"]),
+    (Cmd::ForwardBar, "1小節進む", &["Shift+NumPad+", "Shift+Forward"]),
+    (Cmd::ReturnToZero, "先頭へ", &["NumPad.", ",", "Home"]),
+    (Cmd::Loop, "ループ", &["/", "NumPad/"]),
+    (Cmd::Click, "メトロノーム", &["C"]),
+    (Cmd::GotoLoopStart, "ループの先頭へ", &["NumPad1"]),
+    (Cmd::GotoLoopEnd, "ループの終わりへ", &["NumPad2"]),
+    (Cmd::SetLoopStart, "ループの先頭を今の位置に", &["Alt+NumPad1"]),
+    (Cmd::SetLoopEnd, "ループの終わりを今の位置に", &["Alt+NumPad2"]),
+    (Cmd::LocateSelection, "選択の先頭へ", &["L"]),
+    (Cmd::LoopSelectionSnapped, "選択をループに", &["P"]),
+    (Cmd::LoopSelection, "選択をループに（スナップなし）", &["Shift+P"]),
+    (Cmd::Mute, "トラックをミュート", &["M"]),
+    (Cmd::Solo, "トラックをソロ", &["S"]),
+    (Cmd::Monitor, "モニター", &["U"]),
+    (Cmd::PreviousChannel, "前のチャンネル", &["["]),
+    (Cmd::NextChannel, "次のチャンネル", &["]"]),
+    (Cmd::Nav(Dir::Left, NavMode::Move), "左へ", &["Left Arrow"]),
+    (Cmd::Nav(Dir::Right, NavMode::Move), "右へ", &["Right Arrow"]),
+    (Cmd::Nav(Dir::Up, NavMode::Move), "上へ", &["Up Arrow"]),
+    (Cmd::Nav(Dir::Down, NavMode::Move), "下へ", &["Down Arrow"]),
+    (Cmd::Nav(Dir::Up, NavMode::Extend), "上へ広げる", &["Shift+Up Arrow"]),
+    (Cmd::Nav(Dir::Down, NavMode::Extend), "下へ広げる", &["Shift+Down Arrow"]),
+    (Cmd::RemoveTrack, "トラックを削除", &["Shift+T"]),
+    (Cmd::GlobalMute, "ミュートを全部解除", &["Ctrl+Shift+M"]),
+    (Cmd::GlobalSolo, "ソロを全部解除", &["Ctrl+Shift+S"]),
+    (Cmd::InsertPart, "インストゥルメントパートを作成", &["Ctrl+P"]),
+    (Cmd::ToggleEventMute, "イベントをミュート", &["Shift+M"]),
+    (Cmd::Undo, "元に戻す", &["Ctrl+Z"]),
+    (Cmd::Redo, "やり直す", &["Ctrl+Shift+Z"]),
+    (Cmd::Edit(EditCmd::Cut), "切り取り", &["Ctrl+X"]),
+    (Cmd::Edit(EditCmd::Copy), "コピー", &["Ctrl+C"]),
+    (Cmd::Edit(EditCmd::Paste), "貼り付け", &["Ctrl+V"]),
+    (Cmd::Edit(EditCmd::Duplicate), "複製", &["D"]),
+    (Cmd::Edit(EditCmd::DuplicateShared), "共有複製", &["Shift+D"]),
+    (Cmd::Edit(EditCmd::Split), "カーソル位置で分割", &["Alt+X"]),
+    (Cmd::Edit(EditCmd::MoveToCursor), "カーソル位置へ移動", &["Ctrl+L"]),
+    (Cmd::Edit(EditCmd::Delete), "削除", &["Del", "Backspace"]),
+    (Cmd::Edit(EditCmd::SelectAll), "すべて選択", &["Ctrl+A"]),
+    (Cmd::Edit(EditCmd::DeselectAll), "選択を解除", &["Ctrl+D"]),
+    (Cmd::Edit(EditCmd::Nudge { forward: false, bar: false }), "左へずらす", &["Alt+Left Arrow"]),
+    (Cmd::Edit(EditCmd::Nudge { forward: true, bar: false }), "右へずらす", &["Alt+Right Arrow"]),
+    (Cmd::Edit(EditCmd::Nudge { forward: false, bar: true }), "1小節左へ", &["Ctrl+Alt+Left Arrow"]),
+    (Cmd::Edit(EditCmd::Nudge { forward: true, bar: true }), "1小節右へ", &["Ctrl+Alt+Right Arrow"]),
+    (Cmd::Edit(EditCmd::NudgeVertical { up: true }), "上へずらす", &["Alt+Up Arrow"]),
+    (Cmd::Edit(EditCmd::NudgeVertical { up: false }), "下へずらす", &["Alt+Down Arrow"]),
+    (Cmd::Edit(EditCmd::QuantizeHalf), "クオンタイズ 50%", &["Alt+Q"]),
+    (Cmd::Grid(1), "グリッド 1/1", &["1"]),
+    (Cmd::Grid(2), "グリッド 1/2", &["2"]),
+    (Cmd::Grid(3), "グリッド 1/4", &["3"]),
+    (Cmd::Grid(4), "グリッド 1/8", &["4"]),
+    (Cmd::Grid(5), "グリッド 1/16", &["5"]),
+    (Cmd::Grid(6), "グリッド 1/32", &["6"]),
+];
+
+/// The command the pressed key is bound to.
+pub fn lookup(press: &KeyPress) -> Option<Cmd> {
+    COMMANDS.iter().find_map(|(cmd, _, keys)| {
+        keys.iter()
+            .any(|k| Chord::parse(k).is_some_and(|c| c.matches(press)))
+            .then_some(*cmd)
+    })
+}
+
+/// The key shown for a command ("" when it has none).
+pub fn key_of(cmd: Cmd) -> &'static str {
+    COMMANDS
+        .iter()
+        .find(|(c, _, _)| *c == cmd)
+        .and_then(|(_, _, keys)| keys.first().copied())
+        .unwrap_or("")
+}
+
+/// Menu text: the label and its key.
+pub fn label(text: &str, cmd: Cmd) -> String {
+    match key_of(cmd) {
+        "" => text.to_string(),
+        key => format!("{}    {}", text, key),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_parses_and_is_bound_once() {
+        let mut seen: Vec<(Chord, &str)> = Vec::new();
+        for (cmd, name, keys) in COMMANDS {
+            for k in *keys {
+                let chord = Chord::parse(k).unwrap_or_else(|| panic!("{name}: bad key {k}"));
+                if let Some((_, other)) = seen.iter().find(|(c, _)| *c == chord) {
+                    panic!("{k} is bound to {other} and {name}");
+                }
+                seen.push((chord, name));
+            }
+            assert_eq!(COMMANDS.iter().filter(|(c, _, _)| c == cmd).count(), 1, "{name}");
+        }
+    }
+
+    /// Compares the table with the user's own key scheme (only on their PC):
+    /// `cargo test key_scheme -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn key_scheme_is_covered() {
+        // Studio One pages, and commands without a known meaning here
+        const NOT_FOR_US: [&str; 7] = [
+            "Ctrl+Tab",
+            "Ctrl+Shift+Tab",
+            "Alt+Home",
+            "Ctrl+Enter",
+            "9",
+            "0",
+            "Ctrl+Shift+Alt+F12",
+        ];
+        let path = std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA"))
+            .join("PreSonus/Studio One 6/user.keyscheme");
+        let text = std::fs::read_to_string(path).expect("user.keyscheme");
+        let bound: Vec<Chord> = COMMANDS
+            .iter()
+            .flat_map(|(_, _, keys)| keys.iter().filter_map(|k| Chord::parse(k)))
+            .collect();
+        let (mut total, mut works) = (0, 0);
+        let mut missing = Vec::new();
+        for block in text.split("<Command ").skip(1) {
+            let keys: Vec<String> = block
+                .split("<Key name=\"")
+                .skip(1)
+                .filter_map(|k| k.split('"').next())
+                .map(|k| k.replace("&amp;", "&"))
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            total += 1;
+            let mut all = true;
+            for k in keys {
+                // The "Record" media key cannot be received
+                if k == "Record" {
+                    continue;
+                }
+                if !Chord::parse(&k).is_some_and(|c| bound.contains(&c)) {
+                    all = false;
+                    if !NOT_FOR_US.contains(&k.as_str()) {
+                        missing.push(k);
+                    }
+                }
+            }
+            works += all as usize;
+        }
+        println!("commands with a key: {total}, working: {works}");
+        assert!(missing.is_empty(), "not bound ({}): {:?}", missing.len(), missing);
+    }
+}

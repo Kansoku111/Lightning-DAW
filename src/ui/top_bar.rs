@@ -3,6 +3,7 @@ use crate::model::session::{Session, TrackId};
 use crate::theme::{
     flat_widgets, s1_icon_button, s1_tab_button, S1Colors, S1Icon,
 };
+use crate::ui::command::{self, Cmd};
 use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, UiAction};
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -53,7 +54,7 @@ pub fn draw_top_bar(
             S1Colors::ACCENT_BLUE,
             Vec2::new(22.0, 22.0),
         )
-        .on_hover_text("Inspector (F4)")
+        .on_hover_text(command::label("Inspector", Cmd::Inspector))
         .clicked()
         {
             *show_inspector = !*show_inspector;
@@ -63,16 +64,16 @@ pub fn draw_top_bar(
             flat_widgets(ui);
 
             ui.menu_button("File", |ui| {
-                if ui.button("新規    Ctrl+N").clicked() {
+                if ui.button(command::label("新規", Cmd::NewSong)).clicked() {
                     actions.push(UiAction::NewSong);
                     ui.close_menu();
                 }
-                if ui.button("開く…    Ctrl+O").clicked() {
+                if ui.button(command::label("開く…", Cmd::OpenSong)).clicked() {
                     actions.push(UiAction::OpenSession);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("保存    Ctrl+S").clicked() {
+                if ui.button(command::label("保存", Cmd::Save)).clicked() {
                     actions.push(UiAction::SaveSession);
                     ui.close_menu();
                 }
@@ -81,44 +82,47 @@ pub fn draw_top_bar(
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("オーディオファイルを読み込み…    Ctrl+Shift+O").clicked() {
+                let import = command::label("オーディオファイルを読み込み…", Cmd::ImportFile);
+                if ui.button(import).clicked() {
                     actions.push(UiAction::ImportAudioDialog);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("オプション…    Ctrl+,").clicked() {
+                if ui.button(command::label("オプション…", Cmd::Options)).clicked() {
                     *show_settings = true;
                     ui.close_menu();
                 }
             });
 
             ui.menu_button("Edit", |ui| {
+                let undo = command::label("元に戻す", Cmd::Undo);
                 if ui
-                    .add_enabled(can_undo, egui::Button::new("元に戻す    Ctrl+Z"))
+                    .add_enabled(can_undo, egui::Button::new(undo))
                     .clicked()
                 {
                     actions.push(UiAction::Undo);
                     ui.close_menu();
                 }
+                let redo = command::label("やり直す", Cmd::Redo);
                 if ui
-                    .add_enabled(can_redo, egui::Button::new("やり直す    Ctrl+Shift+Z"))
+                    .add_enabled(can_redo, egui::Button::new(redo))
                     .clicked()
                 {
                     actions.push(UiAction::Redo);
                     ui.close_menu();
                 }
                 ui.separator();
-                for (label, cmd) in [
-                    ("切り取り    Ctrl+X", EditCmd::Cut),
-                    ("コピー    Ctrl+C", EditCmd::Copy),
-                    ("貼り付け    Ctrl+V", EditCmd::Paste),
-                    ("複製    D", EditCmd::Duplicate),
-                    ("共有複製    Shift+D", EditCmd::DuplicateShared),
-                    ("カーソル位置で分割    Alt+X", EditCmd::Split),
-                    ("カーソル位置へ移動    Ctrl+L", EditCmd::MoveToCursor),
-                    ("削除    Del", EditCmd::Delete),
-                    ("すべて選択    Ctrl+A", EditCmd::SelectAll),
-                    ("選択を解除    Ctrl+D", EditCmd::DeselectAll),
+                for (text, cmd) in [
+                    ("切り取り", EditCmd::Cut),
+                    ("コピー", EditCmd::Copy),
+                    ("貼り付け", EditCmd::Paste),
+                    ("複製", EditCmd::Duplicate),
+                    ("共有複製", EditCmd::DuplicateShared),
+                    ("カーソル位置で分割", EditCmd::Split),
+                    ("カーソル位置へ移動", EditCmd::MoveToCursor),
+                    ("削除", EditCmd::Delete),
+                    ("すべて選択", EditCmd::SelectAll),
+                    ("選択を解除", EditCmd::DeselectAll),
                 ] {
                     // Events have no multi-selection; notes cannot be split
                     let works = match (edit_area, cmd) {
@@ -126,7 +130,8 @@ pub fn draw_top_bar(
                         (EditArea::Editor, EditCmd::Split) => false,
                         _ => true,
                     };
-                    if ui.add_enabled(works, egui::Button::new(label)).clicked() {
+                    let text = command::label(text, Cmd::Edit(cmd));
+                    if ui.add_enabled(works, egui::Button::new(text)).clicked() {
                         actions.push(UiAction::Edit(cmd, None));
                         ui.close_menu();
                     }
@@ -137,7 +142,10 @@ pub fn draw_top_bar(
                 add_track_menu(ui, actions);
                 ui.separator();
                 if ui
-                    .add_enabled(selected_track_id != 0, egui::Button::new("トラックを削除    Shift+T"))
+                    .add_enabled(
+                        selected_track_id != 0,
+                        egui::Button::new(command::label("トラックを削除", Cmd::RemoveTrack)),
+                    )
                     .clicked()
                 {
                     actions.push(UiAction::DeleteTrack(selected_track_id));
@@ -146,30 +154,35 @@ pub fn draw_top_bar(
             });
 
             ui.menu_button("View", |ui| {
-                if ui.button(check(*show_inspector, "Inspector    F4")).clicked() {
+                let inspector = command::label("Inspector", Cmd::Inspector);
+                if ui.button(check(*show_inspector, &inspector)).clicked() {
                     *show_inspector = !*show_inspector;
                     ui.close_menu();
                 }
-                if ui.button(check(*show_browser, "Browser    F5")).clicked() {
+                let browser = command::label("Browser", Cmd::Browser);
+                if ui.button(check(*show_browser, &browser)).clicked() {
                     *show_browser = !*show_browser;
                     ui.close_menu();
                 }
+                let editor = command::label("Editor", Cmd::Editor);
                 if ui
-                    .button(check(*lower == Some(LowerView::Editor), "Editor    F2"))
+                    .button(check(*lower == Some(LowerView::Editor), &editor))
                     .clicked()
                 {
                     toggle_lower(lower, LowerView::Editor);
                     ui.close_menu();
                 }
+                let console = command::label("Console", Cmd::Console);
                 if ui
-                    .button(check(*lower == Some(LowerView::Console), "Console    F3"))
+                    .button(check(*lower == Some(LowerView::Console), &console))
                     .clicked()
                 {
                     toggle_lower(lower, LowerView::Console);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(check(*console_narrow, "Narrow コンソール    Shift+F3")).clicked() {
+                let narrow = command::label("Narrow コンソール", Cmd::NarrowConsole);
+                if ui.button(check(*console_narrow, &narrow)).clicked() {
                     *console_narrow = !*console_narrow;
                     ui.close_menu();
                 }
@@ -287,19 +300,19 @@ pub fn draw_bottom_transport(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if s1_tab_button(ui, "Browse", *show_browser, Vec2::new(50.0, 22.0))
-                .on_hover_text("F5")
+                .on_hover_text(command::key_of(Cmd::Browser))
                 .clicked()
             {
                 *show_browser = !*show_browser;
             }
             if s1_tab_button(ui, "Mix", *lower == Some(LowerView::Console), Vec2::new(32.0, 22.0))
-                .on_hover_text("F3")
+                .on_hover_text(command::key_of(Cmd::Console))
                 .clicked()
             {
                 toggle_lower(lower, LowerView::Console);
             }
             if s1_tab_button(ui, "Edit", *lower == Some(LowerView::Editor), Vec2::new(32.0, 22.0))
-                .on_hover_text("F2")
+                .on_hover_text(command::key_of(Cmd::Editor))
                 .clicked()
             {
                 toggle_lower(lower, LowerView::Editor);
@@ -334,25 +347,25 @@ pub fn draw_bottom_transport(
             .on_hover_text("Home")
             .clicked()
         {
-            actions.push(UiAction::Locate(0.0));
+            actions.push(UiAction::Cmd(Cmd::ReturnToZero));
         }
         if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT_BLUE, b).clicked() {
-            engine.transport_stop();
+            actions.push(UiAction::Cmd(Cmd::Stop));
         }
         if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::PLAY_GREEN, b)
-            .on_hover_text("Space")
+            .on_hover_text(command::key_of(Cmd::TogglePlay))
             .clicked()
         {
-            engine.transport_toggle();
+            actions.push(UiAction::Cmd(Cmd::TogglePlay));
         }
         if s1_icon_button(ui, S1Icon::Record, engine.transport_recording(), S1Colors::ARM_RED, b)
-            .on_hover_text("R")
+            .on_hover_text(command::key_of(Cmd::Record))
             .clicked()
         {
             actions.push(UiAction::ToggleRecord);
         }
         if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT_BLUE, b)
-            .on_hover_text("/")
+            .on_hover_text(command::key_of(Cmd::Loop))
             .clicked()
         {
             session.loop_enabled = !session.loop_enabled;
@@ -402,7 +415,7 @@ pub fn draw_bottom_transport(
             S1Colors::ACCENT_BLUE,
             b,
         )
-        .on_hover_text("Metronome    C")
+        .on_hover_text(command::label("Metronome", Cmd::Click))
         .clicked()
         {
             session.metronome_enabled = !session.metronome_enabled;

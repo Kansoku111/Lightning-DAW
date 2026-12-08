@@ -1,44 +1,259 @@
-//! egui reports numpad keys as the main-row keys ("0" and NumPad0 are both `Num0`),
-//! but the Studio One key scheme gives them different commands. The numpad presses
-//! are read from the Windows key messages and handed to the next frame.
+//! Key presses, read straight from the Windows key messages.
+//!
+//! egui cannot tell the numpad from the main row, turns Shift+Ins and Ctrl+Shift+X
+//! into clipboard events and has no Caps Lock, but the Studio One key scheme gives
+//! all of these their own commands. The message hook keeps every press with its
+//! modifiers and hands them to the next frame.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
-/// Numpad keys pressed since the last frame, one bit per key (VK_NUMPAD0 = bit 0).
-static PRESSED: AtomicU32 = AtomicU32::new(0);
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_CAPITAL: u16 = 0x14;
+pub const VK_ESCAPE: u16 = 0x1B;
+/// The 英数 key of Japanese keyboards sits where Caps Lock is
+pub const VK_OEM_ATTN: u16 = 0xF0;
 
-pub const PAD_ADD: u32 = 11;
-pub const PAD_SUBTRACT: u32 = 13;
-pub const PAD_DECIMAL: u32 = 14;
-pub const PAD_DIVIDE: u32 = 15;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
 
-/// Window message hook (winit `with_msg_hook`): notes numpad key presses and lets
-/// every message through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyPress {
+    /// Windows virtual key code
+    pub vk: u16,
+    pub mods: Mods,
+    /// false: the key was released
+    pub down: bool,
+    /// The key is held down and repeating
+    pub repeat: bool,
+}
+
+/// Presses since the previous frame.
+static QUEUE: Mutex<Vec<KeyPress>> = Mutex::new(Vec::new());
+
+/// Takes the key events gathered since the previous call.
+pub fn take() -> Vec<KeyPress> {
+    std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Window message hook (winit `with_msg_hook`): notes the keys pressed in the
+/// app's own windows (not in plugin editors) and lets every message through.
 #[cfg(windows)]
 pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_SYSKEYDOWN};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MSG, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
     // SAFETY: winit passes a valid MSG pointer for the duration of the call.
     let msg = unsafe { &*(msg as *const MSG) };
-    if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-        let vk = msg.wParam as u32;
-        if (0x60..=0x6F).contains(&vk) {
-            PRESSED.fetch_or(1 << (vk - 0x60), Ordering::AcqRel);
-        }
+    let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
+        return false;
+    }
+    if !is_app_window(msg.hwnd) {
+        return false;
+    }
+    // SAFETY: GetKeyState has no preconditions.
+    let held = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    let press = KeyPress {
+        vk: msg.wParam as u16,
+        mods: Mods {
+            ctrl: held(0x11),
+            shift: held(0x10),
+            alt: held(0x12),
+        },
+        down,
+        repeat: down && msg.lParam & (1 << 30) != 0,
+    };
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() < 256 {
+        queue.push(press);
     }
     false
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Numpad(u32);
+/// egui windows come from winit; plugin editors (and what they open) do not.
+#[cfg(windows)]
+fn is_app_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT};
+    let mut name = [0u16; 32];
+    // SAFETY: the buffer length passed matches the buffer.
+    let len = unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        GetClassNameW(root, name.as_mut_ptr(), name.len() as i32)
+    };
+    String::from_utf16_lossy(&name[..len.max(0) as usize]) == "Window Class"
+}
 
-impl Numpad {
-    /// Takes the numpad presses gathered since the previous call.
-    pub fn take() -> Self {
-        Self(PRESSED.swap(0, Ordering::AcqRel))
+/// The key that types `c` on the current keyboard layout, and whether it needs Shift.
+#[cfg(windows)]
+fn key_for_char(c: char) -> Option<(u16, bool)> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+    let mut buf = [0u16; 2];
+    let unit = c.encode_utf16(&mut buf)[0];
+    // SAFETY: VkKeyScanW has no preconditions.
+    let r = unsafe { VkKeyScanW(unit) };
+    (r != -1).then(|| ((r & 0xFF) as u16, r & 0x100 != 0))
+}
+
+/// US layout, for builds without the Windows API.
+#[cfg(not(windows))]
+fn key_for_char(c: char) -> Option<(u16, bool)> {
+    Some(match c {
+        ',' => (0xBC, false),
+        '.' => (0xBE, false),
+        '/' => (0xBF, false),
+        '+' => (0xBB, true),
+        '-' => (0xBD, false),
+        '[' => (0xDB, false),
+        ']' => (0xDD, false),
+        '{' => (0xDB, true),
+        '}' => (0xDD, true),
+        '#' => (0x33, true),
+        _ => return None,
+    })
+}
+
+/// A key written the way the Studio One key scheme writes it: "Ctrl+Shift+Left Arrow".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chord {
+    pub mods: Mods,
+    pub key: ChordKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordKey {
+    Vk(u16),
+    /// Punctuation: the key it sits on depends on the keyboard layout
+    Char(char),
+}
+
+impl Chord {
+    pub fn parse(text: &str) -> Option<Chord> {
+        let mut mods = Mods::default();
+        let mut rest = text;
+        loop {
+            if let Some(r) = rest.strip_prefix("Ctrl+") {
+                mods.ctrl = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("Shift+") {
+                mods.shift = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("Alt+") {
+                mods.alt = true;
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        let key = match rest {
+            "Left Arrow" => ChordKey::Vk(0x25),
+            "Up Arrow" => ChordKey::Vk(0x26),
+            "Right Arrow" => ChordKey::Vk(0x27),
+            "Down Arrow" => ChordKey::Vk(0x28),
+            "Page Up" => ChordKey::Vk(0x21),
+            "Page Down" => ChordKey::Vk(0x22),
+            "End" => ChordKey::Vk(0x23),
+            "Home" => ChordKey::Vk(0x24),
+            "Ins" => ChordKey::Vk(0x2D),
+            "Del" => ChordKey::Vk(0x2E),
+            "Backspace" => ChordKey::Vk(VK_BACK),
+            "Tab" => ChordKey::Vk(VK_TAB),
+            "Enter" | "Return" => ChordKey::Vk(VK_RETURN),
+            "Esc" => ChordKey::Vk(VK_ESCAPE),
+            "Space" => ChordKey::Vk(0x20),
+            "Caps Lock" => ChordKey::Vk(VK_CAPITAL),
+            "NumPad*" => ChordKey::Vk(0x6A),
+            "NumPad+" => ChordKey::Vk(0x6B),
+            "NumPad-" => ChordKey::Vk(0x6D),
+            "NumPad." => ChordKey::Vk(0x6E),
+            "NumPad/" => ChordKey::Vk(0x6F),
+            "Forward" => ChordKey::Vk(0xB0),
+            "Rewind" => ChordKey::Vk(0xB1),
+            "Stop" => ChordKey::Vk(0xB2),
+            "Play Pause" => ChordKey::Vk(0xB3),
+            _ => {
+                if let Some(n) = rest.strip_prefix("NumPad") {
+                    let d: u16 = n.parse().ok().filter(|d| *d <= 9)?;
+                    ChordKey::Vk(0x60 + d)
+                } else if let Some(n) = rest
+                    .strip_prefix('F')
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .filter(|n| (1..=24).contains(n))
+                {
+                    ChordKey::Vk(0x6F + n)
+                } else {
+                    let mut chars = rest.chars();
+                    let c = chars.next()?;
+                    if chars.next().is_some() {
+                        return None;
+                    }
+                    if c.is_ascii_uppercase() || c.is_ascii_digit() {
+                        ChordKey::Vk(c as u16)
+                    } else {
+                        ChordKey::Char(c)
+                    }
+                }
+            }
+        };
+        Some(Chord { mods, key })
     }
 
-    /// `key`: a digit 0-9 or one of the `PAD_*` constants.
-    pub fn pressed(self, key: u32) -> bool {
-        self.0 & (1 << key) != 0
+    pub fn matches(&self, press: &KeyPress) -> bool {
+        let m = press.mods;
+        if m.ctrl != self.mods.ctrl || m.alt != self.mods.alt {
+            return false;
+        }
+        match self.key {
+            ChordKey::Vk(vk) => {
+                let same = press.vk == vk || (vk == VK_CAPITAL && press.vk == VK_OEM_ATTN);
+                same && m.shift == self.mods.shift
+            }
+            ChordKey::Char(c) => {
+                // "+" also on the key that types it without Shift on US keyboards
+                if c == '+' && press.vk == 0xBB && !m.shift && !self.mods.shift {
+                    return true;
+                }
+                key_for_char(c)
+                    .is_some_and(|(vk, shift)| press.vk == vk && m.shift == (shift || self.mods.shift))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(vk: u16, ctrl: bool, shift: bool, alt: bool) -> KeyPress {
+        KeyPress {
+            vk,
+            mods: Mods { ctrl, shift, alt },
+            down: true,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn chords_use_key_scheme_names() {
+        let c = Chord::parse("Ctrl+Shift+Left Arrow").unwrap();
+        assert!(c.matches(&press(0x25, true, true, false)));
+        assert!(!c.matches(&press(0x25, true, false, false)));
+        // The numpad and the main row are different keys
+        let pad = Chord::parse("NumPad3").unwrap();
+        let main = Chord::parse("3").unwrap();
+        assert!(pad.matches(&press(0x63, false, false, false)));
+        assert!(!main.matches(&press(0x63, false, false, false)));
+        assert!(main.matches(&press(0x33, false, false, false)));
+        assert!(Chord::parse("Ctrl+NumPad.").unwrap().matches(&press(0x6E, true, false, false)));
+        assert!(Chord::parse("F12").unwrap().matches(&press(0x7B, false, false, false)));
+        assert!(Chord::parse("Caps Lock").unwrap().matches(&press(VK_OEM_ATTN, false, false, false)));
+        assert!(Chord::parse("Ctrl++").is_some());
+        assert!(Chord::parse("Nonsense").is_none());
     }
 }

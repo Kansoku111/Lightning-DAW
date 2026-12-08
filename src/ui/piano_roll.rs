@@ -2,6 +2,7 @@ use crate::audio::AudioEngine;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
 use crate::ui::arrange::paint_ruler_numbers;
+use crate::ui::command::{self, Cmd};
 use crate::ui::{EditCmd, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
@@ -36,8 +37,8 @@ pub struct EditorState {
     center_pitch: Option<u8>,
     key_preview: Option<(TrackId, u8)>,
     note_preview: Option<(TrackId, u8, Instant)>,
-    /// Set by the app for Cut / Copy / Paste / ... while the editor has focus
-    pub pending_cmd: Option<EditCmd>,
+    /// Edit commands from keys and menus, run when the editor is drawn
+    pub pending: Vec<EditCmd>,
     clipboard: Vec<MidiNote>,
 }
 
@@ -67,7 +68,7 @@ impl Default for EditorState {
             center_pitch: Some(60),
             key_preview: None,
             note_preview: None,
-            pending_cmd: None,
+            pending: Vec::new(),
             clipboard: Vec::new(),
         }
     }
@@ -119,6 +120,22 @@ fn note_name(pitch: u8) -> String {
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
     format!("{}{}", NAMES[(pitch % 12) as usize], pitch as i32 / 12 - 2)
+}
+
+fn delete_notes(notes: &mut Vec<MidiNote>, selected: &mut HashSet<usize>) {
+    let mut idx: Vec<usize> = selected.drain().collect();
+    idx.sort_unstable_by(|a, b| b.cmp(a));
+    for i in idx {
+        if i < notes.len() {
+            notes.remove(i);
+        }
+    }
+}
+
+fn transpose(notes: &mut [MidiNote], selected: &[usize], semitones: i32) {
+    for &j in selected {
+        notes[j].pitch = (notes[j].pitch as i32 + semitones).clamp(0, 127) as u8;
+    }
 }
 
 fn is_black(pitch: u8) -> bool {
@@ -224,7 +241,7 @@ pub fn draw_piano_roll(
     }
     tb.add_space(6.0);
     if s1_icon_button(&mut tb, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
-        .on_hover_text("スナップ    N")
+        .on_hover_text(command::label("スナップ", Cmd::Snap))
         .clicked()
     {
         st.snap = !st.snap;
@@ -464,24 +481,24 @@ pub fn draw_piano_roll(
     let mut quantize: Option<f64> = None;
     gresp.context_menu(|ui| {
         let has_sel = !st.selected.is_empty();
-        for (label, cmd, enabled) in [
-            ("切り取り    Ctrl+X", EditCmd::Cut, has_sel),
-            ("コピー    Ctrl+C", EditCmd::Copy, has_sel),
-            (
-                "貼り付け    Ctrl+V",
-                EditCmd::Paste,
-                !st.clipboard.is_empty(),
-            ),
-            ("複製    D", EditCmd::Duplicate, has_sel),
+        for (text, cmd, enabled) in [
+            ("切り取り", EditCmd::Cut, has_sel),
+            ("コピー", EditCmd::Copy, has_sel),
+            ("貼り付け", EditCmd::Paste, !st.clipboard.is_empty()),
+            ("複製", EditCmd::Duplicate, has_sel),
         ] {
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                st.pending_cmd = Some(cmd);
+            let text = command::label(text, Cmd::Edit(cmd));
+            if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+                st.pending.push(cmd);
                 ui.close_menu();
             }
         }
         ui.separator();
         if ui
-            .add_enabled(has_sel, egui::Button::new("削除    Del"))
+            .add_enabled(
+                has_sel,
+                egui::Button::new(command::label("削除", Cmd::Edit(EditCmd::Delete))),
+            )
             .clicked()
         {
             delete_selected = true;
@@ -491,36 +508,24 @@ pub fn draw_piano_roll(
             quantize = Some(1.0);
             ui.close_menu();
         }
-        if ui.button("クオンタイズ 50%    Alt+Q").clicked() {
+        if ui
+            .button(command::label("クオンタイズ 50%", Cmd::Edit(EditCmd::QuantizeHalf)))
+            .clicked()
+        {
             quantize = Some(0.5);
             ui.close_menu();
         }
-        if ui.button("すべて選択    Ctrl+A").clicked() {
+        if ui
+            .button(command::label("すべて選択", Cmd::Edit(EditCmd::SelectAll)))
+            .clicked()
+        {
             st.selected = (0..notes.len()).collect();
             ui.close_menu();
         }
     });
 
-    // Keyboard shortcuts
-    if st.focused && !ui.ctx().wants_keyboard_input() {
-        ui.input(|i| {
-            if i.modifiers.matches_exact(egui::Modifiers::ALT) && i.key_pressed(egui::Key::Q) {
-                quantize = Some(0.5);
-            }
-            // Up / Down and Alt+Up / Down (Studio One nudge up / down): a semitone;
-            // Shift: an octave
-            let step = if i.modifiers.shift && !i.modifiers.alt { 12 } else { 1 };
-            let dp = i.key_pressed(egui::Key::ArrowUp) as i32 * step
-                - i.key_pressed(egui::Key::ArrowDown) as i32 * step;
-            if dp != 0 {
-                for &j in &st.selected {
-                    notes[j].pitch = (notes[j].pitch as i32 + dp).clamp(0, 127) as u8;
-                }
-            }
-        });
-    }
-    // Edit commands (keyboard / Edit menu, routed here by the app)
-    if let Some(cmd) = st.pending_cmd.take() {
+    // Edit commands (keys / menus, routed here by the app)
+    for cmd in std::mem::take(&mut st.pending) {
         let mut sel: Vec<usize> = st.selected.iter().copied().collect();
         sel.sort_unstable();
         match cmd {
@@ -534,9 +539,8 @@ pub fn draw_piano_roll(
                             ..notes[j]
                         })
                         .collect();
-                    ui.ctx().copy_text(format!("{} notes", st.clipboard.len()));
                     if cmd == EditCmd::Cut {
-                        delete_selected = true;
+                        delete_notes(notes, &mut st.selected);
                     }
                 }
             }
@@ -574,7 +578,7 @@ pub fn draw_piano_roll(
                     }
                 }
             }
-            EditCmd::Delete => delete_selected = true,
+            EditCmd::Delete => delete_notes(notes, &mut st.selected),
             EditCmd::SelectAll => st.selected = (0..notes.len()).collect(),
             EditCmd::DeselectAll => st.selected.clear(),
             EditCmd::Nudge { forward, bar } => {
@@ -592,15 +596,14 @@ pub fn draw_piano_roll(
                     }
                 }
             }
+            EditCmd::NudgeVertical { up } => transpose(notes, &sel, if up { 1 } else { -1 }),
+            EditCmd::Transpose(step) => transpose(notes, &sel, step as i32),
+            EditCmd::QuantizeHalf => quantize = Some(0.5),
             EditCmd::Split => {}
         }
     }
-    if delete_selected && !st.selected.is_empty() {
-        let mut idx: Vec<usize> = st.selected.drain().collect();
-        idx.sort_unstable_by(|a, b| b.cmp(a));
-        for i in idx {
-            notes.remove(i);
-        }
+    if delete_selected {
+        delete_notes(notes, &mut st.selected);
     }
     if let Some(strength) = quantize {
         let targets: Vec<usize> = if st.selected.is_empty() {
