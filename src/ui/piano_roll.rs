@@ -1,5 +1,6 @@
 use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
+use crate::model::note_edit::{duplicate, Area, Clipboard};
 use crate::model::pen::{self, Grab, PenDefaults};
 use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
@@ -70,7 +71,11 @@ pub struct EditorState {
     pub grid: PatternGrid,
     /// Edit commands from keys and menus, run when the editor is drawn
     pub pending: Vec<EditCmd>,
-    clipboard: Vec<MidiNote>,
+    clipboard: Clipboard,
+    /// Domino's selection area (select tool): a time and key range
+    area: Option<Area>,
+    /// Select tool on the ruler: where a time range drag began
+    ruler_from: Option<f64>,
     /// Song position the clipboard was copied from
     clipboard_at: f64,
 }
@@ -88,6 +93,14 @@ struct NoteDrag {
     moved: bool,
     /// Ctrl + press on a selected note: a click takes it out
     toggle_off: bool,
+    /// Ctrl was down at the press: it does not turn the grid around
+    ctrl_at_press: bool,
+    /// Select tool: the selection moves as a whole (no click selecting)
+    whole: bool,
+    /// Ctrl + drag with the select tool: copies are dragged, from these originals
+    copy_of: Option<Vec<usize>>,
+    /// The selection area when the drag began
+    area: Option<Area>,
 }
 
 impl Default for EditorState {
@@ -121,7 +134,9 @@ impl Default for EditorState {
             note_preview: None,
             grid: PatternGrid::default(),
             pending: Vec::new(),
-            clipboard: Vec::new(),
+            clipboard: Clipboard::default(),
+            area: None,
+            ruler_from: None,
             clipboard_at: 0.0,
         }
     }
@@ -470,6 +485,9 @@ pub fn draw_piano_roll(
     let count = notes.len();
     st.selected.retain(|&i| i < count);
     st.erasing.retain(|&i| i < count);
+    if st.selected.is_empty() && st.drag.is_none() && st.ruler_from.is_none() {
+        st.area = None;
+    }
 
     // Toolbar: tools and part name left, what the pen puts down and the grid right
     let mut lt = ui.new_child(
@@ -651,7 +669,8 @@ pub fn draw_piano_roll(
     let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / row_h).floor() as i32 };
     let grid_len = session.quantize.grid();
     // Ctrl while holding a note turns the grid around (Domino); Shift is always free
-    let snapped = st.snap != (modifiers.command && st.drag.is_some());
+    let ctrl_flips = st.drag.as_ref().is_some_and(|d| !d.ctrl_at_press);
+    let snapped = st.snap != (modifiers.command && ctrl_flips);
     let free = modifiers.shift || !snapped;
     let grid_snap = (!free).then_some(grid_len);
     st.view = Some(Rect::from_min_max(ruler.min, grid.max));
@@ -771,7 +790,12 @@ pub fn draw_piano_roll(
                 origin: p,
                 moved: false,
                 toggle_off: false,
+                ctrl_at_press: modifiers.command,
+                whole: false,
+                copy_of: None,
+                area: None,
             };
+            st.area = None;
             match hit(notes, p) {
                 Some((i, grab)) => {
                     drag.toggle_off = modifiers.command && st.selected.contains(&i);
@@ -804,6 +828,31 @@ pub fn draw_piano_roll(
             }
         }
     }
+    // Select tool: a press inside the selection holds all of it (Ctrl: copies of it)
+    let in_selection = |st: &EditorState, notes: &Vec<MidiNote>, p: Pos2| {
+        hit(notes, p).is_some_and(|(i, _)| st.selected.contains(&i))
+            || st.area.is_some_and(|a| a.contains(beat_at(p.x), pitch_at(p.y)))
+    };
+    if tool == Tool::Range && primary_pressed && st.drag.is_none() && gresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos.filter(|p| !st.selected.is_empty() && in_selection(st, notes, *p)) {
+            let lead = hit(notes, p).map_or(st.selected.items()[0], |(i, _)| i);
+            st.drag = Some(NoteDrag {
+                grab: Grab::Body,
+                grab_beat: beat_at(p.x),
+                grab_pitch: pitch_at(p.y),
+                orig: st.selected.iter().map(|&j| (j, notes[j])).collect(),
+                placed: false,
+                lead,
+                origin: p,
+                moved: false,
+                toggle_off: false,
+                ctrl_at_press: modifiers.command,
+                whole: true,
+                copy_of: modifiers.command.then(Vec::new),
+                area: st.area,
+            });
+        }
+    }
     // Keys and wheel notches while holding: length and velocity
     let adjustments = std::mem::take(&mut st.drag_keys);
     if let Some(d) = &mut st.drag {
@@ -818,8 +867,25 @@ pub fn draw_piano_roll(
     }
     if let (Some(d), Some(p), true) = (&mut st.drag, ptr_pos, primary_down) {
         d.moved |= p.distance(d.origin) > 3.0;
+        // Ctrl + drag: the copies go, the originals stay
+        if d.moved && d.copy_of.as_ref().is_some_and(|c| c.is_empty()) {
+            let sources: Vec<usize> = d.orig.iter().map(|(j, _)| *j).collect();
+            let copies = duplicate(notes, &sources);
+            d.lead = sources
+                .iter()
+                .position(|j| *j == d.lead)
+                .map_or(copies[0], |k| copies[k]);
+            for ((j, _), c) in d.orig.iter_mut().zip(&copies) {
+                *j = *c;
+            }
+            st.selected.set_all(copies);
+            d.copy_of = Some(sources);
+        }
         let db = beat_at(p.x) - d.grab_beat;
         let dp = pitch_at(p.y) - d.grab_pitch;
+        if let Some(a) = d.area {
+            st.area = Some(a.moved(grid_snap.map_or(db, |g| (db / g).round() * g), dp));
+        }
         for (j, o) in &d.orig {
             let new = if d.placed {
                 // A new note sits on the row and grid cell under the pointer
@@ -840,7 +906,7 @@ pub fn draw_piano_roll(
     }
     if !primary_down {
         if let Some(d) = st.drag.take() {
-            if !d.moved && !d.placed {
+            if !d.moved && !d.placed && !d.whole {
                 if d.toggle_off {
                     st.selected.remove(&d.lead);
                 } else if !modifiers.command {
@@ -901,10 +967,14 @@ pub fn draw_piano_roll(
     let mut split_mark = None;
     match tool {
         Tool::Range => {
-            if gresp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            if let Some(h) = gresp.hover_pos().filter(|_| st.drag.is_none()) {
+                ui.ctx().set_cursor_icon(if in_selection(st, notes, h) {
+                    CursorIcon::Move
+                } else {
+                    CursorIcon::Crosshair
+                });
             }
-            if gresp.drag_started() {
+            if gresp.drag_started() && st.drag.is_none() {
                 if !modifiers.shift {
                     st.selected.clear();
                 }
@@ -912,19 +982,34 @@ pub fn draw_piano_roll(
             }
             if gresp.drag_stopped() {
                 if let (Some(o), Some(p)) = (st.rubber.take(), ptr_pos) {
-                    let mut band = Rect::from_two_pos(o, p);
-                    (band.min.y, band.max.y) = (f32::MIN, f32::MAX);
-                    for (i, n) in notes.iter().enumerate() {
-                        if note_rect(n).intersects(band) {
-                            st.selected.insert(i);
-                        }
-                    }
+                    // A rectangle of time and keys
+                    let band = Rect::from_two_pos(o, p);
+                    let area = Area {
+                        start: on_grid(beat_at(band.left())).max(0.0),
+                        end: on_grid(beat_at(band.right())),
+                        low: pitch_at(band.bottom()).clamp(0, 127) as u8,
+                        high: pitch_at(band.top()).clamp(0, 127) as u8,
+                    };
+                    st.selected.add_all(area.notes(notes, clip_start));
+                    st.area = (area.end > area.start).then_some(area);
                 }
             }
-            if gresp.clicked() {
-                if let Some(p) = gresp.interact_pointer_pos() {
+            let at = gresp.interact_pointer_pos();
+            let inside = at.is_some_and(|p| in_selection(st, notes, p));
+            if gresp.clicked() && !inside {
+                if let Some(p) = at {
                     st.selected.clear();
                     actions.push(UiAction::Locate(on_grid(beat_at(p.x)).max(0.0)));
+                }
+            }
+            // Double click: copy on the selection, paste anywhere else (Domino)
+            if gresp.double_clicked() {
+                if inside {
+                    st.pending.push(EditCmd::Copy);
+                } else if let Some(p) = at.filter(|_| !st.clipboard.is_empty()) {
+                    let place = grid_snap.map_or(beat_at(p.x), |g| (beat_at(p.x) / g).floor() * g);
+                    let new = st.clipboard.paste(notes, (place - clip_start).max(0.0));
+                    st.selected.set_all(new);
                 }
             }
         }
@@ -943,7 +1028,23 @@ pub fn draw_piano_roll(
             }
         }
         Tool::Eraser => {
-            if gresp.is_pointer_button_down_on() || gresp.clicked() {
+            // From an empty place a rectangle: what it holds goes (Domino)
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if gresp.drag_started() && origin.is_some_and(|o| hit(notes, o).is_none()) {
+                st.rubber = origin;
+            }
+            if gresp.drag_stopped() {
+                if let (Some(o), Some(p)) = (st.rubber.take(), ptr_pos) {
+                    let band = Rect::from_two_pos(o, p);
+                    st.erasing = notes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| note_rect(n).intersects(band))
+                        .map(|(i, _)| i)
+                        .collect();
+                }
+            }
+            if st.rubber.is_none() && (gresp.is_pointer_button_down_on() || gresp.clicked()) {
                 if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
                     if st.erasing.is_empty() && st.selected.contains(&i) {
                         st.erasing = st.selected.items().to_vec();
@@ -988,20 +1089,16 @@ pub fn draw_piano_roll(
 
     // Edit commands (keys / menus, routed here by the app)
     for cmd in std::mem::take(&mut st.pending) {
+        // The selection area stays only while the same notes are held
+        if !matches!(cmd, EditCmd::Copy | EditCmd::CancelDrag) {
+            st.area = None;
+        }
         let mut sel: Vec<usize> = st.selected.iter().copied().collect();
         sel.sort_unstable();
         match cmd {
             EditCmd::Copy | EditCmd::Cut => {
-                if !sel.is_empty() {
-                    let base = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
+                if let Some(base) = st.clipboard.copy(notes, &sel) {
                     st.clipboard_at = clip_start + base;
-                    st.clipboard = sel
-                        .iter()
-                        .map(|&j| MidiNote {
-                            start: notes[j].start - base,
-                            ..notes[j]
-                        })
-                        .collect();
                     if cmd == EditCmd::Cut {
                         delete_notes(notes, &mut st.selected);
                     }
@@ -1015,15 +1112,8 @@ pub fn draw_piano_roll(
                     } else {
                         st.clipboard_at - clip_start
                     };
-                    let at = at.max(0.0);
-                    st.selected.clear();
-                    for n in st.clipboard.clone() {
-                        notes.push(MidiNote {
-                            start: n.start + at,
-                            ..n
-                        });
-                        st.selected.insert(notes.len() - 1);
-                    }
+                    let new = st.clipboard.paste(notes, at.max(0.0));
+                    st.selected.set_all(new);
                 }
             }
             EditCmd::Duplicate | EditCmd::DuplicateShared | EditCmd::DuplicateInsert => {
@@ -1087,13 +1177,30 @@ pub fn draw_piano_roll(
                     }
                     st.selected.clear();
                 } else if let Some(drag) = st.drag.take() {
-                    for (j, original) in drag.orig {
-                        if let Some(n) = notes.get_mut(j) {
-                            *n = original;
+                    match drag.copy_of.filter(|c| !c.is_empty()) {
+                        // Dragged copies go away, the originals are selected again
+                        Some(sources) => {
+                            let mut copies: Vec<usize> = drag.orig.iter().map(|(j, _)| *j).collect();
+                            copies.sort_unstable_by(|a, b| b.cmp(a));
+                            for j in copies {
+                                if j < notes.len() {
+                                    notes.remove(j);
+                                }
+                            }
+                            st.selected.set_all(sources);
+                        }
+                        None => {
+                            for (j, original) in drag.orig {
+                                if let Some(n) = notes.get_mut(j) {
+                                    *n = original;
+                                }
+                            }
                         }
                     }
+                    st.area = drag.area;
                 }
                 st.rubber = None;
+                st.ruler_from = None;
             }
             EditCmd::Nudge { forward, bar } => {
                 let step = if bar { BEATS_PER_BAR } else { grid_len };
@@ -1195,13 +1302,49 @@ pub fn draw_piano_roll(
         st.on_ruler = true;
     }
     st.on_ruler &= primary_down;
-    if st.on_ruler {
+    let ruler_beat = |p: Pos2| ((beat_at(p.x) / grid_len).round() * grid_len).max(0.0);
+    if st.on_ruler && tool == Tool::Range {
+        // Select tool: a click moves the song cursor, a drag selects a time range
         if let Some(p) = ptr_pos {
-            let b = ((beat_at(p.x) / grid_len).round() * grid_len).max(0.0);
+            if primary_pressed {
+                actions.push(UiAction::Locate(ruler_beat(p)));
+            } else if st.ruler_from.is_none() {
+                let origin = ui.input(|i| i.pointer.press_origin());
+                if let Some(o) = origin.filter(|o| o.distance(p) > 3.0) {
+                    st.ruler_from = Some(ruler_beat(o));
+                }
+            }
+        }
+    } else if st.on_ruler {
+        if let Some(p) = ptr_pos {
+            let b = ruler_beat(p);
             if (b - playhead).abs() > 1e-6 {
                 actions.push(UiAction::Locate(b));
             }
         }
+    }
+    if let (Some(from), Some(p)) = (st.ruler_from, ptr_pos) {
+        let to = ruler_beat(p);
+        let area = Area {
+            start: from.min(to),
+            end: from.max(to),
+            low: 0,
+            high: 127,
+        };
+        st.area = (area.end > area.start).then_some(area);
+        st.selected.set_all(area.notes(notes, clip_start));
+        if !st.on_ruler {
+            st.ruler_from = None;
+        }
+    }
+    // The corner left of the ruler selects everything (Domino)
+    let corner = Rect::from_min_max(
+        Pos2::new(full.left(), body_top),
+        Pos2::new(keys.right(), ruler.bottom()),
+    );
+    if ui.interact(corner, Id::new("pr_corner"), Sense::click()).clicked() {
+        st.area = None;
+        st.selected.set_all((0..notes.len()).collect());
     }
 
     // ---------- Paint ----------
@@ -1319,20 +1462,25 @@ pub fn draw_piano_roll(
     if let Some(beat) = split_mark {
         gp.vline(x_of(beat), grid.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
     }
-    if let (Some(o), Some(p)) = (st.rubber, ptr_pos) {
-        let mut band = Rect::from_two_pos(o, p);
-        (band.min.y, band.max.y) = (grid.top(), grid.bottom());
-        gp.rect_filled(
-            band,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(246, 184, 46, 30),
-        );
-        gp.rect_stroke(
-            band,
-            CornerRadius::ZERO,
-            Stroke::new(1.0_f32, S1Colors::ACCENT),
-            StrokeKind::Inside,
-        );
+    // The selection area (select tool), and a rectangle being dragged
+    let area = st
+        .area
+        .filter(|_| tool == Tool::Range && !st.selected.is_empty())
+        .map(|a| {
+            Rect::from_min_max(
+                Pos2::new(x_of(a.start), y_of(a.high)),
+                Pos2::new(x_of(a.end), y_of(a.low) + row_h),
+            )
+        });
+    let rubber = st.rubber.zip(ptr_pos).map(|(o, p)| Rect::from_two_pos(o, p));
+    for band in area.into_iter().chain(rubber) {
+        let col = if tool == Tool::Eraser {
+            Color32::from_rgb(230, 90, 80)
+        } else {
+            S1Colors::ACCENT
+        };
+        gp.rect_filled(band, CornerRadius::ZERO, col.gamma_multiply(0.12));
+        gp.rect_stroke(band, CornerRadius::ZERO, Stroke::new(1.0_f32, col), StrokeKind::Inside);
     }
 
     // Keyboard
