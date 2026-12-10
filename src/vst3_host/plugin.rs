@@ -1,6 +1,7 @@
 //! A loaded plugin of either format, behind one interface.
 
 use crate::model::plugin::{PluginDescriptor, PluginFormat};
+use crate::vst3_host::editor_window::EditorSpec;
 use crate::vst3_host::host_app::ParamTouch;
 use crate::vst3_host::instance::{MidiEvent, Vst3Instance};
 use crate::vst3_host::presets::Preset;
@@ -126,8 +127,8 @@ impl PluginInstance {
         each!(self, p => p.process_stereo(buf_l, buf_r, midi_events, bpm, sample_pos, ppq))
     }
 
-    pub fn open_editor(&mut self, window_title: &str) -> Result<Arc<AtomicBool>, String> {
-        each!(self, p => p.open_editor(window_title))
+    pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
+        each!(self, p => p.open_editor(spec))
     }
 
     pub fn set_editor_visible(&mut self, visible: bool) {

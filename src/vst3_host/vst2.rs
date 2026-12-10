@@ -2,7 +2,7 @@
 //! exports `VSTPluginMain` (or the older `main`).
 
 use crate::model::plugin::{PluginCategory, PluginDescriptor, PluginFormat};
-use crate::vst3_host::editor_window::{resize_editor_hwnd, EditorWindow};
+use crate::vst3_host::editor_window::{resize_editor_hwnd, EditorSpec, EditorWindow};
 use crate::vst3_host::host_app::ParamTouch;
 use crate::vst3_host::instance::{from_hex, to_hex, MidiEvent};
 use crate::vst3_host::scanner::load_plugin_library;
@@ -709,7 +709,7 @@ impl Vst2Instance {
         }
     }
 
-    pub fn open_editor(&mut self, window_title: &str) -> Result<Arc<AtomicBool>, String> {
+    pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
         self.poll_editor_closed();
         if let Some(ref ed) = self.editor {
             ed.window.bring_to_front();
@@ -719,9 +719,9 @@ impl Vst2Instance {
             return Err(format!("{} has no editor", self.descriptor.name));
         }
         let (w, h) = self.editor_size().unwrap_or((400, 300));
-        let window = EditorWindow::create(window_title, w, h)?;
+        let window = EditorWindow::create(spec, w, h)?;
         self.host.editor_hwnd.store(window.hwnd, Ordering::Relaxed);
-        self.dispatch(EFF_EDIT_OPEN, 0, 0, window.hwnd as *mut c_void, 0.0);
+        self.dispatch(EFF_EDIT_OPEN, 0, 0, window.view as *mut c_void, 0.0);
         // Many plugins only know their size once the editor is open
         if let Some((w, h)) = self.editor_size() {
             resize_editor_hwnd(window.hwnd, w, h);
@@ -1084,7 +1084,7 @@ mod tests {
         let dll = std::path::PathBuf::from(r"C:\Program Files\Vstplugins\OTT_x64.dll");
         let desc = inspect(&dll).unwrap().remove(0);
         let mut inst = Vst2Instance::load(desc, 48000, 512).unwrap();
-        inst.open_editor("OTT test").unwrap();
+        inst.open_editor(&EditorSpec::titled("OTT test")).unwrap();
         let hwnd = inst.editor_window().unwrap();
         let mut rect = unsafe { std::mem::zeroed() };
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut rect) };
@@ -1102,5 +1102,84 @@ mod tests {
         }
         inst.close_editor();
         assert!(inst.editor_window().is_none());
+    }
+
+    /// The rack's tabs above a VST2 editor: drawn, clickable, and the plugin
+    /// keeps its full size below them.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn tabs_above_vst2_editor() {
+        use crate::vst3_host::editor_window::{set_tabs, take_tab_clicks, Tab, TabClick};
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetClientRect, GetWindow, PeekMessageW, SendMessageW,
+            TranslateMessage, GW_CHILD, MSG, PM_REMOVE, WM_LBUTTONDOWN,
+        };
+        let pump = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let dll = std::path::PathBuf::from(r"C:\Program Files\Vstplugins\OTT_x64.dll");
+        let desc = inspect(&dll).unwrap().remove(0);
+        let mut inst = Vst2Instance::load(desc, 48000, 512).unwrap();
+        let spec = EditorSpec { title: "OTT — Tabs test", tabs: true, at: Some((200, 200)) };
+        inst.open_editor(&spec).unwrap();
+        let hwnd = inst.editor_window().unwrap();
+        let tab = |id: u64, name: &str, on: bool, loaded: bool| Tab {
+            id,
+            name: name.to_string(),
+            on,
+            loaded,
+            current: id == 2,
+        };
+        set_tabs(
+            hwnd,
+            &[
+                tab(1, "RX 10 Voice De-noise", true, true),
+                tab(2, "OTT", true, true),
+                tab(3, "T-De-Esser", false, true),
+                tab(4, "ValhallaPlate", true, false),
+                tab(5, "Ozone 11 Equalizer", true, true),
+            ],
+        );
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+            };
+            SetWindowPos(hwnd as _, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        pump(300);
+        let (mut outer, mut view) = unsafe { (std::mem::zeroed::<RECT>(), std::mem::zeroed::<RECT>()) };
+        unsafe {
+            GetClientRect(hwnd as _, &mut outer);
+            GetClientRect(GetWindow(hwnd as _, GW_CHILD), &mut view);
+        }
+        let (w, h) = inst.editor_size().unwrap();
+        eprintln!("outer {}x{}, view {}x{}, plugin {}x{}", outer.right, outer.bottom, view.right, view.bottom, w, h);
+        assert_eq!((view.right, view.bottom), (w.max(240), h.max(160)));
+        assert!(outer.bottom > view.bottom);
+        let strip = outer.bottom - view.bottom;
+        // Clicks: the first tab's name, the third tab's dot, the current tab's name
+        let at = |x: i32| ((strip / 2) << 16 | x) as isize;
+        let first_name = 4 + strip;
+        unsafe {
+            SendMessageW(hwnd as _, WM_LBUTTONDOWN, 0, at(first_name + 20));
+        }
+        let clicks: Vec<TabClick> = take_tab_clicks().into_iter().map(|(_, c)| c).collect();
+        assert_eq!(clicks, vec![TabClick::Show(1)]);
+        let hold = std::env::var("LDAW_HOLD_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        pump(hold);
+        eprintln!("after hold: {:?}", take_tab_clicks());
+        inst.close_editor();
     }
 }

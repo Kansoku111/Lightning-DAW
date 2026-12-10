@@ -617,6 +617,16 @@ impl Session {
             })
     }
 
+    /// The rack a plugin sits in: a channel's inserts or an event's FX (not an instrument).
+    pub fn slot_rack(&self, id: InsertId) -> Option<&[InsertSlot]> {
+        self.tracks
+            .iter()
+            .chain(std::iter::once(&self.master))
+            .flat_map(|t| std::iter::once(&t.inserts).chain(t.clips.iter().map(|c| &c.fx)))
+            .find(|rack| rack.iter().any(|i| i.id == id))
+            .map(|rack| rack.as_slice())
+    }
+
     /// Takes a plugin out of wherever it sits.
     pub fn remove_slot(&mut self, id: InsertId) {
         for t in self.tracks.iter_mut().chain(std::iter::once(&mut self.master)) {

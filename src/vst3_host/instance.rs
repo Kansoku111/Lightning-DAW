@@ -1,5 +1,5 @@
 use crate::model::plugin::PluginDescriptor;
-use crate::vst3_host::editor_window::EditorWindow;
+use crate::vst3_host::editor_window::{EditorSpec, EditorWindow};
 use crate::vst3_host::presets::{same_class, Preset};
 use crate::vst3_host::host_app::{
     ParamTouch,
@@ -869,7 +869,7 @@ impl Vst3Instance {
 
     /// Open native Win32 editor window for this VST3 plugin (or bring to front if already open).
     /// Returns the window's `closed_flag` Arc so the UI thread can poll close state lock-free.
-    pub fn open_editor(&mut self, window_title: &str) -> Result<Arc<AtomicBool>, String> {
+    pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
         self.poll_editor_closed();
         if let Some(ref ed) = self.editor {
             ed.window.bring_to_front();
@@ -901,12 +901,12 @@ impl Vst3Instance {
             let w = (rect.right - rect.left).max(240);
             let h = (rect.bottom - rect.top).max(160);
 
-            let window = EditorWindow::create(window_title, w, h)?;
+            let window = EditorWindow::create(spec, w, h)?;
             let closed_flag = Arc::clone(&window.closed_flag);
             let frame = ComWrapper::new(PlugFrame::new(window.hwnd));
             let _ = view.setFrame(frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr());
 
-            let attach_res = view.attached(window.hwnd as *mut c_void, kPlatformTypeHWND);
+            let attach_res = view.attached(window.view as *mut c_void, kPlatformTypeHWND);
             if attach_res != kResultOk {
                 let _ = view.setFrame(std::ptr::null_mut());
                 return Err(format!("IPlugView::attached failed: {}", attach_res));

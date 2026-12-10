@@ -36,6 +36,7 @@ use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
 use crate::ui::{BrowserState, BrowserTab, UiAction};
+use crate::vst3_host::editor_window::{self, EditorSpec, Tab, TabClick};
 use crate::vst3_host::{scan_plugins, MidiEvent, PluginInstance, ScanResult};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
@@ -140,6 +141,8 @@ pub struct LightningDawApp {
     /// The output that dropped off, and since when
     audio_lost: Option<(String, Instant)>,
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
+    /// Windows of the open editors that show their rack as tabs
+    editor_tabs: HashMap<InsertId, isize>,
     pending_drops: Vec<Arc<Mutex<PluginInstance>>>,
     /// Settings of the app (browser folders, audio device)
     prefs: Prefs,
@@ -289,6 +292,7 @@ impl LightningDawApp {
             audio_retry_at: None,
             audio_lost: None,
             open_editors: HashMap::new(),
+            editor_tabs: HashMap::new(),
             pending_drops: Vec::new(),
             prefs,
             audio_alert: None,
@@ -659,6 +663,12 @@ impl LightningDawApp {
     }
 
     fn open_plugin_editor(&mut self, insert_id: InsertId) {
+        self.open_plugin_editor_at(insert_id, None);
+    }
+
+    /// Opens a plugin's window, at `at` on screen when given. Returns whether it opened.
+    fn open_plugin_editor_at(&mut self, insert_id: InsertId, at: Option<(i32, i32)>) -> bool {
+        let tabs = self.session.slot_rack(insert_id).is_some();
         let plugin = self.session.all_slots().find(|i| i.id == insert_id);
         let title = plugin
             .zip(self.session.slot_owner(insert_id))
@@ -670,16 +680,84 @@ impl LightningDawApp {
         let inst_opt = self.engine.plugins.lock().get(&insert_id).cloned();
         if let Some(inst_arc) = inst_opt {
             let mut inst = inst_arc.lock();
-            match inst.open_editor(&title) {
+            let spec = EditorSpec { title: &title, tabs, at };
+            match inst.open_editor(&spec) {
                 Ok(closed_flag) => {
                     self.open_editors.insert(insert_id, closed_flag);
+                    if let Some(hwnd) = inst.editor_window().filter(|_| tabs) {
+                        self.editor_tabs.insert(insert_id, hwnd);
+                    }
                     self.status_message =
                         format!("エディタを開きました: {}", inst.descriptor().name);
+                    return true;
                 }
                 Err(e) => {
                     self.status_message = format!("エディタ表示エラー: {}", e);
                 }
             }
+        }
+        false
+    }
+
+    /// Clicks on the rack tabs above plugin windows: the dot turns a plugin on
+    /// or off, the name shows that plugin in place of the one shown.
+    fn take_tab_clicks(&mut self, actions: &mut Vec<UiAction>) {
+        for (hwnd, click) in editor_window::take_tab_clicks() {
+            let Some(from) = self
+                .editor_tabs
+                .iter()
+                .find_map(|(&id, &h)| (h == hwnd).then_some(id))
+            else {
+                continue;
+            };
+            match click {
+                TabClick::Power(insert_id) => {
+                    let Some(slot) = self.session.all_slots().find(|i| i.id == insert_id) else {
+                        continue;
+                    };
+                    actions.push(if slot.deactivated {
+                        UiAction::ToggleInsertActive { insert_id }
+                    } else {
+                        UiAction::ToggleInsertBypass { insert_id }
+                    });
+                }
+                TabClick::Show(to) => {
+                    if self.open_plugin_editor_at(to, editor_window::window_pos(hwnd)) {
+                        self.close_plugin_editor(from);
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_plugin_editor(&mut self, insert_id: InsertId) {
+        self.open_editors.remove(&insert_id);
+        self.editor_tabs.remove(&insert_id);
+        let inst = self.engine.plugins.lock().get(&insert_id).cloned();
+        if let Some(inst) = inst {
+            inst.lock().close_editor();
+        }
+    }
+
+    /// Brings the tabs of every open plugin window in line with its rack.
+    fn sync_editor_tabs(&mut self) {
+        self.editor_tabs
+            .retain(|id, _| self.open_editors.contains_key(id));
+        for (&id, &hwnd) in &self.editor_tabs {
+            let Some(rack) = self.session.slot_rack(id) else {
+                continue;
+            };
+            let tabs: Vec<Tab> = rack
+                .iter()
+                .map(|s| Tab {
+                    id: s.id,
+                    name: s.plugin.name.clone(),
+                    on: s.enabled,
+                    loaded: !s.deactivated,
+                    current: s.id == id,
+                })
+                .collect();
+            editor_window::set_tabs(hwnd, &tabs);
         }
     }
 
@@ -2305,6 +2383,7 @@ impl eframe::App for LightningDawApp {
         }
         let typing = ctx.wants_keyboard_input() || self.detached_typing;
         let ran_key = self.handle_keys(typing, &mut actions);
+        self.take_tab_clicks(&mut actions);
         if std::mem::take(&mut self.fullscreen_requested) {
             let now = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!now));
@@ -2739,6 +2818,7 @@ impl eframe::App for LightningDawApp {
                 inst_arc.lock().close_editor();
             }
         }
+        self.sync_editor_tabs();
     }
 }
 

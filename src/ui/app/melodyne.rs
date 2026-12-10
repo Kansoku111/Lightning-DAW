@@ -170,7 +170,10 @@ impl LightningDawApp {
         let Some(voice) = self.melodyne.voices.get_mut(&clip) else {
             return;
         };
-        let opened = voice.instance.lock().open_editor(&title);
+        let opened = voice
+            .instance
+            .lock()
+            .open_editor(&crate::vst3_host::editor_window::EditorSpec::titled(&title));
         match opened {
             Ok(closed) => {
                 voice.editor = Some(closed);
