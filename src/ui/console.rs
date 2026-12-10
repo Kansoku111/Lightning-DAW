@@ -7,7 +7,7 @@ use crate::model::session::{
 use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
-    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
+    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, s1_frame, mix_color, S1Colors,
     S1Icon, CARD_GAP, CARD_R, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
@@ -187,6 +187,7 @@ fn side_panel(ui: &mut Ui, h: f32, w: f32, salt: &str) -> (Ui, Rect) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(CARD_R), S1Colors::BG_PANEL);
+    s1_frame(ui.painter(), rect, CornerRadius::same(CARD_R), false);
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(salt)
@@ -432,14 +433,7 @@ fn draw_channel_strip(
             S1Colors::BG_STRIP
         },
     );
-    if selected {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(CARD_R),
-            Stroke::new(1.5_f32, S1Colors::SELECT_OUTLINE),
-            StrokeKind::Inside,
-        );
-    }
+    s1_frame(ui.painter(), rect, CornerRadius::same(CARD_R), selected);
 
     let inner = rect.shrink(PAD);
     let fader_h = (inner.height() * 0.36).clamp(96.0, 230.0);
@@ -461,7 +455,7 @@ fn draw_channel_strip(
             racks
         };
 
-        let mut rack = rack_ui(ui, ins_rect, ("ins_rack", track_id), drop_hover);
+        let mut rack = rack_ui(ui, ins_rect, ("ins_rack", track_id), drop_hover || selected);
         rack_header(&mut rack, "Inserts", |ui| {
             if let Some(plugin) = plugin_pick_menu(ui, cx.plugins, PickKind::Effects) {
                 actions.push(UiAction::InsertPlugin { track_id, plugin });
@@ -480,7 +474,7 @@ fn draw_channel_strip(
                 Pos2::new(racks.left(), ins_rect.bottom() + 2.0),
                 racks.max,
             );
-            let mut rack = rack_ui(ui, sends_rect, ("sends_rack", track_id), false);
+            let mut rack = rack_ui(ui, sends_rect, ("sends_rack", track_id), selected);
             rack_header(&mut rack, "Sends", |ui| {
                 if cx.buses.is_empty() {
                     ui.label(RichText::new("バスなし").color(S1Colors::TEXT_MUTED));
@@ -661,12 +655,11 @@ fn draw_channel_strip(
     });
 }
 
-fn rack_ui(ui: &mut Ui, rect: Rect, salt: (&'static str, TrackId), highlight: bool) -> Ui {
+/// A framed rack; `lit` when its strip is selected or a plugin is dragged over it
+fn rack_ui(ui: &mut Ui, rect: Rect, salt: (&'static str, TrackId), lit: bool) -> Ui {
     ui.painter()
         .rect_filled(rect, CornerRadius::same(4), S1Colors::BG_DEEP);
-    if highlight {
-        s1_highlight(ui.painter(), rect);
-    }
+    s1_frame(ui.painter(), rect, CornerRadius::same(4), lit);
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(salt)
@@ -688,6 +681,8 @@ fn io_menu(ui: &mut Ui, w: f32, label: &str, add_contents: impl FnOnce(&mut Ui))
                 .color(S1Colors::TEXT_PRIMARY),
         )
         .fill(S1Colors::BG_LCD)
+        .stroke(Stroke::new(1.0_f32, S1Colors::FRAME))
+        .corner_radius(CornerRadius::same(3))
         .truncate()
         .min_size(Vec2::new(w, IO_H)),
         add_contents,
@@ -810,22 +805,18 @@ fn draw_nameplate(
     let resp = ui.interact(rect, ui.id().with(("nameplate", track_id)), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        let fill = if selected {
-            color
-        } else {
-            color.gamma_multiply(0.78)
-        };
-        p.rect_filled(rect, CornerRadius::same(4), fill);
-        if selected {
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, Color32::WHITE),
-                StrokeKind::Inside,
-            );
-        }
+        // A pill tinted with the channel color, outlined in it
+        let r = CornerRadius::same((rect.height() * 0.5) as u8);
+        let fill = mix_color(S1Colors::BG_STRIP, color, if selected { 0.42 } else { 0.24 });
+        p.rect_filled(rect, r, fill);
+        p.rect_stroke(
+            rect,
+            r,
+            Stroke::new(if selected { 1.5_f32 } else { 1.0 }, color),
+            StrokeKind::Inside,
+        );
         // Centered when it fits, otherwise left-aligned so the start of the name stays readable.
-        let fg = text_on(color);
+        let fg = S1Colors::TEXT_PRIMARY;
         let galley = p.layout_no_wrap(track.name.clone(), FontId::proportional(10.5), fg);
         let size = galley.size();
         let x = if size.x > rect.width() - 6.0 {
