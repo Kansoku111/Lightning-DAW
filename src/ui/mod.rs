@@ -142,8 +142,7 @@ use egui::{RichText, Ui};
 pub enum BrowserTab {
     Instruments,
     Effects,
-    Loops,
-    Files,
+    Favorites,
     Pool,
 }
 
@@ -160,18 +159,11 @@ pub struct BrowserState {
     pub search: String,
     /// Put the cursor into the search box on the next frame (Ctrl+F)
     pub focus_search: bool,
-    /// Entries of the folder the Files tab shows (None: the drives)
-    listing: Option<(Option<PathBuf>, Vec<(PathBuf, bool)>)>,
-    /// Audio files found under each loop folder
-    loops: Option<Vec<(PathBuf, Vec<PathBuf>)>>,
 }
 
 impl BrowserState {
-    /// Opens a tab; folder contents are read again.
     pub fn show(&mut self, tab: BrowserTab) {
         self.tab = tab;
-        self.listing = None;
-        self.loops = None;
     }
 }
 
@@ -182,8 +174,6 @@ impl Default for BrowserState {
             sort: BrowserSort::Flat,
             search: String::new(),
             focus_search: false,
-            listing: None,
-            loops: None,
         }
     }
 }

@@ -1,16 +1,11 @@
 use crate::model::plugin::{PluginCategory, PluginDescriptor};
-use crate::audio::media::is_audio_file;
 use crate::model::prefs::Prefs;
 use crate::model::session::{Session, TrackId};
 use crate::theme::{s1_tab_button, S1Colors};
 use crate::ui::{BrowserSort, BrowserState, BrowserTab, UiAction};
 use egui::{Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-
-/// Loops listed per folder at most, and how deep subfolders are searched
-const MAX_LOOPS: usize = 3000;
-const LOOP_DEPTH: usize = 6;
 
 const ROW_H: f32 = 20.0;
 
@@ -41,8 +36,7 @@ pub fn draw_browser(
         for (tab, label, w) in [
             (BrowserTab::Instruments, "Instruments", 64.0),
             (BrowserTab::Effects, "Effects", 40.0),
-            (BrowserTab::Loops, "Loops", 32.0),
-            (BrowserTab::Files, "Files", 28.0),
+            (BrowserTab::Favorites, "Favorites", 52.0),
             (BrowserTab::Pool, "Pool", 24.0),
         ] {
             if s1_tab_button(ui, label, state.tab == tab, Vec2::new(w, 22.0)).clicked() {
@@ -52,7 +46,7 @@ pub fn draw_browser(
     });
 
     // Sort mode (plugins only)
-    if matches!(state.tab, BrowserTab::Instruments | BrowserTab::Effects) {
+    if state.tab != BrowserTab::Pool {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             for (sort, label) in [
@@ -86,13 +80,12 @@ pub fn draw_browser(
     }
     let needle = state.search.trim().to_lowercase();
     match state.tab {
-        BrowserTab::Loops => return draw_loops(ui, &mut cx, state, &needle, actions),
-        BrowserTab::Files => return draw_files(ui, &mut cx, state, &needle, actions),
         BrowserTab::Pool => return draw_pool(ui, &mut cx, &needle, actions),
-        BrowserTab::Instruments | BrowserTab::Effects => {}
+        BrowserTab::Instruments | BrowserTab::Effects | BrowserTab::Favorites => {}
     }
     let BrowserCtx {
         plugins,
+        prefs,
         selected_track_id,
         dragging_plugin,
         scanning,
@@ -119,10 +112,12 @@ pub fn draw_browser(
         return;
     }
 
+    let favorites: HashSet<&str> = prefs.favorite_plugins.iter().map(String::as_str).collect();
     let mut list: Vec<&PluginDescriptor> = plugins
         .iter()
-        .filter(|p| {
-            (p.category == PluginCategory::Instrument) == (state.tab == BrowserTab::Instruments)
+        .filter(|p| match state.tab {
+            BrowserTab::Favorites => favorites.contains(p.cid_hex.as_str()),
+            tab => (p.category == PluginCategory::Instrument) == (tab == BrowserTab::Instruments),
         })
         .filter(|p| {
             needle.is_empty()
@@ -132,15 +127,20 @@ pub fn draw_browser(
         .collect();
     list.sort_by_cached_key(|p| p.name.to_lowercase());
 
+    let mut toggled: Option<String> = None;
     let mut row = |ui: &mut Ui, plugin: &PluginDescriptor, show_vendor: bool| {
-        plugin_row(
+        let favorite = favorites.contains(plugin.cid_hex.as_str());
+        if plugin_row(
             ui,
             plugin,
             show_vendor,
+            favorite,
             selected_track_id,
             dragging_plugin,
             actions,
-        );
+        ) {
+            toggled = Some(plugin.cid_hex.clone());
+        }
     };
 
     egui::ScrollArea::vertical()
@@ -188,6 +188,39 @@ pub fn draw_browser(
                 });
             }
         });
+    if let Some(id) = toggled {
+        toggle_favorite(&mut prefs.favorite_plugins, id);
+    }
+}
+
+/// Adds a plugin to the favorites, or takes it out.
+fn toggle_favorite(favorites: &mut Vec<String>, id: String) {
+    if let Some(i) = favorites.iter().position(|f| *f == id) {
+        favorites.remove(i);
+    } else {
+        favorites.push(id);
+    }
+}
+
+/// A five-pointed star; filled, or as an outline.
+fn paint_star(p: &egui::Painter, center: Pos2, radius: f32, filled: bool, color: egui::Color32) {
+    let point = |i: usize| {
+        let r = if i % 2 == 0 { radius } else { radius * 0.45 };
+        let a = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+        center + Vec2::new(a.cos(), a.sin()) * r
+    };
+    let points: Vec<Pos2> = (0..10).map(point).collect();
+    if !filled {
+        p.add(Shape::closed_line(points, Stroke::new(1.0_f32, color)));
+        return;
+    }
+    // The inner pentagon and the five tips are each convex.
+    let inner: Vec<Pos2> = (0..5).map(|i| points[i * 2 + 1]).collect();
+    p.add(Shape::convex_polygon(inner, color, Stroke::NONE));
+    for i in 0..5 {
+        let tip = vec![points[(i * 2 + 9) % 10], points[i * 2], points[i * 2 + 1]];
+        p.add(Shape::convex_polygon(tip, color, Stroke::NONE));
+    }
 }
 
 /// Folder name for "Type" sorting, taken from the sub-categories ("Fx|Reverb" -> "Reverb").
@@ -201,22 +234,30 @@ fn type_key(plugin: &PluginDescriptor) -> String {
         .to_string()
 }
 
+/// One plugin; returns true when its favorite star was toggled.
 fn plugin_row(
     ui: &mut Ui,
     plugin: &PluginDescriptor,
     show_vendor: bool,
+    favorite: bool,
     selected_track_id: TrackId,
     dragging_plugin: &mut Option<PluginDescriptor>,
     actions: &mut Vec<UiAction>,
-) {
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), ROW_H),
         Sense::click_and_drag(),
     );
+    let star_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 9.0, rect.center().y),
+        Vec2::splat(ROW_H - 4.0),
+    );
+    let star = ui.interact(star_rect, resp.id.with("favorite"), Sense::click());
+    let row_hovered = ui.rect_contains_pointer(rect);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        if resp.hovered() || resp.dragged() {
+        if row_hovered || resp.dragged() {
             p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
         }
         let accent = if plugin.category == PluginCategory::Instrument {
@@ -230,9 +271,21 @@ fn plugin_row(
             accent,
         );
 
+        if favorite || row_hovered {
+            let color = if favorite {
+                S1Colors::SOLO_YELLOW
+            } else if star.hovered() {
+                S1Colors::TEXT_PRIMARY
+            } else {
+                S1Colors::TEXT_MUTED
+            };
+            paint_star(&p, star_rect.center(), 5.0, favorite, color);
+        }
+
+        let text_right = star_rect.left() - 2.0;
         let name_right = if show_vendor && !plugin.vendor.is_empty() {
             let vendor = p.text(
-                Pos2::new(rect.right() - 4.0, rect.center().y),
+                Pos2::new(text_right, rect.center().y),
                 Align2::RIGHT_CENTER,
                 &plugin.vendor,
                 FontId::proportional(9.5),
@@ -240,7 +293,7 @@ fn plugin_row(
             );
             vendor.left().max(rect.left() + rect.width() * 0.55) - 6.0
         } else {
-            rect.right()
+            text_right
         };
         let name_clip = Rect::from_min_max(rect.min, Pos2::new(name_right, rect.bottom()));
         // Repaint the row background under the name so a long name never runs into the vendor.
@@ -265,6 +318,15 @@ fn plugin_row(
             plugin: plugin.clone(),
         });
     }
+    let mut toggle = star.clicked();
+    resp.context_menu(|ui| {
+        let label = if favorite { "お気に入りから外す" } else { "お気に入りに追加" };
+        if ui.button(label).clicked() {
+            toggle = true;
+            ui.close_menu();
+        }
+    });
+    toggle
 }
 
 fn file_name(path: &Path) -> String {
@@ -273,46 +335,8 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
-/// Subfolders and audio files of a folder, folders first.
-fn list_folder(folder: &Path) -> Vec<(PathBuf, bool)> {
-    let mut out: Vec<(PathBuf, bool)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| {
-            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-            (e.path(), is_dir)
-        })
-        .filter(|(p, is_dir)| !file_name(p).starts_with('.') && (*is_dir || is_audio_file(p)))
-        .collect();
-    out.sort_by_cached_key(|(p, is_dir)| (!is_dir, file_name(p).to_lowercase()));
-    out
-}
-
-/// Every audio file under `folder`.
-fn collect_loops(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    for (path, is_dir) in list_folder(folder) {
-        if out.len() >= MAX_LOOPS {
-            return;
-        }
-        if !is_dir {
-            out.push(path);
-        } else if depth > 0 {
-            collect_loops(&path, depth - 1, out);
-        }
-    }
-}
-
-fn drives() -> Vec<(PathBuf, bool)> {
-    (b'A'..=b'Z')
-        .map(|c| PathBuf::from(format!("{}:\\", c as char)))
-        .filter(|p| p.exists())
-        .map(|p| (p, true))
-        .collect()
-}
-
 /// A name row with a small mark on the left and a note on the right.
-fn name_row(ui: &mut Ui, name: &str, is_dir: bool, note: &str) -> egui::Response {
+fn name_row(ui: &mut Ui, name: &str, note: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), ROW_H),
         Sense::click_and_drag(),
@@ -322,24 +346,11 @@ fn name_row(ui: &mut Ui, name: &str, is_dir: bool, note: &str) -> egui::Response
         if resp.hovered() || resp.dragged() {
             p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
         }
-        let mark = Pos2::new(rect.left() + 9.0, rect.center().y);
-        if is_dir {
-            p.add(Shape::convex_polygon(
-                vec![
-                    mark + Vec2::new(-2.5, -4.0),
-                    mark + Vec2::new(3.5, 0.0),
-                    mark + Vec2::new(-2.5, 4.0),
-                ],
-                S1Colors::TEXT_SECONDARY,
-                Stroke::NONE,
-            ));
-        } else {
-            p.rect_filled(
-                Rect::from_center_size(mark, Vec2::splat(7.0)),
-                CornerRadius::same(4),
-                S1Colors::ACCENT_BLUE,
-            );
-        }
+        p.rect_filled(
+            Rect::from_center_size(Pos2::new(rect.left() + 9.0, rect.center().y), Vec2::splat(7.0)),
+            CornerRadius::same(4),
+            S1Colors::ACCENT_BLUE,
+        );
         let mut right = rect.right();
         if !note.is_empty() {
             let drawn = p.text(
@@ -371,7 +382,7 @@ fn audio_row(
     note: &str,
     actions: &mut Vec<UiAction>,
 ) -> egui::Response {
-    let resp = name_row(ui, &file_name(path), false, note);
+    let resp = name_row(ui, &file_name(path), note);
     if resp.drag_started() {
         *cx.dragging_file = Some(path.to_path_buf());
     }
@@ -393,104 +404,6 @@ fn list_area(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
             ui.spacing_mut().item_spacing.y = 0.0;
             add(ui);
         });
-}
-
-fn draw_files(
-    ui: &mut Ui,
-    cx: &mut BrowserCtx<'_>,
-    state: &mut BrowserState,
-    needle: &str,
-    actions: &mut Vec<UiAction>,
-) {
-    let folder = cx.prefs.files_folder.clone().filter(|f| f.is_dir());
-    if state.listing.as_ref().is_none_or(|l| l.0 != folder) {
-        let entries = folder.as_deref().map_or_else(drives, list_folder);
-        state.listing = Some((folder.clone(), entries));
-    }
-    let mut go: Option<Option<PathBuf>> = None;
-    if let Some(folder) = &folder {
-        ui.horizontal(|ui| {
-            if ui.button("▲").clicked() {
-                go = Some(folder.parent().map(Path::to_path_buf));
-            }
-            ui.add(egui::Label::new(file_name(folder)).truncate())
-                .on_hover_text(folder.to_string_lossy());
-        });
-    }
-    let entries = state.listing.as_ref().map(|l| l.1.as_slice()).unwrap_or(&[]);
-    list_area(ui, "browser_files", |ui| {
-        for (path, is_dir) in entries {
-            if !needle.is_empty() && !file_name(path).to_lowercase().contains(needle) {
-                continue;
-            }
-            if !is_dir {
-                audio_row(ui, cx, path, "", actions);
-            } else if name_row(ui, &file_name(path), true, "").clicked() {
-                go = Some(Some(path.clone()));
-            }
-        }
-    });
-    if let Some(to) = go {
-        cx.prefs.files_folder = to;
-    }
-}
-
-fn draw_loops(
-    ui: &mut Ui,
-    cx: &mut BrowserCtx<'_>,
-    state: &mut BrowserState,
-    needle: &str,
-    actions: &mut Vec<UiAction>,
-) {
-    if ui.button("フォルダを追加").clicked() {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            if !cx.prefs.loop_folders.contains(&folder) {
-                cx.prefs.loop_folders.push(folder);
-            }
-        }
-    }
-    let folders = &cx.prefs.loop_folders;
-    let stale = state
-        .loops
-        .as_ref()
-        .is_none_or(|l| !l.iter().map(|f| &f.0).eq(folders.iter()));
-    if stale {
-        let scanned = folders.iter().map(|folder| {
-            let mut files = Vec::new();
-            collect_loops(folder, LOOP_DEPTH, &mut files);
-            (folder.clone(), files)
-        });
-        state.loops = Some(scanned.collect());
-    }
-    let mut remove = None;
-    let loops = state.loops.as_deref().unwrap_or(&[]);
-    list_area(ui, "browser_loops", |ui| {
-        for (folder, files) in loops {
-            let header = egui::CollapsingHeader::new(
-                RichText::new(file_name(folder))
-                    .size(11.0)
-                    .color(S1Colors::TEXT_PRIMARY),
-            )
-            .id_salt(("browser_loop_folder", folder))
-            .default_open(true)
-            .show(ui, |ui| {
-                for path in files {
-                    if needle.is_empty() || file_name(path).to_lowercase().contains(needle) {
-                        audio_row(ui, cx, path, "", actions);
-                    }
-                }
-            });
-            header.header_response.context_menu(|ui| {
-                if ui.button("一覧から外す").clicked() {
-                    remove = Some(folder.clone());
-                    ui.close_menu();
-                }
-            });
-        }
-    });
-    if let Some(folder) = remove {
-        cx.prefs.loop_folders.retain(|f| *f != folder);
-    }
 }
 
 fn draw_pool(ui: &mut Ui, cx: &mut BrowserCtx<'_>, needle: &str, actions: &mut Vec<UiAction>) {
@@ -516,21 +429,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folders_show_subfolders_and_audio_only() {
-        let root = std::env::temp_dir().join(format!("ldaw_browser_{}", std::process::id()));
-        let sub = root.join("drums");
-        std::fs::create_dir_all(&sub).unwrap();
-        for file in ["b.wav", "A.MP3", "notes.txt", ".hidden.wav"] {
-            std::fs::write(root.join(file), b"").unwrap();
-        }
-        std::fs::write(sub.join("kick.wav"), b"").unwrap();
-
-        let names: Vec<String> = list_folder(&root).iter().map(|e| file_name(&e.0)).collect();
-        assert_eq!(names, ["drums", "A.MP3", "b.wav"]);
-        let mut loops = Vec::new();
-        collect_loops(&root, LOOP_DEPTH, &mut loops);
-        let names: Vec<String> = loops.iter().map(|p| file_name(p)).collect();
-        assert_eq!(names, ["kick.wav", "A.MP3", "b.wav"]);
-        let _ = std::fs::remove_dir_all(root);
+    fn favorites_toggle_in_and_out() {
+        let mut favorites = vec!["A".to_string()];
+        toggle_favorite(&mut favorites, "B".to_string());
+        assert_eq!(favorites, ["A", "B"]);
+        toggle_favorite(&mut favorites, "A".to_string());
+        assert_eq!(favorites, ["B"]);
     }
 }

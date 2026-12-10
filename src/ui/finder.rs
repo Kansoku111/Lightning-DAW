@@ -131,12 +131,12 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
         }
         Place::Browser => matches!(
             cmd,
-            Browser | ShowInstruments | ShowEffects | ShowLoops | ShowFiles | ShowPool | Search
+            Browser | ShowInstruments | ShowEffects | ShowPool | Search
         ),
         // Everything but what only the editor and the browser take
         Place::Arrange => !matches!(
             cmd,
-            Grid(_) | ShowInstruments | ShowEffects | ShowLoops | ShowFiles | ShowPool | Search
+            Grid(_) | ShowInstruments | ShowEffects | ShowPool | Search
         ),
     }
 }

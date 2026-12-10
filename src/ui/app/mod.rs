@@ -369,6 +369,9 @@ impl LightningDawApp {
             if flags.contains("effects") {
                 app.browser.tab = BrowserTab::Effects;
             }
+            if flags.contains("favorites") {
+                app.browser.tab = BrowserTab::Favorites;
+            }
         } else {
             app.instantiate_all_session_plugins();
         }

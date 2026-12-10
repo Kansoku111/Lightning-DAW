@@ -7,10 +7,8 @@ use std::path::PathBuf;
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Prefs {
-    /// Folder the browser's Files tab shows (None: the drive list)
-    pub files_folder: Option<PathBuf>,
-    /// Folders listed in the browser's Loops tab
-    pub loop_folders: Vec<PathBuf>,
+    /// Class IDs of the plugins starred in the browser
+    pub favorite_plugins: Vec<String>,
     /// Audio device and MIDI port last applied
     pub audio: Option<AudioConfig>,
 }
@@ -29,12 +27,7 @@ impl Prefs {
         let saved = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_json::from_str(&text).ok());
-        saved.unwrap_or_else(|| Self {
-            files_folder: directories::UserDirs::new()
-                .and_then(|u| u.audio_dir().map(PathBuf::from)),
-            loop_folders: Vec::new(),
-            audio: None,
-        })
+        saved.unwrap_or_default()
     }
 
     pub fn save(&self) {

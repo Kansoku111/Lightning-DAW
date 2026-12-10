@@ -104,8 +104,6 @@ impl LightningDawApp {
             Cmd::FloatingWindows => self.toggle_floating(),
             Cmd::OptionalViews => self.toggle_optional_views(),
             Cmd::Fullscreen => self.fullscreen_requested = true,
-            Cmd::ShowLoops => self.show_browser_tab(BrowserTab::Loops),
-            Cmd::ShowFiles => self.show_browser_tab(BrowserTab::Files),
             Cmd::ShowPool => self.show_browser_tab(BrowserTab::Pool),
             Cmd::Search => {
                 self.show_browser = true;
