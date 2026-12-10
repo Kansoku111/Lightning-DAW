@@ -4,7 +4,6 @@ use crate::model::plugin::PluginDescriptor;
 use crate::model::session::{
     AudioInputRoute, InsertId, Session, Track, TrackId, TrackKind, TrackOutputRoute,
 };
-use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
@@ -24,7 +23,6 @@ use std::collections::{HashMap, HashSet};
 const STRIP_W: f32 = 92.0;
 const NARROW_W: f32 = 54.0;
 const MAIN_W: f32 = 104.0;
-const NAV_W: f32 = 28.0;
 const PAD: f32 = 4.0;
 const NAME_H: f32 = 22.0;
 const IO_H: f32 = 17.0;
@@ -73,22 +71,10 @@ pub fn draw_console(
 ) {
     let buses = session.buses();
     let h = ui.available_height().max(360.0);
-    let any_muted = session.tracks.iter().any(|t| t.mute) || session.master.mute;
-    let any_soloed = session.tracks.iter().any(|t| t.solo);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
 
-        draw_nav_column(
-            ui,
-            h,
-            state.narrow_mode,
-            state.show_channel_list,
-            state.show_instruments,
-            any_muted,
-            any_soloed,
-            actions,
-        );
         if *state.show_channel_list {
             draw_channel_list(ui, h, session, state.tracks, actions);
         }
@@ -194,81 +180,6 @@ pub fn draw_console(
             actions,
         );
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_nav_column(
-    ui: &mut Ui,
-    h: f32,
-    narrow_mode: &mut bool,
-    show_channel_list: &mut bool,
-    show_instruments: &mut bool,
-    any_muted: bool,
-    any_soloed: bool,
-    actions: &mut Vec<UiAction>,
-) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(NAV_W, h), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER);
-    let mut col = ui.new_child(
-        UiBuilder::new()
-            .id_salt("console_nav")
-            .max_rect(rect.shrink2(Vec2::new(4.0, 6.0)))
-            .layout(Layout::top_down(Align::Center)),
-    );
-    let ui = &mut col;
-    ui.spacing_mut().item_spacing.y = 4.0;
-    let b = Vec2::new(20.0, 20.0);
-
-    egui::menu::menu_custom_button(
-        ui,
-        egui::Button::new(RichText::new("+").size(13.0))
-            .fill(S1Colors::BG_BUTTON)
-            .min_size(b),
-        |ui| add_track_menu(ui, actions),
-    )
-    .response
-    .on_hover_text("トラックを追加");
-
-    if s1_toggle_button(ui, "↔", !*narrow_mode, S1Colors::BG_BUTTON_HOVER, b)
-        .on_hover_text("Narrow / Normal    Shift+F3")
-        .clicked()
-    {
-        *narrow_mode = !*narrow_mode;
-    }
-    if s1_toggle_button(ui, "≡", *show_channel_list, S1Colors::ACCENT_BLUE, b)
-        .on_hover_text("チャンネル一覧")
-        .clicked()
-    {
-        *show_channel_list = !*show_channel_list;
-    }
-    if s1_toggle_button(ui, "♪", *show_instruments, S1Colors::ACCENT_BLUE, b)
-        .on_hover_text("インストゥルメント")
-        .clicked()
-    {
-        *show_instruments = !*show_instruments;
-    }
-    if s1_toggle_button(ui, "▣", false, S1Colors::BG_BUTTON_HOVER, b)
-        .on_hover_text(command::label("ミキサーシーン", Cmd::Scenes))
-        .clicked()
-    {
-        actions.push(UiAction::Cmd(Cmd::Scenes));
-    }
-
-    ui.add_space(6.0);
-
-    if s1_toggle_button(ui, "M", any_muted, S1Colors::MUTE_RED, b)
-        .on_hover_text("全 Mute 解除    Ctrl+Shift+M")
-        .clicked()
-    {
-        actions.push(UiAction::ClearAllMutes);
-    }
-    if s1_toggle_button(ui, "S", any_soloed, S1Colors::SOLO_YELLOW, b)
-        .on_hover_text("全 Solo 解除    Ctrl+Shift+S")
-        .clicked()
-    {
-        actions.push(UiAction::ClearAllSolos);
-    }
 }
 
 /// Fixed-width panel beside the strips with a title row.
