@@ -875,19 +875,39 @@ impl Vst3Instance {
             ed.window.bring_to_front();
             return Ok(Arc::clone(&ed.window.closed_flag));
         }
+        self.attach_editor(spec, None).map_err(|(e, _)| e)
+    }
+
+    /// Shows the editor in a window another plugin of the rack had, so no
+    /// window closes and opens. On failure the window comes back, still open.
+    pub fn open_editor_in(
+        &mut self,
+        spec: &EditorSpec,
+        window: EditorWindow,
+    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
+        self.close_editor();
+        self.attach_editor(spec, Some(window))
+    }
+
+    fn attach_editor(
+        &mut self,
+        spec: &EditorSpec,
+        reuse: Option<EditorWindow>,
+    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
         let Some(ref ctrl) = self.controller else {
-            return Err(format!("{} has no IEditController UI", self.descriptor.name));
+            return Err((format!("{} has no IEditController UI", self.descriptor.name), reuse));
         };
 
         unsafe {
             let raw_view = ctrl.createView(c"editor".as_ptr());
-            let view = ComPtr::<IPlugView>::from_raw(raw_view)
-                .ok_or_else(|| format!("{} returned null editor view", self.descriptor.name))?;
+            let Some(view) = ComPtr::<IPlugView>::from_raw(raw_view) else {
+                return Err((format!("{} returned null editor view", self.descriptor.name), reuse));
+            };
 
             if view.isPlatformTypeSupported(kPlatformTypeHWND) != kResultOk {
-                return Err(format!(
-                    "{} does not support Win32 HWND UI",
-                    self.descriptor.name
+                return Err((
+                    format!("{} does not support Win32 HWND UI", self.descriptor.name),
+                    reuse,
                 ));
             }
 
@@ -901,7 +921,13 @@ impl Vst3Instance {
             let w = (rect.right - rect.left).max(240);
             let h = (rect.bottom - rect.top).max(160);
 
-            let window = EditorWindow::create(spec, w, h)?;
+            let window = match reuse {
+                Some(window) => {
+                    window.show_as(spec.title, w, h);
+                    window
+                }
+                None => EditorWindow::create(spec, w, h).map_err(|e| (e, None))?,
+            };
             let closed_flag = Arc::clone(&window.closed_flag);
             let frame = ComWrapper::new(PlugFrame::new(window.hwnd));
             let _ = view.setFrame(frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr());
@@ -909,7 +935,7 @@ impl Vst3Instance {
             let attach_res = view.attached(window.view as *mut c_void, kPlatformTypeHWND);
             if attach_res != kResultOk {
                 let _ = view.setFrame(std::ptr::null_mut());
-                return Err(format!("IPlugView::attached failed: {}", attach_res));
+                return Err((format!("IPlugView::attached failed: {}", attach_res), Some(window)));
             }
 
             self.editor = Some(OpenEditor {
@@ -939,21 +965,26 @@ impl Vst3Instance {
     }
 
     pub fn close_editor(&mut self) {
-        if let Some(ed) = self.editor.take() {
-            let OpenEditor {
-                view,
-                _frame,
-                mut window,
-            } = ed;
-            // Strict VST3 teardown order: setFrame(null) -> removed() -> drop(view/frame) -> DestroyWindow
-            unsafe {
-                let _ = view.setFrame(std::ptr::null_mut());
-                let _ = view.removed();
-            }
-            drop(view);
-            drop(_frame);
+        if let Some(mut window) = self.take_editor_window() {
             window.destroy();
         }
+    }
+
+    /// Takes the plugin out of its window and hands the window over, still open.
+    pub fn take_editor_window(&mut self) -> Option<EditorWindow> {
+        let OpenEditor {
+            view,
+            _frame,
+            window,
+        } = self.editor.take()?;
+        // Strict VST3 teardown order: setFrame(null) -> removed() -> drop(view/frame) -> DestroyWindow
+        unsafe {
+            let _ = view.setFrame(std::ptr::null_mut());
+            let _ = view.removed();
+        }
+        drop(view);
+        drop(_frame);
+        Some(window)
     }
 
     /// The plugin's settings: its component state, and the controller's own

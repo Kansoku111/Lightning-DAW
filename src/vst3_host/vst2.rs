@@ -715,11 +715,36 @@ impl Vst2Instance {
             ed.window.bring_to_front();
             return Ok(Arc::clone(&ed.window.closed_flag));
         }
+        self.attach_editor(spec, None).map_err(|(e, _)| e)
+    }
+
+    /// Shows the editor in a window another plugin of the rack had, so no
+    /// window closes and opens. On failure the window comes back, still open.
+    pub fn open_editor_in(
+        &mut self,
+        spec: &EditorSpec,
+        window: EditorWindow,
+    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
+        self.close_editor();
+        self.attach_editor(spec, Some(window))
+    }
+
+    fn attach_editor(
+        &mut self,
+        spec: &EditorSpec,
+        reuse: Option<EditorWindow>,
+    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
         if unsafe { (*self.effect).flags } & FLAG_HAS_EDITOR == 0 {
-            return Err(format!("{} has no editor", self.descriptor.name));
+            return Err((format!("{} has no editor", self.descriptor.name), reuse));
         }
         let (w, h) = self.editor_size().unwrap_or((400, 300));
-        let window = EditorWindow::create(spec, w, h)?;
+        let window = match reuse {
+            Some(window) => {
+                window.show_as(spec.title, w, h);
+                window
+            }
+            None => EditorWindow::create(spec, w, h).map_err(|e| (e, None))?,
+        };
         self.host.editor_hwnd.store(window.hwnd, Ordering::Relaxed);
         self.dispatch(EFF_EDIT_OPEN, 0, 0, window.view as *mut c_void, 0.0);
         // Many plugins only know their size once the editor is open
@@ -754,12 +779,18 @@ impl Vst2Instance {
     }
 
     pub fn close_editor(&mut self) {
-        if let Some(mut ed) = self.editor.take() {
-            idle_timer::stop(ed.window.hwnd);
-            self.dispatch(EFF_EDIT_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
-            self.host.editor_hwnd.store(0, Ordering::Relaxed);
-            ed.window.destroy();
+        if let Some(mut window) = self.take_editor_window() {
+            window.destroy();
         }
+    }
+
+    /// Takes the plugin out of its window and hands the window over, still open.
+    pub fn take_editor_window(&mut self) -> Option<EditorWindow> {
+        let ed = self.editor.take()?;
+        idle_timer::stop(ed.window.hwnd);
+        self.dispatch(EFF_EDIT_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
+        self.host.editor_hwnd.store(0, Ordering::Relaxed);
+        Some(ed.window)
     }
 
     /// The plugin's settings: its own chunk when it has one, else every
@@ -1102,6 +1133,40 @@ mod tests {
         }
         inst.close_editor();
         assert!(inst.editor_window().is_none());
+    }
+
+    /// Switching tabs hands the window from one plugin to the next: the same
+    /// window stays open and shows the new plugin.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn tab_switch_keeps_the_window() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindow, IsWindow, IsWindowVisible, GW_CHILD,
+        };
+        let dll = std::path::PathBuf::from(r"C:\Program Files\Vstplugins\OTT_x64.dll");
+        let desc = inspect(&dll).unwrap().remove(0);
+        let mut a = Vst2Instance::load(desc.clone(), 48000, 512).unwrap();
+        let mut b = Vst2Instance::load(desc, 48000, 512).unwrap();
+        let spec = EditorSpec { title: "A", tabs: true, at: Some((200, 200)) };
+        let flag = a.open_editor(&spec).unwrap();
+        let hwnd = a.editor_window().unwrap();
+        crate::vst3_host::editor_window::hold_view(hwnd, true);
+        let window = a.take_editor_window().unwrap();
+        assert!(a.editor_window().is_none());
+        let spec = EditorSpec { title: "B", tabs: true, at: None };
+        let flag_b = b.open_editor_in(&spec, window).map_err(|(e, _)| e).unwrap();
+        crate::vst3_host::editor_window::hold_view(hwnd, false);
+        assert_eq!(b.editor_window(), Some(hwnd));
+        assert!(Arc::ptr_eq(&flag, &flag_b));
+        unsafe {
+            assert!(IsWindow(hwnd as _) != 0 && IsWindowVisible(hwnd as _) != 0);
+            let view = GetWindow(hwnd as _, GW_CHILD);
+            assert!(IsWindowVisible(view) != 0);
+            assert!(!GetWindow(view, GW_CHILD).is_null(), "plugin is in the view");
+        }
+        b.close_editor();
+        unsafe { assert!(IsWindow(hwnd as _) == 0) };
     }
 
     /// The rack's tabs above a VST2 editor: drawn, clickable, and the plugin

@@ -1,7 +1,7 @@
 //! A loaded plugin of either format, behind one interface.
 
 use crate::model::plugin::{PluginDescriptor, PluginFormat};
-use crate::vst3_host::editor_window::EditorSpec;
+use crate::vst3_host::editor_window::{EditorSpec, EditorWindow};
 use crate::vst3_host::host_app::ParamTouch;
 use crate::vst3_host::instance::{MidiEvent, Vst3Instance};
 use crate::vst3_host::presets::Preset;
@@ -129,6 +129,19 @@ impl PluginInstance {
 
     pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
         each!(self, p => p.open_editor(spec))
+    }
+
+    /// Shows the editor in a window another plugin had (see `take_editor_window`).
+    pub fn open_editor_in(
+        &mut self,
+        spec: &EditorSpec,
+        window: EditorWindow,
+    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
+        each!(self, p => p.open_editor_in(spec, window))
+    }
+
+    pub fn take_editor_window(&mut self) -> Option<EditorWindow> {
+        each!(self, p => p.take_editor_window())
     }
 
     pub fn set_editor_visible(&mut self, visible: bool) {

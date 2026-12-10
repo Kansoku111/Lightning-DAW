@@ -669,11 +669,7 @@ impl LightningDawApp {
     /// Opens a plugin's window, at `at` on screen when given. Returns whether it opened.
     fn open_plugin_editor_at(&mut self, insert_id: InsertId, at: Option<(i32, i32)>) -> bool {
         let tabs = self.session.slot_rack(insert_id).is_some();
-        let plugin = self.session.all_slots().find(|i| i.id == insert_id);
-        let title = plugin
-            .zip(self.session.slot_owner(insert_id))
-            .map(|(i, owner)| format!("{} — {} | Lightning DAW", i.plugin.name, owner))
-            .unwrap_or_else(|| "Plugin Editor | Lightning DAW".to_string());
+        let title = self.editor_title(insert_id);
 
         // Opening a window brings the ones F12 hid back with it
         self.set_floating_hidden(false);
@@ -699,6 +695,68 @@ impl LightningDawApp {
         false
     }
 
+    fn editor_title(&self, insert_id: InsertId) -> String {
+        let plugin = self.session.all_slots().find(|i| i.id == insert_id);
+        plugin
+            .zip(self.session.slot_owner(insert_id))
+            .map(|(i, owner)| format!("{} — {} | Lightning DAW", i.plugin.name, owner))
+            .unwrap_or_else(|| "Plugin Editor | Lightning DAW".to_string())
+    }
+
+    /// Shows plugin `to` in the window that shows `from`, keeping the window:
+    /// no window closes and opens, and the old picture stays until the new
+    /// plugin is in.
+    fn switch_plugin_editor(&mut self, from: InsertId, to: InsertId, hwnd: isize) {
+        if self.open_editors.contains_key(&to) {
+            // `to` already has a window of its own: bring that one up instead
+            if self.open_plugin_editor_at(to, None) {
+                self.close_plugin_editor(from);
+            }
+            return;
+        }
+        let (old, new) = {
+            let plugins = self.engine.plugins.lock();
+            (plugins.get(&from).cloned(), plugins.get(&to).cloned())
+        };
+        let (Some(old), Some(new)) = (old, new) else {
+            return;
+        };
+        editor_window::hold_view(hwnd, true);
+        let window = old.lock().take_editor_window();
+        if let Some(window) = window {
+            self.open_editors.remove(&from);
+            self.editor_tabs.remove(&from);
+            let mut back = Some(window);
+            for (id, inst) in [(to, &new), (from, &old)] {
+                let Some(window) = back.take() else { break };
+                let title = self.editor_title(id);
+                let spec = EditorSpec { title: &title, tabs: true, at: None };
+                let result = inst.lock().open_editor_in(&spec, window);
+                match result {
+                    Ok(closed_flag) => {
+                        self.open_editors.insert(id, closed_flag);
+                        self.editor_tabs.insert(id, hwnd);
+                        if id == to {
+                            let name = inst.lock().descriptor().name.clone();
+                            self.status_message = format!("エディタを開きました: {}", name);
+                        }
+                        break;
+                    }
+                    Err((e, window)) => {
+                        if id == to {
+                            self.status_message = format!("エディタ表示エラー: {}", e);
+                        }
+                        back = window;
+                    }
+                }
+            }
+            // Neither would show: the window goes
+            drop(back);
+            self.sync_editor_tabs();
+        }
+        editor_window::hold_view(hwnd, false);
+    }
+
     /// Clicks on the rack tabs above plugin windows: the dot turns a plugin on
     /// or off, the name shows that plugin in place of the one shown.
     fn take_tab_clicks(&mut self, actions: &mut Vec<UiAction>) {
@@ -721,11 +779,7 @@ impl LightningDawApp {
                         UiAction::ToggleInsertBypass { insert_id }
                     });
                 }
-                TabClick::Show(to) => {
-                    if self.open_plugin_editor_at(to, editor_window::window_pos(hwnd)) {
-                        self.close_plugin_editor(from);
-                    }
-                }
+                TabClick::Show(to) => self.switch_plugin_editor(from, to, hwnd),
             }
         }
     }

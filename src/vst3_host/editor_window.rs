@@ -55,11 +55,11 @@ mod win {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-        GetStockObject, GetTextExtentPoint32W, InvalidateRect, SelectObject, SetBkMode,
+        GetStockObject, GetTextExtentPoint32W, InvalidateRect, RedrawWindow, SelectObject, SetBkMode,
         SetDCBrushColor, SetDCPenColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
         DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-        TRANSPARENT,
+        DT_VCENTER, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RDW_ALLCHILDREN,
+        RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -69,11 +69,12 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-        GetParent, GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, RegisterClassExW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+        GetParent, GetWindowLongPtrW, IsIconic, LoadCursorW, RegisterClassExW,
+        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        ShowWindow, CS_HREDRAW, CS_VREDRAW,
         CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-        WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+        WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETREDRAW, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
         WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
         WS_SYSMENU, WS_VISIBLE,
     };
@@ -548,6 +549,19 @@ mod win {
             self.closed_flag.load(Ordering::SeqCst)
         }
 
+        /// Takes over the window for another plugin of the rack: its title, and
+        /// room for a view of `client_w` x `client_h`.
+        pub fn show_as(&self, title: &str, client_w: i32, client_h: i32) {
+            if self.hwnd == 0 || self.destroyed {
+                return;
+            }
+            let title_w = to_wide(title);
+            unsafe {
+                SetWindowTextW(self.hwnd as HWND, title_w.as_ptr());
+            }
+            resize_editor_hwnd(self.hwnd, client_w, client_h);
+        }
+
         /// Hides or shows the window without taking the focus (F12).
         pub fn set_visible(&self, visible: bool) {
             if self.hwnd != 0 && !self.destroyed {
@@ -589,6 +603,28 @@ mod win {
         (w, h)
     }
 
+    /// Keeps the plugin area's last picture on screen while one plugin is
+    /// swapped for another (held), then paints what is there now (released).
+    pub fn hold_view(hwnd: isize, held: bool) {
+        unsafe {
+            let Some(st) = state(hwnd as HWND) else {
+                return;
+            };
+            if st.view.is_null() {
+                return;
+            }
+            SendMessageW(st.view, WM_SETREDRAW, (!held) as usize, 0);
+            if !held {
+                RedrawWindow(
+                    st.view,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+    }
+
     /// Shows these tabs in the window; repaints only when they changed.
     pub fn set_tabs(hwnd: isize, tabs: &[Tab]) {
         unsafe {
@@ -610,11 +646,6 @@ mod win {
         std::mem::take(&mut *CLICKS.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Top-left corner of the window on screen.
-    pub fn window_pos(hwnd: isize) -> Option<(i32, i32)> {
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        (hwnd != 0 && unsafe { GetWindowRect(hwnd as HWND, &mut r) } != 0).then_some((r.left, r.top))
-    }
 }
 
 #[cfg(not(windows))]
@@ -632,6 +663,7 @@ mod win {
             Err("Native plugin editor window is currently supported on Windows".to_string())
         }
         pub fn bring_to_front(&self) {}
+        pub fn show_as(&self, _title: &str, _w: i32, _h: i32) {}
         pub fn set_visible(&self, _visible: bool) {}
         pub fn is_closed(&self) -> bool {
             true
@@ -641,15 +673,13 @@ mod win {
     pub fn resize_editor_hwnd(_hwnd: isize, w: i32, h: i32) -> (i32, i32) {
         (w, h)
     }
+    pub fn hold_view(_hwnd: isize, _held: bool) {}
     pub fn set_tabs(_hwnd: isize, _tabs: &[Tab]) {}
     pub fn take_tab_clicks() -> Vec<(isize, TabClick)> {
         Vec::new()
     }
-    pub fn window_pos(_hwnd: isize) -> Option<(i32, i32)> {
-        None
-    }
 }
 
-pub use win::{resize_editor_hwnd, set_tabs, take_tab_clicks, window_pos, EditorWindow};
+pub use win::{hold_view, resize_editor_hwnd, set_tabs, take_tab_clicks, EditorWindow};
 #[cfg(windows)]
 pub use win::PLUGIN_WINDOW_CLASS;
