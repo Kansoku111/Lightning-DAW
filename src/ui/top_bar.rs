@@ -75,23 +75,39 @@ pub fn draw_top_bar(
                     actions.push(UiAction::OpenSession);
                     ui.close_menu();
                 }
-                // Songs in the songs folder, the latest saved first
+                // Songs in the songs folder, the latest saved first; then the
+                // ones Studio One opened last
                 ui.menu_button("保存したソング", |ui| {
                     let songs = crate::model::songs_folder::list_songs(
                         &crate::model::songs_folder::songs_folder(),
                     );
-                    if songs.is_empty() {
+                    let studio_one = crate::model::studio_one::recent_songs();
+                    if songs.is_empty() && studio_one.is_empty() {
                         ui.label(RichText::new("なし").color(S1Colors::TEXT_MUTED));
                     }
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-                        for path in songs {
+                        let mut open = |ui: &mut egui::Ui, path: std::path::PathBuf| {
                             let name = path
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_default();
-                            if ui.button(name).clicked() {
+                            let full = path.display().to_string();
+                            if ui.button(name).on_hover_text(full).clicked() {
                                 actions.push(UiAction::OpenSongFile(path));
                                 ui.close_menu();
+                            }
+                        };
+                        let own = !songs.is_empty();
+                        for path in songs {
+                            open(ui, path);
+                        }
+                        if !studio_one.is_empty() {
+                            if own {
+                                ui.separator();
+                            }
+                            ui.label(RichText::new("Studio One").small().color(S1Colors::TEXT_MUTED));
+                            for path in studio_one {
+                                open(ui, path);
                             }
                         }
                     });

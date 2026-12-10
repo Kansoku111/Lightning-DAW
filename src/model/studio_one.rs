@@ -45,6 +45,45 @@ impl Imported {
     }
 }
 
+/// The songs Studio One opened last (its own "recent files"), newest first;
+/// only those still there.
+pub fn recent_songs() -> Vec<PathBuf> {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(PathBuf::from(appdata).join("PreSonus")) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("Studio One"))
+        })
+        .collect();
+    versions.sort();
+    versions
+        .iter()
+        .rev()
+        .find_map(|v| std::fs::read_to_string(v.join("RecentDocuments.settings")).ok())
+        .map(|text| parse_recent(&text))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn parse_recent(settings: &str) -> Vec<PathBuf> {
+    settings
+        .split("url=\"file:///")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(|url| PathBuf::from(percent_decode(url).replace('/', "\\")))
+        .filter(|p| is_studio_one_song(p))
+        .collect()
+}
+
 pub fn is_studio_one_song(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("song"))
 }
@@ -959,6 +998,29 @@ mod tests {
         assert_eq!(percent_decode("a%20b%E3%81%82"), "a bあ");
         assert!((to_db(1.0)).abs() < 1e-6);
         assert!((to_db(0.5) + 6.0206).abs() < 1e-3);
+    }
+
+    #[test]
+    fn recent_songs_list() {
+        let settings = r#"<Settings><Section path="RecentDocuments"><Attributes>
+            <Url type="1" url="file:///C:/Songs/A%20b/A b.song"/>
+            <Url type="1" url="file:///C:/Audio/take.wav"/>
+            <Url type="1" url="file:///F:/x/y.SONG"/></Attributes></Section></Settings>"#;
+        assert_eq!(
+            parse_recent(settings),
+            [PathBuf::from(r"C:\Songs\A b\A b.song"), PathBuf::from(r"F:\x\y.SONG")]
+        );
+    }
+
+    /// Real-machine check: what the menu lists from Studio One.
+    #[test]
+    #[ignore]
+    fn lists_studio_ones_recent_songs() {
+        let songs = recent_songs();
+        for s in &songs {
+            eprintln!("{}", s.display());
+        }
+        assert!(!songs.is_empty());
     }
 
     #[test]

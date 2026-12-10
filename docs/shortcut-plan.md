@@ -381,6 +381,7 @@
 - 別バージョンは、曲と同じ場所の History フォルダに「曲名 v1.ldaw」の形で保存し、今の曲はそのまま。開くのは Ctrl+O。
 - 読み込みは .ldaw か Studio One の .song から、トラックと持ってくる中身を選ぶ。音のファイルはコピーしない。
 - Ctrl+O で Studio One の .song も開ける。トラック・パート・オーディオイベント・音量/パン・インサート・センド・バス/FX チャンネル・マーカーと、各プラグインの設定（.vstpreset / .fxb）を持ってくる。元の .song は書き換えず、保存すると新しい .ldaw になる。Studio One 内蔵のプラグイン、オートメーション、CC、スクラッチパッドは持ってこない。
+- File > 保存したソング には、Lightning で保存した曲の下に Studio One で最近開いた .song も並ぶ（Studio One の RecentDocuments.settings から）。
 - トラック追加は名前・数・種類・色・入力・出力。選んだトラックの下に入る。
 
 | キー | すること |
