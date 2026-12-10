@@ -36,7 +36,7 @@ use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
 use crate::ui::{BrowserState, BrowserTab, UiAction};
-use crate::vst3_host::{scan_vst3_paths, MidiEvent, Vst3Instance};
+use crate::vst3_host::{scan_vst3_incremental, scan_vst3_paths, MidiEvent, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
 use parking_lot::Mutex;
@@ -132,6 +132,8 @@ pub struct LightningDawApp {
     new_scan_path_input: String,
     status_message: String,
     scan_rx: Option<Receiver<Vec<PluginDescriptor>>>,
+    /// The running scan is the startup check: report only what changed.
+    scan_quiet: bool,
     test_note_off_at: Option<Instant>,
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
     pending_drops: Vec<Arc<Mutex<Vst3Instance>>>,
@@ -272,6 +274,7 @@ impl LightningDawApp {
             new_scan_path_input: String::new(),
             status_message: status,
             scan_rx: None,
+            scan_quiet: false,
             test_note_off_at: None,
             open_editors: HashMap::new(),
             pending_drops: Vec::new(),
@@ -351,8 +354,8 @@ impl LightningDawApp {
         }
         app.engine.sync_session(&app.session);
 
-        if !ui_only && app.plugin_cache.plugins.is_empty() {
-            app.start_background_scan();
+        if !ui_only {
+            app.start_startup_scan();
         }
 
         app.reset_history();
@@ -504,6 +507,24 @@ impl LightningDawApp {
 
         std::thread::spawn(move || {
             let found = scan_vst3_paths(&paths);
+            let _ = tx.send(found);
+        });
+    }
+
+    /// At startup, pick up plugins installed (or removed) since the last scan
+    /// without reloading the ones already known.
+    fn start_startup_scan(&mut self) {
+        if self.plugin_cache.plugins.is_empty() {
+            self.start_background_scan();
+            return;
+        }
+        let paths = self.plugin_cache.scan_paths.clone();
+        let cached = self.plugin_cache.plugins.clone();
+        let (tx, rx) = bounded(1);
+        self.scan_rx = Some(rx);
+        self.scan_quiet = true;
+        std::thread::spawn(move || {
+            let found = scan_vst3_incremental(&paths, &cached);
             let _ = tx.send(found);
         });
     }
@@ -2154,13 +2175,21 @@ impl eframe::App for LightningDawApp {
             match rx.try_recv() {
                 Ok(found) => {
                     let count = found.len();
+                    let before = self.plugin_cache.plugins.len();
                     self.plugin_cache.plugins = found;
                     self.plugin_cache.save_to_disk();
                     self.scan_rx = None;
-                    self.status_message = format!("VST3 スキャン完了: {} 個検出", count);
+                    let quiet = std::mem::take(&mut self.scan_quiet);
+                    if !quiet {
+                        self.status_message = format!("VST3 スキャン完了: {} 個検出", count);
+                    } else if count > before {
+                        self.status_message =
+                            format!("新しい VST3 プラグイン: {} 個", count - before);
+                    }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.scan_rx = None;
+                    self.scan_quiet = false;
                     self.status_message =
                         "VST3 スキャンが中断されました。再度お試しください。".to_string();
                 }

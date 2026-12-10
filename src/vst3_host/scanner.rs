@@ -15,6 +15,13 @@ type ExitDllFn = unsafe extern "system" fn() -> bool;
 
 /// Scan all given root directories for `.vst3` plugins.
 pub fn scan_vst3_paths(roots: &[PathBuf]) -> Vec<PluginDescriptor> {
+    scan_vst3_incremental(roots, &[])
+}
+
+/// Like `scan_vst3_paths`, but reuses `cached` entries whose bundle is still
+/// on disk and only loads bundles the cache does not know yet. Bundles that
+/// are gone drop out. This is what runs at startup, as Studio One does.
+pub fn scan_vst3_incremental(roots: &[PathBuf], cached: &[PluginDescriptor]) -> Vec<PluginDescriptor> {
     let mut bundle_paths = Vec::new();
     for root in roots {
         if root.exists() {
@@ -22,8 +29,19 @@ pub fn scan_vst3_paths(roots: &[PathBuf]) -> Vec<PluginDescriptor> {
         }
     }
 
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
     let mut results = Vec::new();
     for bundle in bundle_paths {
+        let k = key(&bundle);
+        let known: Vec<_> = cached
+            .iter()
+            .filter(|d| key(&d.path) == k && d.binary_path.exists())
+            .cloned()
+            .collect();
+        if !known.is_empty() {
+            results.extend(known);
+            continue;
+        }
         if let Some(binary) = resolve_vst3_binary(&bundle) {
             if let Ok(mut descs) = inspect_vst3_binary(&bundle, &binary) {
                 results.append(&mut descs);
@@ -78,23 +96,42 @@ pub fn resolve_vst3_binary(bundle: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     let arch_dir = bundle.join("Contents").join("x86_64-linux");
 
-    if arch_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&arch_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_file() {
-                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                    if ext.eq_ignore_ascii_case("vst3")
-                        || ext.eq_ignore_ascii_case("dll")
-                        || ext.eq_ignore_ascii_case("so")
-                    {
-                        return Some(p);
-                    }
-                }
-            }
-        }
+    // The binary is normally named after the bundle; the folder can also hold
+    // helper libraries (e.g. onnxruntime.dll) that must not be picked instead.
+    let files: Vec<PathBuf> = std::fs::read_dir(&arch_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    let ext_is = |p: &Path, want: &str| {
+        p.extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case(want))
+            .unwrap_or(false)
+    };
+    let stem = bundle.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+    let same_stem = |p: &&PathBuf| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()) == stem;
+    files
+        .iter()
+        .find(|p| ext_is(p, "vst3") && same_stem(p))
+        .or_else(|| files.iter().find(|p| ext_is(p, "vst3")))
+        .or_else(|| files.iter().find(|p| same_stem(p) && (ext_is(p, "dll") || ext_is(p, "so"))))
+        .cloned()
+}
+
+/// Load a plugin binary so that DLLs shipped next to it (in the bundle's
+/// arch folder) resolve, as hosts like Studio One allow.
+pub(crate) fn load_plugin_library(binary: &Path) -> Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    unsafe {
+        use libloading::os::windows::{Library as WinLibrary, LOAD_WITH_ALTERED_SEARCH_PATH};
+        WinLibrary::load_with_flags(binary, LOAD_WITH_ALTERED_SEARCH_PATH).map(Into::into)
     }
-    None
+    #[cfg(not(windows))]
+    unsafe {
+        Library::new(binary)
+    }
 }
 
 fn cstr_from_i8_array(buf: &[i8]) -> String {
@@ -117,7 +154,7 @@ fn classify_plugin(subcats: &str) -> PluginCategory {
 
 fn inspect_vst3_binary(bundle: &Path, binary: &Path) -> Result<Vec<PluginDescriptor>, String> {
     unsafe {
-        let lib = Library::new(binary).map_err(|e| format!("Failed to load {:?}: {}", binary, e))?;
+        let lib = load_plugin_library(binary).map_err(|e| format!("Failed to load {:?}: {}", binary, e))?;
 
         #[cfg(windows)]
         let mut did_init = false;
@@ -201,5 +238,42 @@ fn inspect_vst3_binary(bundle: &Path, binary: &Path) -> Result<Vec<PluginDescrip
 
         drop(lib);
         Ok(descs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_binary_skips_helper_dlls() {
+        let root = std::env::temp_dir().join(format!("ld_scan_{}", std::process::id()));
+        let arch = root.join("PitchNet.vst3").join("Contents").join(if cfg!(windows) {
+            "x86_64-win"
+        } else {
+            "x86_64-linux"
+        });
+        std::fs::create_dir_all(&arch).unwrap();
+        std::fs::write(arch.join("onnxruntime.dll"), b"").unwrap();
+        std::fs::write(arch.join("PitchNet.vst3"), b"").unwrap();
+        let found = resolve_vst3_binary(&root.join("PitchNet.vst3")).unwrap();
+        assert_eq!(found.file_name().unwrap(), "PitchNet.vst3");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real-machine check: the three plugins Studio One sees but the old
+    /// scanner missed. Run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn scans_studio_one_only_plugins() {
+        let base = PathBuf::from(r"C:\Program Files\Common Files\VST3");
+        for rel in ["buspress.vst3", "vocalpress.vst3", r"Session Loops\PitchNet.vst3"] {
+            let bundle = base.join(rel);
+            let bin = resolve_vst3_binary(&bundle).unwrap();
+            let descs = inspect_vst3_binary(&bundle, &bin).unwrap();
+            assert!(!descs.is_empty(), "{rel}");
+            eprintln!("{rel}: {}", descs[0].name);
+        }
     }
 }

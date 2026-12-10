@@ -8,4 +8,4 @@ pub mod scanner;
 
 pub use host_app::ParamTouch;
 pub use instance::{MidiEvent, Vst3Instance};
-pub use scanner::scan_vst3_paths;
+pub use scanner::{scan_vst3_incremental, scan_vst3_paths};

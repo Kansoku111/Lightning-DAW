@@ -57,7 +57,7 @@ impl Vst3Module {
         }
 
         unsafe {
-            let lib = Library::new(path)
+            let lib = super::scanner::load_plugin_library(path)
                 .map_err(|e| format!("Failed to load VST3 binary {:?}: {}", path, e))?;
 
             #[cfg(windows)]
