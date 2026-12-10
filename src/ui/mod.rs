@@ -7,7 +7,6 @@ pub mod console;
 pub mod event_fx;
 pub mod export;
 pub mod finder;
-pub mod inspector;
 pub mod keys;
 pub mod mixer_windows;
 pub mod pad_tabs;
@@ -99,7 +98,7 @@ pub enum EditCmd {
     NudgeFine { up: bool },
 }
 
-/// Track color swatches (shared by the console, arrange and inspector menus).
+/// Track color swatches (shared by the console and arrange menus).
 /// Returns true when a color was picked.
 pub fn track_color_swatches(ui: &mut Ui, color: &mut [u8; 3]) -> bool {
     let mut picked = false;

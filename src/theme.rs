@@ -194,7 +194,6 @@ pub enum S1Icon {
     Record,
     Monitor,
     Metronome,
-    Info,
     Play,
     Stop,
     ToStart,
@@ -429,13 +428,6 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 col,
                 Stroke::NONE,
             ));
-        }
-        S1Icon::Info => {
-            p.circle_filled(Pos2::new(c.x, c.y - 4.5), 1.3, col);
-            p.line_segment(
-                [Pos2::new(c.x, c.y - 1.5), Pos2::new(c.x, c.y + 5.5)],
-                Stroke::new(2.0_f32, col),
-            );
         }
         S1Icon::Play => {
             p.add(Shape::convex_polygon(

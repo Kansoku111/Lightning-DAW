@@ -22,7 +22,6 @@ pub fn draw_top_bar(
     ui: &mut Ui,
     session: &Session,
     selected_track_id: TrackId,
-    show_inspector: &mut bool,
     show_browser: &mut bool,
     console_narrow: &mut bool,
     console_channel_list: &mut bool,
@@ -49,19 +48,6 @@ pub fn draw_top_bar(
 
     ui.allocate_ui_with_layout(bar.size(), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-
-        if s1_icon_button(
-            ui,
-            S1Icon::Info,
-            *show_inspector,
-            S1Colors::ACCENT_BLUE,
-            Vec2::new(22.0, 22.0),
-        )
-        .on_hover_text(command::label("Inspector", Cmd::Inspector))
-        .clicked()
-        {
-            *show_inspector = !*show_inspector;
-        }
 
         ui.scope(|ui| {
             flat_widgets(ui);
@@ -213,11 +199,6 @@ pub fn draw_top_bar(
             });
 
             ui.menu_button("View", |ui| {
-                let inspector = command::label("Inspector", Cmd::Inspector);
-                if ui.button(check(*show_inspector, &inspector)).clicked() {
-                    *show_inspector = !*show_inspector;
-                    ui.close_menu();
-                }
                 let browser = command::label("Browser", Cmd::Browser);
                 if ui.button(check(*show_browser, &browser)).clicked() {
                     *show_browser = !*show_browser;

@@ -31,7 +31,6 @@ use std::path::{Path, PathBuf};
 use crate::theme::{apply_studio_one_theme, S1Colors};
 use crate::ui::browser::{draw_browser, BrowserCtx};
 use crate::ui::finder::{draw_finder, Finder};
-use crate::ui::inspector::draw_inspector;
 use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
@@ -80,7 +79,6 @@ pub struct LightningDawApp {
     selected_track_id: TrackId,
     /// Selection the record arm last followed, and the track it armed
     arm_follows: (Option<TrackId>, Option<TrackId>),
-    show_inspector: bool,
     show_browser: bool,
     show_settings: bool,
     console_narrow: bool,
@@ -155,8 +153,8 @@ pub struct LightningDawApp {
     console_float: Float,
     /// F12: floating windows are out of the way
     floating_hidden: bool,
-    /// Inspector, Browser and lower zone as Shift+F12 hid them
-    hidden_views: Option<(bool, bool, Option<LowerView>)>,
+    /// Browser and lower zone as Shift+F12 hid them
+    hidden_views: Option<(bool, Option<LowerView>)>,
     fullscreen_requested: bool,
     visibility_undo: Vec<Vec<TrackId>>,
     visibility_redo: Vec<Vec<TrackId>>,
@@ -247,7 +245,6 @@ impl LightningDawApp {
             devices,
             midi_ports,
             plugin_cache,
-            show_inspector: true,
             show_browser: true,
             show_settings: false,
             console_narrow: false,
@@ -2426,7 +2423,6 @@ impl eframe::App for LightningDawApp {
                     ui,
                     &self.session,
                     self.selected_track_id,
-                    &mut self.show_inspector,
                     &mut self.show_browser,
                     &mut self.console_narrow,
                     &mut self.console_channel_list,
@@ -2551,31 +2547,6 @@ impl eframe::App for LightningDawApp {
                 self.lower_rect = Some(panel.response.rect);
             }
             _ => {}
-        }
-
-        // Left Inspector Panel (F4)
-        if self.show_inspector {
-            egui::SidePanel::left("s1_inspector")
-                .resizable(true)
-                .default_width(196.0)
-                .min_width(170.0)
-                .max_width(280.0)
-                .frame(
-                    Frame::new()
-                        .fill(S1Colors::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                        .inner_margin(Margin::same(8)),
-                )
-                .show(ctx, |ui| {
-                    draw_inspector(
-                        ui,
-                        &mut self.session,
-                        self.selected_track_id,
-                        &open_editor_ids,
-                        &self.plugin_cache.plugins,
-                        &mut actions,
-                    );
-                });
         }
 
         // Center: Arrange view

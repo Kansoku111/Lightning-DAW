@@ -120,7 +120,6 @@ impl LightningDawApp {
             Cmd::UndoVisibility => self.step_visibility(true),
             Cmd::RedoVisibility => self.step_visibility(false),
             Cmd::NarrowConsole => self.console_narrow = !self.console_narrow,
-            Cmd::Inspector => self.show_inspector = !self.show_inspector,
             Cmd::Browser => self.show_browser = !self.show_browser,
             Cmd::ShowInstruments => self.show_browser_tab(BrowserTab::Instruments),
             Cmd::ShowEffects => self.show_browser_tab(BrowserTab::Effects),

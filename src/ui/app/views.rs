@@ -169,19 +169,15 @@ impl LightningDawApp {
         }
     }
 
-    /// Shift+F12: hides Inspector, Browser and the lower zone, or brings them back.
+    /// Shift+F12: hides the Browser and the lower zone, or brings them back.
     pub(super) fn toggle_optional_views(&mut self) {
-        if self.show_inspector || self.show_browser || self.lower.is_some() {
-            self.hidden_views = Some((self.show_inspector, self.show_browser, self.lower));
-            self.show_inspector = false;
+        if self.show_browser || self.lower.is_some() {
+            self.hidden_views = Some((self.show_browser, self.lower));
             self.show_browser = false;
             self.lower = None;
         } else {
-            let (inspector, browser, lower) =
-                self.hidden_views
-                    .take()
-                    .unwrap_or((true, true, Some(LowerView::Console)));
-            self.show_inspector = inspector;
+            let (browser, lower) =
+                self.hidden_views.take().unwrap_or((true, Some(LowerView::Console)));
             self.show_browser = browser;
             self.lower = lower.filter(|view| !self.float(*view).detached);
         }
