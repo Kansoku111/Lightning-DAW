@@ -106,6 +106,15 @@ impl<T: Copy + PartialEq> Selection<T> {
         self.anchor = self.anchor.filter(&keep);
     }
 
+    /// The same selection told in other terms; what `f` cannot tell is dropped.
+    pub fn map<U: Copy + PartialEq>(&self, f: impl Fn(T) -> Option<U>) -> Selection<U> {
+        Selection {
+            items: self.items.iter().filter_map(|x| f(*x)).collect(),
+            focus: self.focus.and_then(&f),
+            anchor: self.anchor.and_then(&f),
+        }
+    }
+
     /// Moves the focus to `to`; `order` lists the things in the order they are shown.
     pub fn go(&mut self, order: &[T], to: T, mode: NavMode) {
         let index = |x: T| order.iter().position(|y| *y == x);

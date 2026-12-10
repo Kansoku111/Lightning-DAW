@@ -205,10 +205,17 @@ impl LightningDawApp {
             }
             Cmd::ZoomFull => {
                 if in_editor {
-                    let part = self.editor.clip.and_then(|id| self.session.find_clip(id));
-                    if let Some((_, c)) = part {
-                        let (start, len) = (c.start, c.length);
-                        self.editor.zoom_full(start, len);
+                    // All the parts of the track
+                    let track = self.editor.track.and_then(|id| self.session.find_track(id));
+                    let span = track.and_then(|t| {
+                        t.clips
+                            .iter()
+                            .filter(|c| c.is_midi())
+                            .map(|c| (c.start, c.end()))
+                            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    });
+                    if let Some((start, end)) = span {
+                        self.editor.zoom_full(start, end - start);
                     }
                 } else {
                     let end = self.session.content_end();
@@ -260,8 +267,7 @@ impl LightningDawApp {
             if cmd == Cmd::ZoomLoop {
                 return self.editor.fit_target(looped.0, looped.1, None);
             }
-            let (_, clip) = self.session.find_clip(self.editor.clip?)?;
-            let (start, end, low, high) = self.editor.selection_span(clip)?;
+            let (start, end, low, high) = self.editor.selection_span()?;
             return self
                 .editor
                 .fit_target(start, end, vertical.then_some((low, high)));
@@ -442,6 +448,11 @@ impl LightningDawApp {
                 playhead,
                 tool,
             );
+            // Edits in a shared pattern show up in all its copies (the piano roll
+            // passes its own on when it puts notes back)
+            if let Some(id) = self.editor.clip {
+                self.session.sync_shared(id);
+            }
         } else {
             draw_piano_roll(
                 ui,
@@ -451,10 +462,6 @@ impl LightningDawApp {
                 playhead,
                 actions,
             );
-        }
-        // Edits in a shared part show up in all its copies
-        if let Some(id) = self.editor.clip {
-            self.session.sync_shared(id);
         }
     }
 

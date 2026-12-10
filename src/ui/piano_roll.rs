@@ -2,6 +2,8 @@ use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
 use crate::model::note_edit::{duplicate, Area, Clipboard};
 use crate::model::pen::{self, Grab, PenDefaults};
+use crate::model::track_notes::{gather, scatter, NoteRef, PartSpan};
+use std::collections::HashMap;
 use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
@@ -29,6 +31,9 @@ const ROW_H_RANGE: (f32, f32) = (7.0, 32.0);
 const PPB_RANGE: (f32, f32) = (8.0, 600.0);
 
 pub struct EditorState {
+    /// The track shown: all its parts' notes are one piano roll (Domino)
+    pub track: Option<TrackId>,
+    /// The part opened last, or of the notes selected last (a pattern opens the step grid)
     pub clip: Option<ClipId>,
     /// The editor's own mouse tool (the arrange view keeps another one)
     pub tool: Tool,
@@ -45,7 +50,14 @@ pub struct EditorState {
     pub focused: bool,
     /// Ruler and note area last frame (zoom to fit, pointer position)
     view: Option<Rect>,
+    /// The selection in the notes of `work`
     selected: Selection<usize>,
+    /// The selection between gestures, by part
+    refs: Selection<NoteRef>,
+    /// The track's notes being edited; kept while a button is down, then put back
+    work: Option<Work>,
+    /// Song range and pitch range of the selection, last frame
+    span: Option<(f64, f64, u8, u8)>,
     drag: Option<NoteDrag>,
     rubber: Option<Pos2>,
     /// Notes the eraser has touched, removed when the button is let go
@@ -80,6 +92,14 @@ pub struct EditorState {
     clipboard_at: f64,
 }
 
+/// A track's notes in song positions while the editor works on them.
+struct Work {
+    notes: Vec<MidiNote>,
+    original: Vec<MidiNote>,
+    refs: Vec<NoteRef>,
+    parts: Vec<PartSpan>,
+}
+
 struct NoteDrag {
     grab: Grab,
     grab_beat: f64,
@@ -106,6 +126,7 @@ struct NoteDrag {
 impl Default for EditorState {
     fn default() -> Self {
         Self {
+            track: None,
             clip: None,
             tool: Tool::Arrow,
             pen: PenDefaults::default(),
@@ -118,6 +139,9 @@ impl Default for EditorState {
             focused: false,
             view: None,
             selected: Selection::default(),
+            refs: Selection::default(),
+            work: None,
+            span: None,
             drag: None,
             rubber: None,
             erasing: Vec::new(),
@@ -272,19 +296,9 @@ impl EditorState {
         Some(z)
     }
 
-    /// Song range and pitch range of the selected notes of `clip`.
-    pub fn selection_span(&self, clip: &Clip) -> Option<(f64, f64, u8, u8)> {
-        let ClipContent::Midi { notes } = &clip.content else {
-            return None;
-        };
-        self.selected
-            .iter()
-            .filter_map(|&i| notes.get(i))
-            .map(|n| {
-                let start = clip.start + n.start;
-                (start, start + n.length, n.pitch, n.pitch)
-            })
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)))
+    /// Song range and pitch range of the selected notes.
+    pub fn selection_span(&self) -> Option<(f64, f64, u8, u8)> {
+        self.span
     }
 
     /// Beats the editor shows from left to right.
@@ -294,7 +308,7 @@ impl EditorState {
 
     /// The song position under `pos` (snapped like the editor), if it is over the notes.
     pub fn beat_at_pointer(&self, pos: Pos2, grid: f64) -> Option<f64> {
-        let view = self.view.filter(|v| self.clip.is_some() && v.contains(pos))?;
+        let view = self.view.filter(|v| self.track.is_some() && v.contains(pos))?;
         let beat = self.scroll_beats + ((pos.x - view.left()) / self.px_per_beat) as f64;
         let beat = if self.snap {
             (beat / grid).round() * grid
@@ -320,9 +334,14 @@ impl EditorState {
         }
     }
 
-    pub fn open(&mut self, clip: &Clip) {
+    /// Opens `track` at its part `clip`.
+    pub fn open(&mut self, track: TrackId, clip: &Clip) {
+        self.track = Some(track);
         self.clip = Some(clip.id);
         self.selected.clear();
+        self.refs.clear();
+        self.work = None;
+        self.area = None;
         self.drag = None;
         self.rubber = None;
         self.scroll_beats = (clip.start - 0.5).max(0.0);
@@ -333,6 +352,17 @@ impl EditorState {
             _ => 60,
         };
         self.center_pitch = Some(center);
+    }
+
+    /// Nothing open (another song).
+    pub fn close(&mut self) {
+        self.track = None;
+        self.clip = None;
+        self.selected.clear();
+        self.refs.clear();
+        self.work = None;
+        self.drag = None;
+        self.rubber = None;
     }
 }
 
@@ -454,34 +484,41 @@ pub fn draw_piano_roll(
     let toolbar = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_H));
     painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER);
 
-    let found = st.clip.and_then(|id| {
-        session.tracks.iter().enumerate().find_map(|(ti, t)| {
-            t.clips
-                .iter()
-                .position(|c| c.id == id && c.is_midi())
-                .map(|ci| (ti, ci))
-        })
-    });
-    let Some((ti, ci)) = found else {
-        st.clip = None;
+    let Some(ti) = st
+        .track
+        .and_then(|id| session.tracks.iter().position(|t| t.id == id))
+    else {
+        st.close();
         return;
     };
-
     let track_id = session.tracks[ti].id;
     let rgb = session.tracks[ti].color;
     let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
     let track_name = session.tracks[ti].name.clone();
-    let Clip {
-        start: clip_start,
-        length: clip_len,
-        name: clip_name,
-        content,
-        ..
-    } = &mut session.tracks[ti].clips[ci];
-    let (clip_start, clip_len) = (*clip_start, *clip_len);
-    let ClipContent::Midi { notes } = content else {
-        return;
+    // The whole track as one list of notes in song positions
+    let mut work = match st.work.take() {
+        Some(w) => w,
+        None => {
+            let g = gather(&session.tracks[ti].clips);
+            let index: HashMap<NoteRef, usize> =
+                g.refs.iter().enumerate().map(|(i, r)| (*r, i)).collect();
+            st.selected = st.refs.map(|r| index.get(&r).copied());
+            Work {
+                original: g.notes.clone(),
+                notes: g.notes,
+                refs: g.refs,
+                parts: g.parts,
+            }
+        }
     };
+    let clip_name = st
+        .clip
+        .and_then(|id| session.tracks[ti].clips.iter().find(|c| c.id == id))
+        .map(|c| c.name.clone());
+    let parts = work.parts.clone();
+    // Song positions: the notes are not counted from a part's start
+    let clip_start = 0.0;
+    let notes = &mut work.notes;
     let count = notes.len();
     st.selected.retain(|&i| i < count);
     st.erasing.retain(|&i| i < count);
@@ -515,7 +552,10 @@ pub fn draw_piano_roll(
     lt.painter().rect_filled(swatch, CornerRadius::same(2), color);
     lt.add_space(4.0);
     lt.label(
-        RichText::new(format!("{}  ·  {}", track_name, clip_name))
+        RichText::new(match clip_name {
+            Some(part) => format!("{}  ·  {}", track_name, part),
+            None => track_name,
+        })
             .size(11.5)
             .color(S1Colors::TEXT_PRIMARY),
     );
@@ -1395,22 +1435,27 @@ pub fn draw_piano_roll(
             Stroke::new(1.0_f32, col),
         );
     }
-    // Outside the part
-    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, 90);
-    let (cx0, cx1) = (x_of(clip_start), x_of(clip_start + clip_len));
-    if cx0 > grid.left() {
-        gp.rect_filled(
-            Rect::from_min_max(grid.min, Pos2::new(cx0, grid.bottom())),
-            CornerRadius::ZERO,
-            shade,
-        );
+    // Parts: a little lighter than the time outside them, with their edges
+    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, 55);
+    let mut from = grid.left();
+    let mut spans: Vec<(f32, f32)> = parts.iter().map(|p| (x_of(p.start), x_of(p.end))).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for &(x0, x1) in spans.iter().chain([(grid.right(), grid.right())].iter()) {
+        if x0 > from {
+            gp.rect_filled(
+                Rect::from_min_max(Pos2::new(from, grid.top()), Pos2::new(x0.min(grid.right()), grid.bottom())),
+                CornerRadius::ZERO,
+                shade,
+            );
+        }
+        from = from.max(x1);
     }
-    if cx1 < grid.right() {
-        gp.rect_filled(
-            Rect::from_min_max(Pos2::new(cx1, grid.top()), grid.max),
-            CornerRadius::ZERO,
-            shade,
-        );
+    for &(x0, x1) in &spans {
+        for x in [x0, x1] {
+            if x > grid.left() && x < grid.right() {
+                gp.vline(x, grid.y_range(), Stroke::new(1.0_f32, color.gamma_multiply(0.35)));
+            }
+        }
     }
     // Notes
     for (i, n) in notes.iter().enumerate() {
@@ -1418,7 +1463,11 @@ pub fn draw_piano_roll(
         if !r.intersects(grid) {
             continue;
         }
-        let inside = n.start < clip_len;
+        // Left outside its part (it does not play)
+        let inside = !n.home.is_some_and(|(id, was)| {
+            (n.start - was).abs() < 1e-9
+                && !parts.iter().any(|p| p.id == id && p.contains(n.start))
+        });
         let vel_t = n.velocity as f32 / 127.0;
         let mut fill = mix_color(mix_color(color, S1Colors::BG_DEEP, 0.55), color, vel_t);
         if !inside {
@@ -1558,14 +1607,14 @@ pub fn draw_piano_roll(
     // Ruler
     let rp = ui.painter_at(ruler);
     rp.rect_filled(ruler, CornerRadius::ZERO, S1Colors::BG_HEADER);
-    rp.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(cx0, ruler.bottom() - 3.0),
-            Pos2::new(cx1, ruler.bottom()),
-        ),
-        CornerRadius::ZERO,
-        color,
-    );
+    for p in &parts {
+        let bar = Rect::from_min_max(
+            Pos2::new(x_of(p.start), ruler.bottom() - 3.0),
+            Pos2::new(x_of(p.end) - 1.0, ruler.bottom()),
+        );
+        let current = st.clip == Some(p.id);
+        rp.rect_filled(bar, CornerRadius::ZERO, if current { color } else { color.gamma_multiply(0.55) });
+    }
     paint_ruler_numbers(&rp, ruler, 0.0, scroll, ppb, view_beats);
     painter.rect_filled(
         Rect::from_min_max(
@@ -1584,5 +1633,24 @@ pub fn draw_piano_roll(
             [Pos2::new(px, ruler.top()), Pos2::new(px, full.bottom())],
             Stroke::new(1.0_f32, head_col),
         );
+    }
+
+    st.span = st
+        .selected
+        .iter()
+        .filter_map(|&i| work.notes.get(i))
+        .map(|n| (n.start, n.start + n.length, n.pitch, n.pitch))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)));
+    // While a button is down the edits stay here; then they go into the parts
+    if ui.input(|i| i.pointer.any_down()) {
+        st.work = Some(work);
+    } else if work.notes != work.original {
+        let refs = scatter(session, track_id, &work.notes);
+        st.refs = st.selected.map(|i| refs.get(i).copied());
+        if let Some(r) = st.refs.items().first() {
+            st.clip = Some(r.part);
+        }
+    } else {
+        st.refs = st.selected.map(|i| work.refs.get(i).copied());
     }
 }

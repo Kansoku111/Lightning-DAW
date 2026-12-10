@@ -30,6 +30,10 @@ pub struct MidiNote {
     /// How far quantizing moved the start (Restore Timing takes it back)
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quantized_by: f64,
+    /// While the piano roll edits a whole track: the part the note came from and
+    /// its song position then. Never saved.
+    #[serde(skip)]
+    pub home: Option<(ClipId, f64)>,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -48,6 +52,7 @@ impl MidiNote {
             length,
             velocity,
             quantized_by: 0.0,
+            home: None,
         }
     }
 }
@@ -1019,6 +1024,7 @@ mod tests {
             length: 0.5,
             velocity: 100,
             quantized_by: 0.0,
+            home: None,
         };
         let part = Clip {
             id: 3,
@@ -1083,6 +1089,7 @@ mod tests {
                     length: 1.0,
                     velocity: 100,
                     quantized_by: 0.0,
+                    home: None,
                 }],
             },
             quantized_by: 0.0,
@@ -1292,6 +1299,7 @@ mod tests {
             length: 1.0,
             velocity: 100,
             quantized_by: 0.0,
+            home: None,
         };
         session.find_track_mut(tid).unwrap().clips.push(Clip {
             id,

@@ -196,7 +196,7 @@ impl LightningDawApp {
         }
         self.arrange.events.clear();
         self.arrange.ranges.clear();
-        self.editor.clip = None;
+        self.editor.close();
         self.event_fx = None;
         self.match_plugins_to_song();
     }

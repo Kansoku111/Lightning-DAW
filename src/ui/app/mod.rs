@@ -347,11 +347,11 @@ impl LightningDawApp {
                     .session
                     .tracks
                     .iter()
-                    .flat_map(|t| t.clips.iter())
-                    .find(|c| c.is_midi())
-                    .cloned();
-                if let Some(c) = first_part {
-                    app.editor.open(&c);
+                    .flat_map(|t| t.clips.iter().map(move |c| (t.id, c)))
+                    .find(|(_, c)| c.is_midi())
+                    .map(|(t, c)| (t, c.clone()));
+                if let Some((t, c)) = first_part {
+                    app.editor.open(t, &c);
                     app.lower = Some(LowerView::Editor);
                 }
             }
@@ -989,7 +989,7 @@ impl LightningDawApp {
         self.test_note_off_at = None;
         self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
         self.instantiate_all_session_plugins();
-        self.editor.clip = None;
+        self.editor.close();
         self.arrange.events.clear();
         self.forget_song_windows();
         self.engine.transport_stop();
@@ -1051,7 +1051,7 @@ impl LightningDawApp {
                 }
                 self.arm_follows = (None, None);
                 self.arrange.events.clear();
-                self.editor.clip = None;
+                self.editor.close();
                 self.forget_song_windows();
                 self.engine.transport_locate(0.0);
                 if instantiate {
@@ -1091,7 +1091,7 @@ impl LightningDawApp {
         let pattern = Pattern::default();
         (clip.start, clip.length) = (beat.max(0.0), pattern.cycle());
         clip.pattern = Some(pattern);
-        self.editor.open(&clip);
+        self.editor.open(track_id, &clip);
         track.clips.push(clip);
         self.selected_track_id = track_id;
         self.arrange.events.only(id);
@@ -1185,7 +1185,7 @@ impl LightningDawApp {
                 }
                 EditCmd::SplitLoop => {}
                 _ => {
-                    if self.editor_shown() && self.editor.clip.is_some() {
+                    if self.editor_shown() && self.editor.track.is_some() {
                         self.editor.pending.push(cmd);
                     }
                     return;
@@ -2042,7 +2042,7 @@ impl LightningDawApp {
                             melodyne: None,
                             pattern: None,
                         };
-                        self.editor.open(&clip);
+                        self.editor.open(track_id, &clip);
                         tr.clips.push(clip);
                         self.selected_track_id = track_id;
                         self.arrange.events.only(clip_id);
@@ -2068,18 +2068,19 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::PatternToPart(id) => {
-                    if let Some(c) = self.session.find_clip_mut(id) {
+                    let track = self.session.find_clip(id).map(|(t, _)| t.id);
+                    if let (Some(c), Some(t)) = (self.session.find_clip_mut(id), track) {
                         c.pattern_to_part();
                         if self.editor.clip == Some(id) {
                             let clip = c.clone();
-                            self.editor.open(&clip);
+                            self.editor.open(t, &clip);
                         }
                     }
                 }
                 UiAction::OpenClipEditor(id) => {
-                    if let Some((_, clip)) = self.session.find_clip(id) {
-                        let clip = clip.clone();
-                        self.editor.open(&clip);
+                    if let Some((t, clip)) = self.session.find_clip(id) {
+                        let (t, clip) = (t.id, clip.clone());
+                        self.editor.open(t, &clip);
                         self.show_view(LowerView::Editor);
                     }
                 }
@@ -2759,7 +2760,7 @@ impl eframe::App for LightningDawApp {
                 self.send_midi(released);
             }
         }
-        let editor_shown = self.editor_shown() && self.editor.clip.is_some();
+        let editor_shown = self.editor_shown() && self.editor.track.is_some();
         self.editor.release_previews(&self.engine, editor_shown);
         // Media keys reach us without an egui event
         let had_actions = had_actions || ran_key;

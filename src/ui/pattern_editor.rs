@@ -502,6 +502,6 @@ pub fn draw_pattern_editor(
     }
     if to_part {
         clip.pattern_to_part();
-        st.open(clip);
+        st.open(track_id, clip);
     }
 }
