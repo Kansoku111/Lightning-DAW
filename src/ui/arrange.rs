@@ -16,7 +16,7 @@ use crate::theme::{
 use crate::ui::automation_lane::{draw_choosers, draw_lanes, LaneState, LaneView};
 use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
-use crate::ui::zoom::{Zoom, ZoomHistory, Zoomable};
+use crate::ui::zoom::{height_wheel, Zoom, ZoomHistory, Zoomable};
 use crate::ui::{add_track_menu, group_menu, track_color_swatches, EditArea, EditCmd, Tool, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Painter, Pos2, Rect,
@@ -732,13 +732,21 @@ pub fn draw_arrange(
         .map(|(i, _)| i)
         .collect();
 
-    // Wheel: scroll vertically, Shift = horizontal, Ctrl = zoom around the pointer
+    // Wheel: scroll vertically, Shift = horizontal, Ctrl = zoom around the pointer,
+    // Ctrl+Shift = track height
     if let Some(hover) = ui
         .input(|i| i.pointer.hover_pos())
         .filter(|p| full.contains(*p))
     {
-        let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
-        if zoom != 1.0 {
+        let (delta, zoom, height) =
+            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), height_wheel(i)));
+        if height != 1.0 {
+            st.zooms.record_gesture(st.zoom(), Instant::now());
+            let old = st.row_h;
+            st.row_h = (old * height).clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
+            let at = (hover.y - lanes.top()).max(0.0);
+            st.scroll_y = (st.scroll_y + at) * st.row_h / old - at;
+        } else if zoom != 1.0 {
             st.zooms.record_gesture(st.zoom(), Instant::now());
             let anchor = st.scroll_beats + ((hover.x - lanes.left()) / st.px_per_beat) as f64;
             st.px_per_beat = (st.px_per_beat * zoom).clamp(PPB_RANGE.0, PPB_RANGE.1);

@@ -28,6 +28,27 @@ pub trait Zoomable {
     fn zooms(&mut self) -> &mut ZoomHistory;
 }
 
+/// Vertical zoom factor from Ctrl+Shift+wheel this frame (1.0 when none).
+/// egui turns a Shift wheel sideways before it takes Ctrl as zoom, which
+/// leaves zoom_delta at 1.0, so the raw events are read here.
+pub fn height_wheel(i: &egui::InputState) -> f32 {
+    i.events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers }
+                if (modifiers.ctrl || modifiers.command) && modifiers.shift =>
+            {
+                let d = delta.y + delta.x;
+                Some(match unit {
+                    egui::MouseWheelUnit::Point => (d / 200.0).exp(),
+                    _ => 1.15_f32.powf(d),
+                })
+            }
+            _ => None,
+        })
+        .product()
+}
+
 /// Wheel zooming within this time is one step of the history.
 const GESTURE: Duration = Duration::from_millis(500);
 const KEPT: usize = 50;
@@ -125,6 +146,23 @@ mod tests {
             row_h: 48.0,
             scroll_y: 0.0,
         }
+    }
+
+    #[test]
+    fn ctrl_shift_wheel_zooms_height_only() {
+        let wheel = |ctrl, shift, y| {
+            let mut i = egui::InputState::default();
+            i.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, y),
+                modifiers: egui::Modifiers { ctrl, shift, ..Default::default() },
+            });
+            height_wheel(&i)
+        };
+        assert!(wheel(true, true, 1.0) > 1.0);
+        assert!(wheel(true, true, -1.0) < 1.0);
+        assert_eq!(wheel(true, false, 1.0), 1.0);
+        assert_eq!(wheel(false, true, 1.0), 1.0);
     }
 
     #[test]
