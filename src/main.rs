@@ -66,6 +66,10 @@ fn setup_japanese_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some(vst3_host::scanner::SCAN_CHILD_FLAG) {
+        vst3_host::scanner::run_scan_child();
+        return Ok(());
+    }
     #[cfg(windows)]
     let _com_guard = ComGuard::init_sta();
 

@@ -2,7 +2,7 @@
 name = "lightning_daw"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight Rust VST3 DAW with a Studio One inspired UX"
+description = "Lightweight Rust VST3/VST2 DAW with a Studio One inspired UX"
 
 [dependencies]
 eframe = "0.31"
@@ -34,6 +34,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Com",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
 ] }
 
 [profile.release]

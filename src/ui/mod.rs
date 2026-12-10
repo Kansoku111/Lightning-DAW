@@ -353,7 +353,7 @@ pub fn plugin_pick_menu(
 ) -> Option<PluginDescriptor> {
     ui.set_min_width(210.0);
     if !plugins.iter().any(|p| kind.accepts(p)) {
-        ui.label(RichText::new("VST3 なし").color(S1Colors::TEXT_MUTED));
+        ui.label(RichText::new("プラグインなし").color(S1Colors::TEXT_MUTED));
         return None;
     }
     let id = egui::Id::new("plugin_pick_query");

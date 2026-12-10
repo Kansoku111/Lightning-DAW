@@ -5,7 +5,7 @@ use crate::audio::bounce::{peak_of, reversed, save_new_audio};
 use crate::model::plugin::PluginDescriptor;
 use crate::model::render::GAIN_RANGE_DB;
 use crate::model::session::{Clip, ClipContent, ClipId, InsertId, InsertSlot, TrackId};
-use crate::vst3_host::Vst3Instance;
+use crate::vst3_host::PluginInstance;
 
 impl LightningDawApp {
     /// The audio events these commands work on: the selection, with a range
@@ -170,7 +170,7 @@ impl LightningDawApp {
         }
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
-        match Vst3Instance::load(plugin.clone(), sr, bs) {
+        match PluginInstance::load(plugin.clone(), sr, bs) {
             Ok(inst) => {
                 let id = self.session.alloc_insert_id();
                 self.register_plugin(id, inst);

@@ -36,7 +36,7 @@ use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
 use crate::ui::{BrowserState, BrowserTab, UiAction};
-use crate::vst3_host::{scan_vst3_incremental, scan_vst3_paths, MidiEvent, Vst3Instance};
+use crate::vst3_host::{scan_plugins, MidiEvent, PluginInstance, ScanResult};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
 use parking_lot::Mutex;
@@ -131,12 +131,12 @@ pub struct LightningDawApp {
     dragging_plugin: Option<PluginDescriptor>,
     new_scan_path_input: String,
     status_message: String,
-    scan_rx: Option<Receiver<Vec<PluginDescriptor>>>,
+    scan_rx: Option<Receiver<ScanResult>>,
     /// The running scan is the startup check: report only what changed.
     scan_quiet: bool,
     test_note_off_at: Option<Instant>,
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
-    pending_drops: Vec<Arc<Mutex<Vst3Instance>>>,
+    pending_drops: Vec<Arc<Mutex<PluginInstance>>>,
     /// Settings of the app (browser folders)
     prefs: Prefs,
     /// An audio file being dragged out of the browser
@@ -503,11 +503,10 @@ impl LightningDawApp {
         let paths = self.plugin_cache.scan_paths.clone();
         let (tx, rx) = bounded(1);
         self.scan_rx = Some(rx);
-        self.status_message = "VST3 プラグインをスキャン中...".to_string();
+        self.status_message = "プラグインをスキャン中...".to_string();
 
         std::thread::spawn(move || {
-            let found = scan_vst3_paths(&paths);
-            let _ = tx.send(found);
+            let _ = tx.send(scan_plugins(&paths, &[], &[]));
         });
     }
 
@@ -520,12 +519,12 @@ impl LightningDawApp {
         }
         let paths = self.plugin_cache.scan_paths.clone();
         let cached = self.plugin_cache.plugins.clone();
+        let failed = self.plugin_cache.failed.clone();
         let (tx, rx) = bounded(1);
         self.scan_rx = Some(rx);
         self.scan_quiet = true;
         std::thread::spawn(move || {
-            let found = scan_vst3_incremental(&paths, &cached);
-            let _ = tx.send(found);
+            let _ = tx.send(scan_plugins(&paths, &cached, &failed));
         });
     }
 
@@ -604,7 +603,7 @@ impl LightningDawApp {
             if self.engine.plugins.lock().contains_key(&ins.id) {
                 continue;
             }
-            match Vst3Instance::load(ins.plugin.clone(), sr, bs) {
+            match PluginInstance::load(ins.plugin.clone(), sr, bs) {
                 Ok(mut inst) => {
                     if let Some(ref hex) = ins.state_hex {
                         inst.load_state_hex(hex);
@@ -613,7 +612,7 @@ impl LightningDawApp {
                     self.register_plugin(ins.id, inst);
                 }
                 Err(e) => {
-                    self.status_message = format!("VST3ロード失敗 ({}): {}", ins.plugin.name, e);
+                    self.status_message = format!("プラグインを読み込めません ({}): {}", ins.plugin.name, e);
                 }
             }
         }
@@ -648,7 +647,7 @@ impl LightningDawApp {
         let title = plugin
             .zip(self.session.slot_owner(insert_id))
             .map(|(i, owner)| format!("{} — {} | Lightning DAW", i.plugin.name, owner))
-            .unwrap_or_else(|| "VST3 Editor | Lightning DAW".to_string());
+            .unwrap_or_else(|| "Plugin Editor | Lightning DAW".to_string());
 
         // Opening a window brings the ones F12 hid back with it
         self.set_floating_hidden(false);
@@ -659,7 +658,7 @@ impl LightningDawApp {
                 Ok(closed_flag) => {
                     self.open_editors.insert(insert_id, closed_flag);
                     self.status_message =
-                        format!("エディタを開きました: {}", inst.descriptor.name);
+                        format!("エディタを開きました: {}", inst.descriptor().name);
                 }
                 Err(e) => {
                     self.status_message = format!("エディタ表示エラー: {}", e);
@@ -681,7 +680,7 @@ impl LightningDawApp {
             }
             let sr = self.engine.actual_sample_rate;
             let bs = self.engine.actual_buffer_size as usize;
-            match Vst3Instance::load(slot.plugin.clone(), sr, bs) {
+            match PluginInstance::load(slot.plugin.clone(), sr, bs) {
                 Ok(mut inst) => {
                     if let Some(ref hex) = slot.state_hex {
                         inst.load_state_hex(hex);
@@ -715,7 +714,7 @@ impl LightningDawApp {
         }
     }
 
-    fn register_plugin(&mut self, id: InsertId, inst: Vst3Instance) {
+    fn register_plugin(&mut self, id: InsertId, inst: PluginInstance) {
         self.automation.touches.insert(id, inst.touches());
         self.plugin_latency
             .insert(id, (inst.latency_samples(), inst.latency_changed_flag()));
@@ -772,7 +771,7 @@ impl LightningDawApp {
         }
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
-        match Vst3Instance::load(plugin.clone(), sr, bs) {
+        match PluginInstance::load(plugin.clone(), sr, bs) {
             Ok(inst) => {
                 let ins_id = self.session.alloc_insert_id();
                 self.register_plugin(ins_id, inst);
@@ -2173,25 +2172,31 @@ impl eframe::App for LightningDawApp {
 
         if let Some(ref rx) = self.scan_rx {
             match rx.try_recv() {
-                Ok(found) => {
-                    let count = found.len();
+                Ok(ScanResult { plugins, failed }) => {
+                    let count = plugins.len();
                     let before = self.plugin_cache.plugins.len();
-                    self.plugin_cache.plugins = found;
+                    let broken = failed.len();
+                    self.plugin_cache.plugins = plugins;
+                    self.plugin_cache.failed = failed;
                     self.plugin_cache.save_to_disk();
                     self.scan_rx = None;
                     let quiet = std::mem::take(&mut self.scan_quiet);
                     if !quiet {
-                        self.status_message = format!("VST3 スキャン完了: {} 個検出", count);
+                        self.status_message = if broken > 0 {
+                            format!("スキャン完了: {} 個（読み込めないもの {} 個）", count, broken)
+                        } else {
+                            format!("スキャン完了: {} 個", count)
+                        };
                     } else if count > before {
                         self.status_message =
-                            format!("新しい VST3 プラグイン: {} 個", count - before);
+                            format!("新しいプラグイン: {} 個", count - before);
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.scan_rx = None;
                     self.scan_quiet = false;
                     self.status_message =
-                        "VST3 スキャンが中断されました。再度お試しください。".to_string();
+                        "プラグインのスキャンが中断されました。もう一度お試しください。".to_string();
                 }
                 Err(TryRecvError::Empty) => {}
             }

@@ -5,7 +5,7 @@ use crate::model::session::{
     db_to_linear, AudioConfig, AudioInputRoute, ClipContent, ClipId, InsertId, Session, TrackId,
     TrackKind, TrackOutputRoute,
 };
-use crate::vst3_host::{MidiEvent, Vst3Instance};
+use crate::vst3_host::{MidiEvent, PluginInstance};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -110,7 +110,7 @@ pub(crate) struct RtAudioClip {
     /// Event FX and whether each runs
     pub fx: Vec<(InsertId, bool)>,
     /// Melodyne instance that plays the event instead of its file
-    pub ara: Option<Arc<Mutex<Vst3Instance>>>,
+    pub ara: Option<Arc<Mutex<PluginInstance>>>,
 }
 
 impl RtAudioClip {
@@ -157,7 +157,7 @@ struct MixerSnapshot {
 const MIN_NOTE_BEATS: f64 = 1.0 / 64.0;
 
 /// The Melodyne instances of the events that have one.
-pub type AraPlayers = HashMap<ClipId, Arc<Mutex<Vst3Instance>>>;
+pub type AraPlayers = HashMap<ClipId, Arc<Mutex<PluginInstance>>>;
 
 fn timeline_of(
     t: &crate::model::session::Track,
@@ -562,7 +562,7 @@ pub(crate) fn render_audio_clips(
 /// only what is auditioned in the editor comes out.
 fn render_ara_clip(
     clip: &RtAudioClip,
-    instance: &mut Vst3Instance,
+    instance: &mut PluginInstance,
     segs: &[Segment],
     cursor: f64,
     samples_per_beat: f64,
@@ -627,7 +627,7 @@ pub struct OfflineRender {
     latency: usize,
     sample_rate: u32,
     block: usize,
-    used: Vec<Arc<Mutex<Vst3Instance>>>,
+    used: Vec<Arc<Mutex<PluginInstance>>>,
     _retired: Receiver<Arc<MixerSnapshot>>,
 }
 
@@ -751,7 +751,7 @@ impl TransportShared {
     }
 }
 
-pub type PluginRegistry = Arc<Mutex<HashMap<InsertId, Arc<Mutex<Vst3Instance>>>>>;
+pub type PluginRegistry = Arc<Mutex<HashMap<InsertId, Arc<Mutex<PluginInstance>>>>>;
 
 #[inline]
 fn sanitize_sample(v: f32, limit: bool) -> f32 {
@@ -814,7 +814,7 @@ fn make_renderer(
     // Version-gated cached snapshot & plugin map: ZERO lock/clone overhead on steady-state blocks
     let mut cached_snap: Arc<MixerSnapshot> = snapshot_ref.lock().clone();
     let mut last_snap_ver = snap_ver_ref.load(Ordering::Acquire);
-    let mut cached_plugins: HashMap<InsertId, Arc<Mutex<Vst3Instance>>> =
+    let mut cached_plugins: HashMap<InsertId, Arc<Mutex<PluginInstance>>> =
         plugins_ref.lock().clone();
     let mut last_plug_ver = plug_ver_ref.load(Ordering::Acquire);
     let mut prev_gains: HashMap<TrackId, (f32, f32)> = HashMap::with_capacity(16);

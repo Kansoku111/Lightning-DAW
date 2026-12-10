@@ -217,6 +217,7 @@ mod tests {
                 cid_hex: String::new(),
                 path: PathBuf::new(),
                 binary_path: PathBuf::new(),
+                format: Default::default(),
             },
             enabled: true,
             state_hex: None,

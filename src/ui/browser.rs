@@ -108,7 +108,7 @@ pub fn draw_browser(
                     egui::Button::new(if scanning {
                         "スキャン中…"
                     } else {
-                        "VST3 スキャン"
+                        "プラグインをスキャン"
                     }),
                 )
                 .clicked()
@@ -190,7 +190,7 @@ pub fn draw_browser(
         });
 }
 
-/// Folder name for "Type" sorting, taken from the VST3 sub-categories ("Fx|Reverb" -> "Reverb").
+/// Folder name for "Type" sorting, taken from the sub-categories ("Fx|Reverb" -> "Reverb").
 fn type_key(plugin: &PluginDescriptor) -> String {
     plugin
         .subcategories

@@ -22,7 +22,7 @@ pub fn draw_settings_modal(
     }
 
     let mut still_open = *open;
-    egui::Window::new("Audio / MIDI / VST3 設定")
+    egui::Window::new("Audio / MIDI / プラグイン設定")
         .open(&mut still_open)
         .collapsible(false)
         .resizable(true)
@@ -110,7 +110,7 @@ pub fn draw_settings_modal(
             }
 
             ui.add_space(12.0);
-            ui.label(RichText::new("VST3 スキャンフォルダ").strong().size(13.0));
+            ui.label(RichText::new("プラグインフォルダ").strong().size(13.0));
             ui.separator();
 
             let mut remove_idx = None;
@@ -149,7 +149,7 @@ pub fn draw_settings_modal(
             });
 
             ui.add_space(6.0);
-            if ui.button("今すぐ VST3 を再スキャン").clicked() {
+            if ui.button("今すぐ再スキャン").clicked() {
                 actions.push(UiAction::RescanPlugins);
             }
         });

@@ -360,6 +360,7 @@ mod tests {
                 subcategories: "Fx".into(),
                 path: "gain.vst3".into(),
                 binary_path: "gain.vst3".into(),
+                format: Default::default(),
                 cid_hex: "0".repeat(32),
             },
             enabled: true,

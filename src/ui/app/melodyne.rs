@@ -8,7 +8,7 @@ use crate::model::plugin::{PluginCache, PluginCategory, PluginDescriptor};
 use crate::model::session::ClipId;
 use crate::vst3_host::ara::{AraDocument, AraExtension, AraRegion, AraRequest, RegionSpec};
 use crate::vst3_host::instance::{from_hex, to_hex};
-use crate::vst3_host::{scan_vst3_paths, Vst3Instance};
+use crate::vst3_host::{scan_vst3_paths, PluginInstance, Vst3Instance};
 use crossbeam_channel::{bounded, Receiver};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 /// The instance of one event.
 struct Voice {
-    instance: Arc<Mutex<Vst3Instance>>,
+    instance: Arc<Mutex<PluginInstance>>,
     extension: AraExtension,
     region: AraRegion,
     /// Raised when its editor window is closed
@@ -46,7 +46,7 @@ pub struct MelodyneHost {
 impl MelodyneHost {
     /// Lets go of one event and returns its instance, to be dropped once the
     /// audio thread has let go of it too.
-    fn release(&mut self, clip: ClipId) -> Option<Arc<Mutex<Vst3Instance>>> {
+    fn release(&mut self, clip: ClipId) -> Option<Arc<Mutex<PluginInstance>>> {
         let voice = self.voices.remove(&clip)?;
         {
             let mut instance = voice.instance.lock();
@@ -58,7 +58,7 @@ impl MelodyneHost {
     }
 
     /// Ends the song's document.
-    fn close(&mut self) -> Vec<Arc<Mutex<Vst3Instance>>> {
+    fn close(&mut self) -> Vec<Arc<Mutex<PluginInstance>>> {
         let clips: Vec<ClipId> = self.voices.keys().copied().collect();
         let retired = clips.into_iter().filter_map(|c| self.release(c)).collect();
         self.document = None;
@@ -313,7 +313,7 @@ impl LightningDawApp {
         match (loaded, extension) {
             (Ok(instance), Some(extension)) => {
                 let voice = Voice {
-                    instance: Arc::new(Mutex::new(instance)),
+                    instance: Arc::new(Mutex::new(PluginInstance::Vst3(instance))),
                     extension,
                     region,
                     editor: None,
