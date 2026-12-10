@@ -433,6 +433,11 @@ impl LightningDawApp {
                     self.session.quantize.set_grid(grid);
                 }
             }
+            Cmd::Notes(op) => {
+                if self.editor_shown() && self.editor.track.is_some() {
+                    self.editor.ops.push(op);
+                }
+            }
             Cmd::QuantizeProgram(n) => {
                 self.session.quantize.current = usize::from(n.clamp(1, 7) - 1);
                 self.status_message = format!(

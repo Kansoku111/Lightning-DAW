@@ -3,7 +3,7 @@
 //! Keys and menus both run commands from here.
 
 use crate::ui::keys::{Chord, KeyPress};
-use crate::ui::{EditCmd, Tool};
+use crate::ui::{EditCmd, NoteOp, Tool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -214,6 +214,8 @@ pub enum Cmd {
     Grid(u8),
     /// Quantize settings A (1) to G (7)
     QuantizeProgram(u8),
+    /// Piano roll batch edits (no keys: menus and the command search)
+    Notes(NoteOp),
 }
 
 /// (command, name, keys). The first key is the one menus show.
@@ -462,6 +464,19 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Edit(EditCmd::PasteOriginal), "元の位置に貼り付け", &["Ctrl+Shift+V"]),
     (Cmd::Edit(EditCmd::Merge), "結合", &["G"]),
     (Cmd::Edit(EditCmd::SeparateShared), "共有を解除", &["Alt+C"]),
+    (Cmd::Notes(NoteOp::Batch), NoteOp::Batch.name(), &[]),
+    (Cmd::Notes(NoteOp::Compress), NoteOp::Compress.name(), &[]),
+    (Cmd::Notes(NoteOp::StrumUp), NoteOp::StrumUp.name(), &[]),
+    (Cmd::Notes(NoteOp::StrumDown), NoteOp::StrumDown.name(), &[]),
+    (Cmd::Notes(NoteOp::Humanize), NoteOp::Humanize.name(), &[]),
+    (Cmd::Notes(NoteOp::FixOverlaps), NoteOp::FixOverlaps.name(), &[]),
+    (Cmd::Notes(NoteOp::Reverse), NoteOp::Reverse.name(), &[]),
+    (Cmd::Notes(NoteOp::Swing), NoteOp::Swing.name(), &[]),
+    (Cmd::Notes(NoteOp::ChordTop), NoteOp::ChordTop.name(), &[]),
+    (Cmd::Notes(NoteOp::ChordBottom), NoteOp::ChordBottom.name(), &[]),
+    (Cmd::Notes(NoteOp::OnBeat), NoteOp::OnBeat.name(), &[]),
+    (Cmd::Notes(NoteOp::OffBeat), NoteOp::OffBeat.name(), &[]),
+    (Cmd::Notes(NoteOp::LengthRange), NoteOp::LengthRange.name(), &[]),
     (Cmd::QuantizeProgram(1), "クオンタイズ設定 A", &["Ctrl+Alt+1"]),
     (Cmd::QuantizeProgram(2), "クオンタイズ設定 B", &["Ctrl+Alt+2"]),
     (Cmd::QuantizeProgram(3), "クオンタイズ設定 C", &["Ctrl+Alt+3"]),

@@ -1,6 +1,7 @@
 use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
 use crate::model::note_edit::{duplicate, take_over, Area, Clipboard};
+use crate::model::note_ops::{self, Change};
 use crate::model::pen::{self, Grab, PenDefaults};
 use crate::model::track_notes::{editable, gather, scatter, NoteRef, PartSpan};
 use crate::model::track_view::{step_track, KeyMemory};
@@ -16,7 +17,7 @@ use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::command::{self, Cmd, NavMode};
 use crate::ui::selection::{step_target, Selection};
 use crate::ui::zoom::{height_wheel, Zoom, ZoomHistory, Zoomable};
-use crate::ui::{EditCmd, Tool, UiAction};
+use crate::ui::{EditCmd, NoteOp, Tool, UiAction};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -73,7 +74,8 @@ pub struct EditorState {
     rubber: Option<Pos2>,
     /// Notes the eraser has touched, removed when the button is let go
     erasing: Vec<usize>,
-    vel_drag: Option<usize>,
+    /// The stroke drawing velocities in the lane below
+    vel_drag: Option<VelStroke>,
     /// Arrow keys and wheel notches while a note is held: (length steps, velocity)
     drag_keys: Vec<(i32, i32)>,
     wheel: Vec2,
@@ -94,6 +96,10 @@ pub struct EditorState {
     pub grid: PatternGrid,
     /// Edit commands from keys and menus, run when the editor is drawn
     pub pending: Vec<EditCmd>,
+    /// Batch edits from menus and the command search
+    pub ops: Vec<NoteOp>,
+    /// The values a batch edit asks for
+    op_window: Option<OpWindow>,
     clipboard: Clipboard,
     /// Domino's selection area (select tool): a time and key range
     area: Option<Area>,
@@ -109,6 +115,26 @@ struct Work {
     original: Vec<MidiNote>,
     refs: Vec<NoteRef>,
     parts: Vec<PartSpan>,
+}
+
+/// A velocity stroke: freehand, or a line / curve from the press (Shift / Ctrl).
+struct VelStroke {
+    /// (beat, velocity) at the press and last frame
+    from: (f64, f64),
+    last: (f64, f64),
+    /// Velocities before the stroke
+    orig: Vec<u8>,
+    /// Only these notes change (the selection at the press)
+    only: Option<Vec<usize>>,
+    /// Drawing a line now: Some(curve)
+    line: Option<bool>,
+}
+
+struct OpWindow {
+    op: NoteOp,
+    values: Vec<String>,
+    /// Just opened: the first value takes the keys
+    fresh: bool,
 }
 
 struct NoteDrag {
@@ -161,6 +187,8 @@ impl Default for EditorState {
             rubber: None,
             erasing: Vec::new(),
             vel_drag: None,
+            ops: Vec::new(),
+            op_window: None,
             drag_keys: Vec::new(),
             wheel: Vec2::ZERO,
             held: None,
@@ -509,6 +537,18 @@ fn edit_menu(
         st.selected.set_all((0..count).collect());
         ui.close_menu();
     }
+    ui.separator();
+    for (text, ops) in [("加工", &NoteOp::EDITS[..]), ("絞り込み", &NoteOp::FILTERS[..])] {
+        ui.menu_button(text, |ui| {
+            for &op in ops {
+                let enabled = has_sel || NoteOp::FILTERS.contains(&op);
+                if ui.add_enabled(enabled, egui::Button::new(op.name())).clicked() {
+                    st.ops.push(op);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
     // The onion skin notes inside the selection, copied to this track
     if let Some(take) = onion {
         ui.separator();
@@ -519,6 +559,69 @@ fn edit_menu(
             *take = true;
             ui.close_menu();
         }
+    }
+}
+
+/// Runs a batch edit on the selection. Narrowing starts from all notes when
+/// none is selected.
+fn run_op(
+    notes: &mut [MidiNote],
+    selected: &mut Selection<usize>,
+    op: NoteOp,
+    values: &[String],
+    grid: f64,
+    seed: u64,
+) {
+    let sel: Vec<usize> = selected.iter().copied().collect();
+    if sel.is_empty() && !NoteOp::FILTERS.contains(&op) {
+        return;
+    }
+    let which = note_ops::targets(notes.len(), &sel);
+    let num = |k: usize| {
+        let default = op.fields().get(k).and_then(|(_, v)| v.parse().ok()).unwrap_or(0.0);
+        values.get(k).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(default)
+    };
+    let beats = |k: usize| pen::from_ticks(num(k).round() as i64);
+    let change = |k: usize| values.get(k).and_then(|v| Change::parse(v));
+    let narrowed = match op {
+        NoteOp::Batch => {
+            note_ops::batch(notes, &which, change(0), change(1), change(2));
+            None
+        }
+        NoteOp::Compress => {
+            note_ops::compress(notes, &which, num(0) / 100.0);
+            None
+        }
+        NoteOp::StrumUp | NoteOp::StrumDown => {
+            note_ops::strum(notes, &which, beats(0), op == NoteOp::StrumUp);
+            None
+        }
+        NoteOp::Humanize => {
+            note_ops::humanize(notes, &which, beats(0), num(1), seed);
+            None
+        }
+        NoteOp::FixOverlaps => {
+            note_ops::fix_overlaps(notes, &which);
+            None
+        }
+        NoteOp::Reverse => {
+            note_ops::reverse(notes, &which);
+            None
+        }
+        NoteOp::Swing => {
+            note_ops::swing_quantize(notes, &which, grid, num(0));
+            None
+        }
+        NoteOp::ChordTop | NoteOp::ChordBottom => {
+            Some(note_ops::chord_edge(notes, &which, op == NoteOp::ChordTop))
+        }
+        NoteOp::OnBeat | NoteOp::OffBeat => {
+            Some(note_ops::on_beat(notes, &which, op == NoteOp::OnBeat))
+        }
+        NoteOp::LengthRange => Some(note_ops::length_range(notes, &which, beats(0), beats(1))),
+    };
+    if let Some(keep) = narrowed {
+        selected.set_all(keep);
     }
 }
 
@@ -1430,37 +1533,88 @@ pub fn draw_piano_roll(
         }
     }
 
+    // Batch edits: those with values ask for them first
+    for op in std::mem::take(&mut st.ops) {
+        if st.selected.is_empty() && !NoteOp::FILTERS.contains(&op) {
+            continue;
+        }
+        if op.fields().is_empty() {
+            run_op(notes, &mut st.selected, op, &[], grid_len, 0);
+        } else {
+            let values = op.fields().iter().map(|(_, v)| v.to_string()).collect();
+            st.op_window = Some(OpWindow { op, values, fresh: true });
+        }
+    }
+    if let Some(win) = &mut st.op_window {
+        let (mut open, mut apply) = (true, false);
+        egui::Window::new(win.op.name())
+            .id(Id::new("pr_op_window"))
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(grid.center())
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                egui::Grid::new("pr_op_values").num_columns(2).show(ui, |ui| {
+                    for (k, (label, _)) in win.op.fields().iter().enumerate() {
+                        ui.label(*label);
+                        let edit = ui.add(egui::TextEdit::singleline(&mut win.values[k]).desired_width(72.0));
+                        if k == 0 && std::mem::take(&mut win.fresh) {
+                            edit.request_focus();
+                        }
+                        apply |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.end_row();
+                    }
+                });
+                apply |= ui.button("OK").clicked();
+            });
+        if apply {
+            let seed = (ui.input(|i| i.time) * 1000.0) as u64;
+            run_op(notes, &mut st.selected, win.op, &win.values, grid_len, seed);
+        }
+        if apply || !open {
+            st.op_window = None;
+        }
+    }
+
     // ---------- Velocity lane ----------
+    // Bars the pointer passes take its height; Shift draws a line, Ctrl a curve
     let vresp = ui.interact(vel, Id::new("pr_vel"), Sense::click_and_drag());
     if vresp.is_pointer_button_down_on() {
         if let Some(p) = ptr_pos {
-            if st.vel_drag.is_none() {
-                st.vel_drag = notes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (i, (x_of(clip_start + n.start) - p.x).abs()))
-                    .filter(|(_, d)| *d < 7.0)
-                    .min_by(|a, b| {
-                        let sel = |i: usize| !st.selected.contains(&i) as u8;
-                        (sel(a.0), a.1)
-                            .partial_cmp(&(sel(b.0), b.1))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(i, _)| i);
-            }
-            if let Some(i) = st.vel_drag {
-                let v = (((vel.bottom() - 2.0 - p.y) / (vel.height() - 6.0)).clamp(0.0, 1.0)
-                    * 127.0)
-                    .round()
-                    .max(1.0) as u8;
-                if st.selected.contains(&i) {
-                    for &j in st.selected.iter() {
-                        notes[j].velocity = v;
+            let v = (((vel.bottom() - 2.0 - p.y) / (vel.height() - 6.0)).clamp(0.0, 1.0) * 127.0)
+                .round()
+                .max(1.0) as f64;
+            let here = (beat_at(p.x) - clip_start, v);
+            let stroke = st.vel_drag.get_or_insert_with(|| VelStroke {
+                from: here,
+                last: here,
+                orig: notes.iter().map(|n| n.velocity).collect(),
+                only: (!st.selected.is_empty()).then(|| st.selected.iter().copied().collect()),
+                line: None,
+            });
+            let mods = ui.input(|i| i.modifiers);
+            let line = (mods.shift || mods.ctrl).then_some(mods.ctrl);
+            let (a, curve) = match line {
+                Some(curve) => {
+                    for (n, &v) in notes.iter_mut().zip(&stroke.orig) {
+                        n.velocity = v;
                     }
-                } else if let Some(n) = notes.get_mut(i) {
-                    n.velocity = v;
+                    (stroke.from, curve)
+                }
+                None => (stroke.last, false),
+            };
+            // A few pixels either way, so a click hits the bar under it
+            let reach = 5.0 / st.px_per_beat as f64;
+            let (lo, hi) = (a.0.min(here.0) - reach, a.0.max(here.0) + reach);
+            for (i, n) in notes.iter_mut().enumerate() {
+                let open = stroke.only.as_ref().is_none_or(|o| o.contains(&i));
+                if open && (lo..=hi).contains(&n.start) {
+                    n.velocity = note_ops::stroke_value(a, here, n.start, curve);
                 }
             }
+            stroke.last = here;
+            stroke.line = line;
         }
     } else {
         st.vel_drag = None;
@@ -1731,6 +1885,17 @@ pub fn draw_piano_roll(
             Stroke::new(2.0_f32, col),
         );
         vp.circle_filled(Pos2::new(x + 1.0, top), 2.5, col);
+    }
+    if let Some(VelStroke { from, last, line: Some(curve), .. }) = &st.vel_drag {
+        let y_of = |v: f64| vel.bottom() - 2.0 - (vel.height() - 6.0) * v as f32 / 127.0;
+        let points: Vec<Pos2> = (0..=24)
+            .map(|k| {
+                let b = from.0 + (last.0 - from.0) * k as f64 / 24.0;
+                let v = note_ops::stroke_value(*from, *last, b, *curve);
+                Pos2::new(x_of(clip_start + b), y_of(f64::from(v)))
+            })
+            .collect();
+        vp.add(egui::Shape::line(points, Stroke::new(1.0_f32, Color32::WHITE)));
     }
     painter.rect_filled(
         Rect::from_min_max(

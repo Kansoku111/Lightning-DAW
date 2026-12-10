@@ -98,6 +98,76 @@ pub enum EditCmd {
     NudgeFine { up: bool },
 }
 
+/// Batch edits of the piano roll's notes (Domino); some ask for values first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteOp {
+    Batch,
+    Compress,
+    StrumUp,
+    StrumDown,
+    Humanize,
+    FixOverlaps,
+    Reverse,
+    Swing,
+    /// Narrow the selection
+    ChordTop,
+    ChordBottom,
+    OnBeat,
+    OffBeat,
+    LengthRange,
+}
+
+impl NoteOp {
+    pub const EDITS: [NoteOp; 8] = [
+        NoteOp::Batch,
+        NoteOp::Compress,
+        NoteOp::StrumUp,
+        NoteOp::StrumDown,
+        NoteOp::Humanize,
+        NoteOp::FixOverlaps,
+        NoteOp::Reverse,
+        NoteOp::Swing,
+    ];
+    pub const FILTERS: [NoteOp; 5] = [
+        NoteOp::ChordTop,
+        NoteOp::ChordBottom,
+        NoteOp::OnBeat,
+        NoteOp::OffBeat,
+        NoteOp::LengthRange,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            NoteOp::Batch => "一括変更",
+            NoteOp::Compress => "ベロシティ コンプレッサ",
+            NoteOp::StrumUp => "ストローク ↑",
+            NoteOp::StrumDown => "ストローク ↓",
+            NoteOp::Humanize => "ヒューマナイズ",
+            NoteOp::FixOverlaps => "重なりを切る",
+            NoteOp::Reverse => "左右反転",
+            NoteOp::Swing => "スウィング クオンタイズ",
+            NoteOp::ChordTop => "和音の一番上を選ぶ",
+            NoteOp::ChordBottom => "和音の一番下を選ぶ",
+            NoteOp::OnBeat => "拍の頭を選ぶ",
+            NoteOp::OffBeat => "拍の裏を選ぶ",
+            NoteOp::LengthRange => "長さで選ぶ",
+        }
+    }
+
+    /// The values asked for: (label, default)
+    pub fn fields(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            NoteOp::Batch => &[("位置", ""), ("長さ", ""), ("ベロシティ", "")],
+            NoteOp::Compress => &[("%", "50")],
+            NoteOp::StrumUp | NoteOp::StrumDown => &[("Tick", "15")],
+            NoteOp::Humanize => &[("Tick", "10"), ("ベロシティ", "8")],
+            NoteOp::Swing => &[("%", "60")],
+            NoteOp::LengthRange => &[("最短", "0"), ("最長", "480")],
+            _ => &[],
+        }
+    }
+}
+
 /// Track color swatches (shared by the console and arrange menus).
 /// Returns true when a color was picked.
 pub fn track_color_swatches(ui: &mut Ui, color: &mut [u8; 3]) -> bool {

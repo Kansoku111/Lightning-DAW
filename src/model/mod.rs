@@ -6,6 +6,7 @@ pub mod markers;
 pub mod melodyne;
 pub mod mixer;
 pub mod note_edit;
+pub mod note_ops;
 pub mod pattern;
 pub mod pen;
 pub mod plugin;
