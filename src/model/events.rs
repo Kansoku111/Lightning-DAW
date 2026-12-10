@@ -1,5 +1,6 @@
 //! Editing several events at once.
 
+use crate::model::controls::{self, Control};
 use crate::model::session::{
     Clip, ClipContent, ClipId, MidiNote, Session, TrackId, TrackKind,
 };
@@ -242,6 +243,13 @@ impl Session {
             (merged.gain_db, merged.fade_in, merged.fade_out) = shape;
             merged.melodyne = melodyne;
             (merged.start, merged.length, merged.muted) = (start, end - start, muted);
+            if merged.is_midi() {
+                merged.controls = parts
+                    .iter()
+                    .flat_map(|p| p.played_controls().map(|c| Control { beat: c.beat + p.start - start, ..*c }))
+                    .collect();
+                controls::sort(&mut merged.controls);
+            }
             merges.push((track.id, old, merged));
         }
         let mut made = Vec::new();
@@ -356,6 +364,7 @@ mod tests {
                     fx: Vec::new(),
                     melodyne: None,
                     pattern: None,
+                    controls: Vec::new(),
                 });
             }
             s.tracks.push(t);

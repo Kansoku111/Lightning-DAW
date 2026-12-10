@@ -1,4 +1,5 @@
 use crate::audio::{RecMsg, RetroEvent};
+use crate::model::controls::{Control, Lane};
 use crate::model::session::{MidiNote, TrackId, BEATS_PER_BAR};
 use crate::model::takes::RecordPlan;
 use crate::vst3_host::MidiEvent;
@@ -19,6 +20,8 @@ pub struct Recorder {
     /// Frames filled with silence because blocks never arrived
     pub lost_frames: u64,
     midi: BTreeMap<(TrackId, u32), Vec<MidiNote>>,
+    /// Controllers and pitch bend played, in song positions
+    controls: BTreeMap<(TrackId, u32), Vec<Control>>,
     /// (track, pitch) -> (pass, start beat, velocity)
     open: HashMap<(TrackId, u8), (u32, f64, u8)>,
     first_pass: Option<u32>,
@@ -38,6 +41,8 @@ pub struct MidiPart {
     pub length: f64,
     /// Relative to `start`
     pub notes: Vec<MidiNote>,
+    /// Relative to `start`
+    pub controls: Vec<Control>,
 }
 
 impl Recorder {
@@ -47,6 +52,7 @@ impl Recorder {
             samples_per_beat,
             audio: BTreeMap::new(),
             midi: BTreeMap::new(),
+            controls: BTreeMap::new(),
             open: HashMap::new(),
             lost_frames: 0,
             first_pass: None,
@@ -105,7 +111,16 @@ impl Recorder {
                     self.open.insert((track, note), (pass, beat, vel));
                 }
                 MidiEvent::NoteOff { note, .. } => self.close_note(track, note, pass, beat),
-                _ => {}
+                MidiEvent::ControlChange { cc, value, .. } => {
+                    let lane = Lane::Cc(cc);
+                    let value = lane.from_normalized(value);
+                    self.controls.entry((track, pass)).or_default().push(Control { lane, beat, value });
+                }
+                MidiEvent::PitchBend { value, .. } => {
+                    let value = Lane::Bend.from_normalized(value);
+                    let point = Control { lane: Lane::Bend, beat, value };
+                    self.controls.entry((track, pass)).or_default().push(point);
+                }
             },
         }
     }
@@ -198,6 +213,10 @@ impl Recorder {
         }
 
         let mut parts = Vec::new();
+        // A take of only controller moves is a part too
+        for key in self.controls.keys() {
+            self.midi.entry(*key).or_default();
+        }
         for (&(track, pass), notes) in &self.midi {
             if cut_off(track, pass) {
                 continue;
@@ -217,14 +236,29 @@ impl Recorder {
                     n
                 })
                 .collect();
-            if kept.is_empty() {
+            let moves: Vec<Control> = self
+                .controls
+                .get(&(track, pass))
+                .map(|all| {
+                    all.iter()
+                        .filter(|c| !lead_in || c.beat >= from)
+                        .filter(|c| to.is_none_or(|to| c.beat < to))
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if kept.is_empty() && moves.is_empty() {
                 continue;
             }
             kept.sort_by(|a, b| a.start.total_cmp(&b.start));
             let bar_before = |b: f64| (b / BEATS_PER_BAR).floor() * BEATS_PER_BAR;
             let bar_after = |b: f64| (b / BEATS_PER_BAR).ceil() * BEATS_PER_BAR;
-            let first = kept[0].start;
-            let last = kept.iter().map(|n| n.start + n.length).fold(0.0, f64::max);
+            let first = kept.iter().map(|n| n.start).chain(moves.iter().map(|c| c.beat)).fold(f64::MAX, f64::min);
+            let last = kept
+                .iter()
+                .map(|n| n.start + n.length)
+                .chain(moves.iter().map(|c| c.beat))
+                .fold(0.0, f64::max);
             let (start, end) = match loops {
                 // Takes of a loop cover the loop
                 Some((ls, le)) => (
@@ -244,11 +278,17 @@ impl Recorder {
             for n in &mut kept {
                 n.start -= start;
             }
+            let controls = moves
+                .iter()
+                .filter(|c| c.beat >= start && c.beat < end)
+                .map(|c| Control { beat: c.beat - start, ..*c })
+                .collect();
             parts.push(MidiPart {
                 track,
                 start,
                 length: end - start,
                 notes: kept,
+                controls,
             });
         }
         (audio, parts)
@@ -347,6 +387,27 @@ mod tests {
             .iter()
             .map(|p| (p.start, p.length, p.notes.len()))
             .collect()
+    }
+
+    #[test]
+    fn controller_moves_stay_in_the_part() {
+        let ev = |beat: f64, event: MidiEvent| RecMsg::Midi { track: 7, pass: 0, beat, event };
+        let mut r = Recorder::new(plan(5.0), 1.0);
+        // Before punch-in: not kept
+        r.feed(ev(4.5, MidiEvent::ControlChange { channel: 0, cc: 1, value: 1.0 }));
+        r.feed(note(0, 5.5, true, 60));
+        r.feed(ev(5.75, MidiEvent::ControlChange { channel: 0, cc: 1, value: 64.0 / 127.0 }));
+        r.feed(ev(6.5, MidiEvent::PitchBend { channel: 0, value: 1.0 }));
+        r.feed(note(0, 7.0, false, 60));
+        let (_, parts) = r.finish(9.0);
+        let got: Vec<(Lane, f64, i32)> = parts[0].controls.iter().map(|c| (c.lane, c.beat, c.value)).collect();
+        assert_eq!(got, vec![(Lane::Cc(1), 1.75, 64), (Lane::Bend, 2.5, 8191)]);
+
+        // Only the wheel moved: still a part
+        let mut r = Recorder::new(plan(0.0), 1.0);
+        r.feed(ev(1.0, MidiEvent::PitchBend { channel: 0, value: 0.0 }));
+        let (_, parts) = r.finish(2.0);
+        assert_eq!((parts.len(), parts[0].controls[0].value), (1, -8192));
     }
 
     #[test]

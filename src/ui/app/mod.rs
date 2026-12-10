@@ -1156,6 +1156,7 @@ impl LightningDawApp {
                     fx: Vec::new(),
                     melodyne: None,
                     pattern: None,
+                    controls: Vec::new(),
                 });
             }
             self.select_track(tid);
@@ -1704,6 +1705,7 @@ impl LightningDawApp {
             };
             let mut clip = Clip::new(0, name, ClipContent::Midi { notes: part.notes });
             (clip.start, clip.length) = (part.start, part.length);
+            clip.controls = part.controls;
             self.session.add_takes(part.track, vec![clip], keep);
         }
         self.history_dirty = true;
@@ -1860,6 +1862,7 @@ impl LightningDawApp {
             };
             let mut clip = Clip::new(0, name, ClipContent::Midi { notes: part.notes });
             (clip.start, clip.length) = (part.start, part.length);
+            clip.controls = part.controls;
             takes.entry(part.track).or_default().push(clip);
         }
         let keep = self.session.record.takes_to_layers;
@@ -2041,6 +2044,7 @@ impl LightningDawApp {
                             fx: Vec::new(),
                             melodyne: None,
                             pattern: None,
+                            controls: Vec::new(),
                         };
                         self.editor.open(track_id, &clip);
                         tr.clips.push(clip);

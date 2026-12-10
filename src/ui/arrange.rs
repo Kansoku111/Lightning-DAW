@@ -1,3 +1,4 @@
+use crate::model::controls::Control;
 use crate::model::mixer::GroupBadge;
 use crate::audio::media::AudioPool;
 use crate::model::plugin::PluginDescriptor;
@@ -138,6 +139,7 @@ struct DragItem {
     /// Audio: seconds already trimmed from the file start
     offset: f64,
     notes: Vec<MidiNote>,
+    controls: Vec<Control>,
 }
 
 impl DragItem {
@@ -165,6 +167,7 @@ impl DragItem {
                     max_len,
                     offset,
                     notes,
+                    controls: c.controls.clone(),
                 }
             })
             .collect()
@@ -225,6 +228,9 @@ impl ClipDrag {
                             None => {
                                 for (n, o) in notes.iter_mut().zip(&i.notes) {
                                     n.start = o.start - shift;
+                                }
+                                for (k, o) in c.controls.iter_mut().zip(&i.controls) {
+                                    k.beat = o.beat - shift;
                                 }
                             }
                         }
@@ -345,6 +351,7 @@ impl ClipDrag {
                     ClipContent::Audio { offset_sec, .. } => *offset_sec = i.offset,
                     ClipContent::Midi { notes } => *notes = i.notes,
                 }
+                c.controls = i.controls;
             }
         }
     }

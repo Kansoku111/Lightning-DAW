@@ -1,5 +1,6 @@
 use crate::audio::media::{AudioData, AudioPool};
 use crate::model::automation::{fader_norm_to_db, value_at, AutoMode, ParamTarget, Point};
+use crate::model::controls::{self, Control, Lane};
 use crate::model::render::event_level;
 use crate::model::session::{
     db_to_linear, AudioConfig, AudioDriver, AudioInputRoute, ClipContent, ClipId, InsertId, Session, TrackId,
@@ -59,6 +60,8 @@ struct TrackRuntime {
     fx_clips: Vec<RtAudioClip>,
     /// Sorted by start
     notes: Vec<RtNote>,
+    /// Controller and bend values of the parts, in song positions, sorted
+    controls: Vec<Control>,
     auto: RtAutomation,
 }
 
@@ -171,9 +174,10 @@ fn timeline_of(
     t: &crate::model::session::Track,
     pool: &mut AudioPool,
     ara: &AraPlayers,
-) -> (Vec<RtAudioClip>, Vec<RtNote>) {
+) -> (Vec<RtAudioClip>, Vec<RtNote>, Vec<Control>) {
     let mut audio = Vec::new();
     let mut notes = Vec::new();
+    let mut ctls = Vec::new();
     for clip in t.clips.iter().filter(|c| !c.muted && c.length > 0.0) {
         match &clip.content {
             ClipContent::Audio { path, offset_sec } => {
@@ -192,6 +196,7 @@ fn timeline_of(
                 }
             }
             ClipContent::Midi { .. } => {
+                ctls.extend(clip.played_controls().map(|c| Control { beat: clip.start + c.beat, ..*c }));
                 for n in clip.played_notes() {
                     let start = clip.start + n.start;
                     let end = (start + n.length).max(start + MIN_NOTE_BEATS);
@@ -206,7 +211,8 @@ fn timeline_of(
         }
     }
     notes.sort_by(|a, b| a.start.total_cmp(&b.start));
-    (audio, notes)
+    controls::sort(&mut ctls);
+    (audio, notes, ctls)
 }
 
 impl MixerSnapshot {
@@ -224,7 +230,7 @@ impl MixerSnapshot {
             .filter_map(|id| s.tracks.iter().position(|t| t.id == *id))
             .collect();
         let mut map_track = |t: &crate::model::session::Track| {
-            let (audio_clips, notes) = timeline_of(t, pool, ara);
+            let (audio_clips, notes, controls) = timeline_of(t, pool, ara);
             // Events that go through plugins of their own are rendered one by one
             let (fx_clips, audio_clips): (Vec<_>, Vec<_>) = audio_clips
                 .into_iter()
@@ -260,6 +266,7 @@ impl MixerSnapshot {
                 fx_clips,
                 audio_clips,
                 notes,
+                controls,
                 auto: RtAutomation::of(t, held),
             }
         };
@@ -529,6 +536,41 @@ pub(crate) fn note_events_for_segment(
             true
         }
     });
+}
+
+fn control_event(lane: Lane, value: i32) -> MidiEvent {
+    let value_n = lane.normalized(value);
+    match lane {
+        Lane::Cc(cc) => MidiEvent::ControlChange { channel: 0, cc, value: value_n },
+        Lane::Bend => MidiEvent::PitchBend { channel: 0, value: value_n },
+    }
+}
+
+/// Controller and bend events of a part for one segment. Where playback
+/// started or went back (`chase`, or the loop start), the values in force
+/// there are sent first.
+pub(crate) fn control_events_for_segment(
+    ctls: &[Control],
+    seg: &Segment,
+    samples_per_beat: f64,
+    chase: bool,
+    out: &mut Vec<(u32, MidiEvent)>,
+) {
+    if seg.len == 0 || ctls.is_empty() {
+        return;
+    }
+    if chase || seg.wrapped {
+        for (lane, value) in controls::chase(ctls, seg.beat) {
+            out.push((seg.off as u32, control_event(lane, value)));
+        }
+    }
+    let b0 = seg.beat;
+    let b1 = b0 + seg.len as f64 / samples_per_beat;
+    let first = ctls.partition_point(|c| c.beat < b0 - 1e-9);
+    for c in ctls[first..].iter().take_while(|c| c.beat < b1) {
+        let rel = (((c.beat - b0) * samples_per_beat).max(0.0) as usize).min(seg.len - 1);
+        out.push(((seg.off + rel) as u32, control_event(c.lane, c.value)));
+    }
 }
 
 /// Mixes the audio events of a track into the block for one segment.
@@ -837,6 +879,8 @@ fn make_renderer(
     };
     let mut free_beat_samples: f64 = 0.0;
     let mut was_playing = false;
+    // Playback started or jumped: send the controller values in force there
+    let mut chase_pending = false;
     let mut rec_frame: u64 = 0;
     let mut rec_pass: u32 = 0;
     // Frames of the running count-in: all of it, and the part already played
@@ -917,6 +961,10 @@ fn make_renderer(
             transport.pos_bits.store(locate, Ordering::Release);
             flush_notes = true;
             wrap_carry = false;
+            chase_pending = true;
+        }
+        if playing && !was_playing {
+            chase_pending = true;
         }
         if was_playing && !playing {
             flush_notes = true;
@@ -1197,7 +1245,9 @@ fn make_renderer(
             }
             if tr.kind == TrackKind::Instrument && !segs.is_empty() {
                 let held = held_notes.entry(tr.id).or_default();
-                for seg in segs {
+                for (k, seg) in segs.iter().enumerate() {
+                    let chase = chase_pending && k == 0;
+                    control_events_for_segment(&tr.controls, seg, samples_per_beat, chase, &mut filtered_midi);
                     note_events_for_segment(
                         &tr.notes,
                         seg,
@@ -1326,6 +1376,9 @@ fn make_renderer(
             input_carry.drain(0..consumed);
         }
 
+        if !segs.is_empty() {
+            chase_pending = false;
+        }
         // Pass 2: FX channels, each after the channels that feed it
         {
             for tr in snap.bus_order.iter().map(|&i| &snap.tracks[i]) {
@@ -2364,6 +2417,51 @@ mod tests {
         let (n, next) = plan_segments(1.0, 100, 100.0, None, &mut segs);
         assert_eq!(n, 1);
         assert!((next - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn controls_play_in_order_and_chase_from_the_middle() {
+        // A part at beat 2 with a bend and two CC1 values; one value lies past its end
+        let mut part = Clip::new(1, "p", ClipContent::Midi { notes: Vec::new() });
+        (part.start, part.length) = (2.0, 4.0);
+        part.controls = vec![
+            Control { lane: Lane::Cc(1), beat: 0.0, value: 127 },
+            Control { lane: Lane::Bend, beat: 0.5, value: 8191 },
+            Control { lane: Lane::Cc(1), beat: 1.0, value: 0 },
+            Control { lane: Lane::Cc(1), beat: 5.0, value: 64 },
+        ];
+        let mut t = crate::model::session::Track::new(1, "t", TrackKind::Instrument);
+        t.clips.push(part);
+        let (_, _, ctls) = timeline_of(&t, &mut AudioPool::default(), &AraPlayers::new());
+        let beats: Vec<f64> = ctls.iter().map(|c| c.beat).collect();
+        assert_eq!(beats, vec![2.0, 2.5, 3.0]);
+
+        let kinds = |out: &[(u32, MidiEvent)]| -> Vec<(u32, &'static str, i32)> {
+            out.iter()
+                .map(|(o, e)| match *e {
+                    MidiEvent::ControlChange { value, .. } => (*o, "cc", (value * 127.0).round() as i32),
+                    MidiEvent::PitchBend { value, .. } => (*o, "pb", Lane::Bend.from_normalized(value)),
+                    _ => (*o, "note", 0),
+                })
+                .collect()
+        };
+        // From the start: each event where it lies (100 samples a beat)
+        let mut out = Vec::new();
+        let seg = Segment { off: 0, len: 400, beat: 0.0, wrapped: false };
+        control_events_for_segment(&ctls, &seg, 100.0, false, &mut out);
+        assert_eq!(kinds(&out), vec![(200, "cc", 127), (250, "pb", 8191), (300, "cc", 0)]);
+
+        // Started at beat 2.75: what is in force there comes first, then the rest
+        out.clear();
+        let seg = Segment { off: 10, len: 100, beat: 2.75, wrapped: false };
+        control_events_for_segment(&ctls, &seg, 100.0, true, &mut out);
+        assert_eq!(kinds(&out), vec![(10, "cc", 127), (10, "pb", 8191), (35, "cc", 0)]);
+
+        // Back at the loop start: the resting values again
+        out.clear();
+        let seg = Segment { off: 0, len: 50, beat: 0.0, wrapped: true };
+        control_events_for_segment(&ctls, &seg, 100.0, false, &mut out);
+        assert_eq!(kinds(&out), vec![(0, "cc", 0), (0, "pb", 0)]);
     }
 
     #[test]

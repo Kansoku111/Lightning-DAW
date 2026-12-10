@@ -1,7 +1,6 @@
 //! Batch edits of the selected notes, as in Domino: typed changes (`+20`,
 //! `*2`, `80%`), the velocity compressor, strum, humanize, overlap fixing,
-//! reversing, swing quantize, narrowing the selection, and the shape of a
-//! velocity stroke.
+//! reversing, swing quantize and narrowing the selection.
 //!
 //! Positions are song beats; `which` lists the notes to change.
 
@@ -244,15 +243,6 @@ pub fn length_range(notes: &[MidiNote], which: &[usize], min: f64, max: f64) -> 
         .collect()
 }
 
-/// A velocity stroke from `from` to `to` (beat, velocity): its value at `beat`.
-/// `curve` bends it (slow start, fast end).
-pub fn stroke_value(from: (f64, f64), to: (f64, f64), beat: f64, curve: bool) -> u8 {
-    let span = to.0 - from.0;
-    let t = if span.abs() < 1e-9 { 1.0 } else { ((beat - from.0) / span).clamp(0.0, 1.0) };
-    let t = if curve { t * t } else { t };
-    clamp_velocity(from.1 + (to.1 - from.1) * t)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,14 +343,5 @@ mod tests {
         assert_eq!(on_beat(&notes, &all, false), vec![1, 3]);
         assert_eq!(length_range(&notes, &all, 0.5, 1.0), vec![2]);
         assert_eq!(length_range(&notes, &all, 0.25, 0.25), vec![0, 1, 3]);
-    }
-
-    #[test]
-    fn velocity_strokes() {
-        assert_eq!(stroke_value((0.0, 20.0), (4.0, 100.0), 2.0, false), 60);
-        assert_eq!(stroke_value((0.0, 20.0), (4.0, 100.0), 2.0, true), 40);
-        assert_eq!(stroke_value((0.0, 20.0), (4.0, 100.0), 9.0, false), 100);
-        assert_eq!(stroke_value((1.0, 0.0), (1.0, 90.0), 1.0, false), 90);
-        assert_eq!(stroke_value((4.0, 100.0), (0.0, 20.0), 3.0, false), 80);
     }
 }

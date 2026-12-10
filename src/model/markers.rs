@@ -168,6 +168,7 @@ mod tests {
                     fx: Vec::new(),
                     melodyne: None,
                     pattern: None,
+                    controls: Vec::new(),
                 });
             }
             s.tracks.push(t);

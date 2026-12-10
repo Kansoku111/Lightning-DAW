@@ -2,6 +2,7 @@
 //! notes of all of a track's parts as one list in song positions, and here they
 //! go back into parts, growing a part or making one where a note has none.
 
+use crate::model::controls::{self, Control};
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use std::collections::HashSet;
 
@@ -40,6 +41,8 @@ pub struct TrackNotes {
     pub notes: Vec<MidiNote>,
     pub refs: Vec<NoteRef>,
     pub parts: Vec<PartSpan>,
+    /// Controller and bend values that play, song positions, sorted
+    pub controls: Vec<Control>,
 }
 
 pub fn gather(clips: &[Clip]) -> TrackNotes {
@@ -62,7 +65,10 @@ pub fn gather(clips: &[Clip]) -> TrackNotes {
                 out.refs.push(NoteRef { part: c.id, index });
             }
         }
+        out.controls
+            .extend(c.played_controls().map(|k| Control { beat: c.start + k.beat, ..*k }));
     }
+    controls::sort(&mut out.controls);
     out
 }
 
@@ -128,7 +134,7 @@ pub fn home_for(parts: &[PartSpan], beat: f64, len: f64) -> Home {
 /// is new and is outside its part finds a home with `home_for`; notes that were
 /// not moved stay where they were. Shared copies elsewhere follow the parts that
 /// changed. Returns where each note of `notes` went.
-pub fn scatter(s: &mut Session, track: TrackId, notes: &[MidiNote]) -> Vec<NoteRef> {
+pub fn scatter(s: &mut Session, track: TrackId, notes: &[MidiNote], ctls: &[Control]) -> Vec<NoteRef> {
     let Some(t) = s.tracks.iter().position(|t| t.id == track) else {
         return Vec::new();
     };
@@ -162,6 +168,29 @@ pub fn scatter(s: &mut Session, track: TrackId, notes: &[MidiNote]) -> Vec<NoteR
         };
         owner.push(id);
     }
+    // Controller values go to the part they lie in, or one grown or made for them
+    let mut ctl_owner = Vec::with_capacity(ctls.len());
+    for k in ctls {
+        let id = match parts.iter().find(|p| p.contains(k.beat)) {
+            Some(p) => p.id,
+            None => match home_for(&parts, k.beat, 0.0) {
+                Home::In(id) => id,
+                Home::Grow { id, start, end } => {
+                    if let Some(p) = parts.iter_mut().find(|p| p.id == id) {
+                        (p.start, p.end) = (start, end);
+                    }
+                    id
+                }
+                Home::New { start, end } => {
+                    let id = s.alloc_clip_id();
+                    parts.push(PartSpan { id, start, end, shared: false });
+                    made.push(id);
+                    id
+                }
+            },
+        };
+        ctl_owner.push(id);
+    }
     let name = s.tracks[t].name.clone();
     for &id in &made {
         let p = parts.iter().find(|p| p.id == id).copied();
@@ -186,12 +215,31 @@ pub fn scatter(s: &mut Session, track: TrackId, notes: &[MidiNote]) -> Vec<NoteR
                 ..*n
             });
         }
+        // Values outside the part (they do not play) stay as they were
+        let mut kept: Vec<Control> = c
+            .controls
+            .iter()
+            .filter(|k| k.beat < 0.0 || k.beat >= c.length)
+            .map(|k| Control { beat: k.beat + c.start - p.start, ..*k })
+            .collect();
+        kept.extend(
+            ctls.iter()
+                .zip(&ctl_owner)
+                .filter(|(_, o)| **o == c.id)
+                .map(|(k, _)| Control { beat: k.beat - p.start, ..*k }),
+        );
+        controls::sort(&mut kept);
         (c.start, c.length) = (p.start, p.end - p.start);
+        let mut differs = c.controls != kept;
+        c.controls = kept;
         if let ClipContent::Midi { notes: old } = &mut c.content {
             if *old != mine {
                 *old = mine;
-                changed.push(c.id);
+                differs = true;
             }
+        }
+        if differs {
+            changed.push(c.id);
         }
     }
     // One member of a shared group passes its notes on to the others
@@ -268,7 +316,7 @@ mod tests {
         let mut all = gather(&s.find_track(tid).unwrap().clips);
         let ids: Vec<ClipId> = all.parts.iter().map(|p| p.id).collect();
         // Untouched: nothing changes
-        let refs = scatter(&mut s, tid, &all.notes);
+        let refs = scatter(&mut s, tid, &all.notes, &all.controls);
         assert_eq!(refs, vec![NoteRef { part: ids[0], index: 0 }]);
         assert_eq!(notes_of(&s, tid), vec![(0.0, 8.0, vec![1.0]), (16.0, 8.0, vec![])]);
         // Moved into the second part
@@ -276,7 +324,7 @@ mod tests {
         // A new note just after the first part, one far away
         all.notes.push(MidiNote::new(62, 9.0, 1.0, 100));
         all.notes.push(MidiNote::new(64, 41.0, 1.0, 100));
-        let refs = scatter(&mut s, tid, &all.notes);
+        let refs = scatter(&mut s, tid, &all.notes, &all.controls);
         assert_eq!(
             notes_of(&s, tid),
             vec![(0.0, 12.0, vec![9.0]), (16.0, 8.0, vec![2.0]), (40.0, 4.0, vec![1.0])]
@@ -295,7 +343,7 @@ mod tests {
         }
         let mut all = gather(&s.find_track(tid).unwrap().clips);
         all.notes[0].pitch = 61;
-        scatter(&mut s, tid, &all.notes);
+        scatter(&mut s, tid, &all.notes, &all.controls);
         assert_eq!(notes_of(&s, tid)[0], (0.0, 8.0, vec![1.0, 10.0]));
     }
 
@@ -304,10 +352,28 @@ mod tests {
         let (mut s, tid) = song();
         let mut all = gather(&s.find_track(tid).unwrap().clips);
         all.notes.push(MidiNote::new(62, 14.0, 1.0, 100));
-        scatter(&mut s, tid, &all.notes);
+        scatter(&mut s, tid, &all.notes, &all.controls);
         let after = notes_of(&s, tid);
         assert_eq!(after[1], (12.0, 12.0, vec![2.0]));
         // The tags are never saved
         assert!(serde_json::to_string(&s).unwrap().find("home").is_none());
+    }
+
+    #[test]
+    fn controls_go_to_their_parts() {
+        use crate::model::controls::Lane;
+        let (mut s, tid) = song();
+        let k = |beat: f64, value: i32| Control { lane: Lane::Cc(1), beat, value };
+        // Second part (16..24) holds a value that plays and one past its end
+        s.find_track_mut(tid).unwrap().clips[1].controls = vec![k(1.0, 10), k(30.0, 99)];
+        let mut all = gather(&s.find_track(tid).unwrap().clips);
+        assert_eq!(all.controls, vec![k(17.0, 10)]);
+        // Drawn: one in the first part, one far away, the old one moved
+        all.controls = vec![k(2.0, 20), k(17.5, 10), k(41.0, 30)];
+        scatter(&mut s, tid, &all.notes, &all.controls);
+        let t = s.find_track(tid).unwrap();
+        assert_eq!(t.clips[0].controls, vec![k(2.0, 20)]);
+        assert_eq!(t.clips[1].controls, vec![k(1.5, 10), k(30.0, 99)]);
+        assert_eq!((t.clips[2].start, t.clips[2].controls.clone()), (40.0, vec![k(1.0, 30)]));
     }
 }

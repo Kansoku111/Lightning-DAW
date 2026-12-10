@@ -1,5 +1,6 @@
 use crate::model::automation::{AutoMode, CcLink, Envelope, ParamTarget};
 use crate::model::bend::Bend;
+use crate::model::controls::Control;
 use crate::model::lyrics::Lyric;
 use crate::model::markers::Marker;
 use crate::model::melodyne::MelodyneSource;
@@ -104,6 +105,9 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<Pattern>,
     pub content: ClipContent,
+    /// Parts: controller and pitch bend values, from the part start, sorted
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<Control>,
 }
 
 impl Clip {
@@ -123,6 +127,7 @@ impl Clip {
             fx: Vec::new(),
             melodyne: None,
             pattern: None,
+            controls: Vec::new(),
             content,
         }
     }
@@ -133,6 +138,14 @@ impl Clip {
 
     pub fn is_midi(&self) -> bool {
         matches!(self.content, ClipContent::Midi { .. })
+    }
+
+    /// Controller and bend values that play: those inside the part (not in patterns).
+    pub fn played_controls(&self) -> impl Iterator<Item = &Control> {
+        let open = self.is_midi() && self.pattern.is_none();
+        self.controls
+            .iter()
+            .filter(move |c| open && c.beat >= 0.0 && c.beat < self.length)
     }
 
     /// Cuts the event at song position `beat`; the right half gets `right_id`.
@@ -174,6 +187,11 @@ impl Clip {
                 }
             }
             _ => {}
+        }
+        left.controls.retain(|c| c.beat < cut);
+        right.controls.retain(|c| c.beat >= cut);
+        for c in &mut right.controls {
+            c.beat -= cut;
         }
         Some((left, right))
     }
@@ -679,9 +697,11 @@ impl Session {
 
     /// Gives every shared copy of `source` (Duplicate Shared) the notes of `source`.
     pub fn sync_shared(&mut self, source: ClipId) {
-        let Some((group, notes, pattern)) =
+        let Some((group, notes, pattern, controls)) =
             self.find_clip(source).and_then(|(_, c)| match &c.content {
-                ClipContent::Midi { notes } => c.shared.map(|g| (g, notes.clone(), c.pattern)),
+                ClipContent::Midi { notes } => {
+                    c.shared.map(|g| (g, notes.clone(), c.pattern, c.controls.clone()))
+                }
                 _ => None,
             })
         else {
@@ -698,6 +718,9 @@ impl Session {
                     if *n != notes {
                         n.clone_from(&notes);
                     }
+                }
+                if c.controls != controls {
+                    c.controls.clone_from(&controls);
                 }
             }
         }
@@ -1014,6 +1037,7 @@ mod tests {
             fx: Vec::new(),
             melodyne: None,
             pattern: None,
+            controls: Vec::new(),
         };
         assert!(audio.split(4.0, 120.0, 2).is_none());
         assert!(audio.split(12.0, 120.0, 2).is_none());
@@ -1050,6 +1074,7 @@ mod tests {
             fx: Vec::new(),
             melodyne: None,
             pattern: None,
+            controls: Vec::new(),
         };
         let (l, r) = part.split(4.0, 120.0, 4).unwrap();
         let starts = |c: &Clip| match &c.content {
@@ -1106,6 +1131,7 @@ mod tests {
             fx: Vec::new(),
             melodyne: None,
             pattern: None,
+            controls: Vec::new(),
         });
         let json = serde_json::to_string(&session).expect("serialize");
         let restored: Session = serde_json::from_str(&json).expect("deserialize");
@@ -1323,6 +1349,7 @@ mod tests {
             fx: Vec::new(),
             melodyne: None,
             pattern: None,
+            controls: Vec::new(),
         });
         let copy = session.duplicate_events(&[id], true)[0];
         let copy2 = session.duplicate_events(&[copy], true)[0];

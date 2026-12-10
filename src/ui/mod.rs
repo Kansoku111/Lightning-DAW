@@ -4,6 +4,7 @@ pub mod automation_lane;
 pub mod browser;
 pub mod command;
 pub mod console;
+pub mod control_lane;
 pub mod event_fx;
 pub mod export;
 pub mod finder;

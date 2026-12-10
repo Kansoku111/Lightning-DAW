@@ -3,6 +3,8 @@ use crate::model::events::merge_notes;
 use crate::model::note_edit::{duplicate, take_over, Area, Clipboard};
 use crate::model::note_ops::{self, Change};
 use crate::model::event_list::{bbt_text, eval, parse_pitch, parse_position};
+use crate::model::controls::{Control, Lane, Shape};
+use crate::ui::control_lane::{self, control_lane, paint_shape, CtlState, LaneInput, LaneView};
 use crate::model::pen::{self, Grab, PenDefaults};
 use crate::model::track_notes::{editable, gather, scatter, NoteRef, PartSpan};
 use crate::model::track_view::{step_track, KeyMemory};
@@ -103,6 +105,11 @@ pub struct EditorState {
     pub ops: Vec<NoteOp>,
     /// The values a batch edit asks for
     op_window: Option<OpWindow>,
+    /// The lanes under the notes (one or two)
+    pub lanes: Vec<LaneView>,
+    /// How the pen draws in the lanes
+    pub shape: Shape,
+    ctl: CtlState,
     /// The event list left of the keys (Domino)
     pub events_shown: bool,
     /// The event list was clicked last: ↑ ↓ move along its rows
@@ -121,6 +128,9 @@ pub struct EditorState {
 struct Work {
     notes: Vec<MidiNote>,
     original: Vec<MidiNote>,
+    /// Controller and bend values, song positions
+    controls: Vec<Control>,
+    original_controls: Vec<Control>,
     refs: Vec<NoteRef>,
     parts: Vec<PartSpan>,
 }
@@ -134,8 +144,10 @@ struct VelStroke {
     orig: Vec<u8>,
     /// Only these notes change (the selection at the press)
     only: Option<Vec<usize>>,
-    /// Drawing a line now: Some(curve)
-    line: Option<bool>,
+    /// Drawing a shape from the press (not freehand)
+    line: Option<Shape>,
+    /// Random values stay the same through the stroke
+    seed: u64,
 }
 
 #[derive(Default)]
@@ -223,6 +235,9 @@ impl Default for EditorState {
             vel_drag: None,
             ops: Vec::new(),
             op_window: None,
+            lanes: vec![LaneView::Velocity],
+            shape: Shape::Free,
+            ctl: CtlState::default(),
             events_shown: false,
             list_focused: false,
             events: EventList::default(),
@@ -437,6 +452,7 @@ impl EditorState {
 
     /// Remembers the keys the track shows.
     fn leave_track(&mut self) {
+        self.ctl.reset();
         if let Some(old) = self.track {
             self.keys.leave(old, self.scroll_y, self.row_h, self.grid_height());
         }
@@ -478,6 +494,7 @@ impl EditorState {
 
     /// Nothing open (another song).
     pub fn close(&mut self) {
+        self.ctl.reset();
         self.track = None;
         self.clip = None;
         self.selected.clear();
@@ -662,6 +679,48 @@ fn run_op(
     }
 }
 
+/// Picks what lane `k` shows; a second lane can be opened or closed.
+fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, k: usize) {
+    let pick = |ui: &mut Ui, lanes: &mut Vec<LaneView>, view: LaneView, text: String| {
+        if ui.selectable_label(lanes[k] == view, text).clicked() {
+            // Shown in the other lane already: they change places
+            if let Some(other) = lanes.iter().position(|v| *v == view) {
+                lanes.swap(k, other);
+            } else {
+                lanes[k] = view;
+            }
+            ui.close_menu();
+        }
+    };
+    pick(ui, lanes, LaneView::Velocity, "ベロシティ".into());
+    pick(ui, lanes, LaneView::Control(Lane::Bend), Lane::Bend.name());
+    for n in [1, 11, 7, 10, 64] {
+        pick(ui, lanes, LaneView::Control(Lane::Cc(n)), Lane::Cc(n).name());
+    }
+    ui.menu_button("CC", |ui| {
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for n in 0..128u8 {
+                pick(ui, lanes, LaneView::Control(Lane::Cc(n)), Lane::Cc(n).name());
+            }
+        });
+    });
+    ui.separator();
+    if lanes.len() < 2 {
+        if ui.button("段を足す").clicked() {
+            let next = if lanes[0] == LaneView::Velocity {
+                LaneView::Control(Lane::Bend)
+            } else {
+                LaneView::Velocity
+            };
+            lanes.push(next);
+            ui.close_menu();
+        }
+    } else if ui.button("この段を閉じる").clicked() {
+        lanes.remove(k);
+        ui.close_menu();
+    }
+}
+
 fn is_black(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
 }
@@ -712,9 +771,12 @@ pub fn draw_piano_roll(
             let index: HashMap<NoteRef, usize> =
                 g.refs.iter().enumerate().map(|(i, r)| (*r, i)).collect();
             st.selected = st.refs.map(|r| index.get(&r).copied());
+            st.ctl.unpark(&g.controls);
             Work {
                 original: g.notes.clone(),
                 notes: g.notes,
+                original_controls: g.controls.clone(),
+                controls: g.controls,
                 refs: g.refs,
                 parts: g.parts,
             }
@@ -772,6 +834,33 @@ pub fn draw_piano_roll(
     {
         st.events_shown = !st.events_shown;
     }
+    // How the pen draws in the lanes below
+    let (shape_rect, shape_resp) = lt.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
+    let shape_popup = Id::new("pr_shape");
+    lt.painter().rect_filled(
+        shape_rect,
+        CornerRadius::same(4),
+        if shape_resp.hovered() { S1Colors::BG_SLOT } else { S1Colors::BG_BUTTON },
+    );
+    paint_shape(lt.painter(), shape_rect, st.shape, S1Colors::TEXT_PRIMARY);
+    if shape_resp.clicked() {
+        lt.memory_mut(|m| m.toggle_popup(shape_popup));
+    }
+    egui::popup::popup_below_widget(
+        &lt,
+        shape_popup,
+        &shape_resp,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(120.0);
+            for shape in Shape::ALL {
+                if ui.selectable_label(st.shape == shape, shape.name()).clicked() {
+                    st.shape = shape;
+                }
+            }
+        },
+    );
+    shape_resp.on_hover_text("描く形");
     lt.add_space(8.0);
     let (swatch, _) = lt.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
     lt.painter().rect_filled(swatch, CornerRadius::same(2), color);
@@ -871,13 +960,32 @@ pub fn draw_piano_roll(
         Pos2::new(side + KEYS_W, body_top),
         Pos2::new(full.right(), body_top + RULER_H),
     );
-    let vel = Rect::from_min_max(
-        Pos2::new(side + KEYS_W, full.bottom() - VEL_H),
-        full.right_bottom(),
-    );
+    // The lanes under the notes: velocity, controllers, pitch bend
+    let lanes_top = full.bottom() - VEL_H * st.lanes.len() as f32;
+    let lane_rects: Vec<(LaneView, Rect)> = st
+        .lanes
+        .iter()
+        .enumerate()
+        .map(|(k, v)| {
+            let top = lanes_top + k as f32 * VEL_H;
+            let r = Rect::from_min_max(
+                Pos2::new(side + KEYS_W, top + if k > 0 { 1.0 } else { 0.0 }),
+                Pos2::new(full.right(), top + VEL_H),
+            );
+            (*v, r)
+        })
+        .collect();
+    let vel = lane_rects.iter().find(|(v, _)| *v == LaneView::Velocity).map(|(_, r)| *r);
+    let vel_shown = vel.is_some();
+    let vel = vel.unwrap_or(Rect::NOTHING);
+    if pressed {
+        st.ctl.focused = ptr_pos.is_some_and(|p| {
+            lane_rects.iter().any(|(v, r)| matches!(v, LaneView::Control(_)) && r.contains(p))
+        });
+    }
     let grid = Rect::from_min_max(
         Pos2::new(side + KEYS_W, ruler.bottom()),
-        Pos2::new(full.right(), vel.top() - 1.0),
+        Pos2::new(full.right(), lanes_top - 1.0),
     );
     let keys = Rect::from_min_max(
         Pos2::new(side, grid.top()),
@@ -1419,7 +1527,22 @@ pub fn draw_piano_roll(
     }
 
     // Edit commands (keys / menus, routed here by the app)
+    let ctl_lanes: Vec<Lane> = st
+        .lanes
+        .iter()
+        .filter_map(|v| match v {
+            LaneView::Control(l) => Some(*l),
+            LaneView::Velocity => None,
+        })
+        .collect();
     for cmd in std::mem::take(&mut st.pending) {
+        // A controller lane was clicked last: the keys work on its points
+        if st.ctl.focused
+            && !ctl_lanes.is_empty()
+            && control_lane::edit(&mut st.ctl, &mut work.controls, cmd, &ctl_lanes, playhead, grid_len)
+        {
+            continue;
+        }
         // The selection area stays only while the same notes are held
         if !matches!(cmd, EditCmd::Copy | EditCmd::CancelDrag) {
             st.area = None;
@@ -1649,17 +1772,24 @@ pub fn draw_piano_roll(
                 orig: notes.iter().map(|n| n.velocity).collect(),
                 only: (!st.selected.is_empty()).then(|| st.selected.iter().copied().collect()),
                 line: None,
+                seed: (ui.input(|i| i.time) * 1000.0) as u64,
             });
             let mods = ui.input(|i| i.modifiers);
-            let line = (mods.shift || mods.ctrl).then_some(mods.ctrl);
-            let (a, curve) = match line {
-                Some(curve) => {
+            let line = if mods.shift {
+                Some(Shape::Line)
+            } else if mods.ctrl {
+                Some(Shape::Slow)
+            } else {
+                (st.shape != Shape::Free).then_some(st.shape)
+            };
+            let (a, shape) = match line {
+                Some(shape) => {
                     for (n, &v) in notes.iter_mut().zip(&stroke.orig) {
                         n.velocity = v;
                     }
-                    (stroke.from, curve)
+                    (stroke.from, shape)
                 }
-                None => (stroke.last, false),
+                None => (stroke.last, Shape::Line),
             };
             // A few pixels either way, so a click hits the bar under it
             let reach = 5.0 / st.px_per_beat as f64;
@@ -1667,7 +1797,8 @@ pub fn draw_piano_roll(
             for (i, n) in notes.iter_mut().enumerate() {
                 let open = stroke.only.as_ref().is_none_or(|o| o.contains(&i));
                 if open && (lo..=hi).contains(&n.start) {
-                    n.velocity = note_ops::stroke_value(a, here, n.start, curve);
+                    let v = shape.value(a, here, n.start, i as u64 + stroke.seed);
+                    n.velocity = v.round().clamp(1.0, 127.0) as u8;
                 }
             }
             stroke.last = here;
@@ -1675,6 +1806,22 @@ pub fn draw_piano_roll(
         }
     } else {
         st.vel_drag = None;
+    }
+
+    // ---------- Controller and bend lanes ----------
+    let inp = LaneInput {
+        tool,
+        shape: st.shape,
+        step: (grid_len / 4.0).max(1.0 / 32.0),
+        color,
+        view: control_lane::View { left: grid.left(), scroll, ppb },
+        modifiers,
+        seed: (ui.input(|i| i.time) * 1000.0) as u64,
+    };
+    for (v, r) in &lane_rects {
+        if let LaneView::Control(lane) = v {
+            control_lane(ui, &mut st.ctl, &mut work.controls, *lane, *r, &inp);
+        }
     }
 
     // ---------- Ruler (locate) ----------
@@ -1922,7 +2069,7 @@ pub fn draw_piano_roll(
     // Velocity lane
     let vp = ui.painter_at(vel);
     vp.rect_filled(vel, CornerRadius::ZERO, S1Colors::BG_LCD);
-    for (i, n) in notes.iter().enumerate() {
+    for (i, n) in notes.iter().enumerate().filter(|_| vel_shown) {
         let x = x_of(clip_start + n.start);
         if x < vel.left() - 4.0 || x > vel.right() + 4.0 {
             continue;
@@ -1943,25 +2090,38 @@ pub fn draw_piano_roll(
         );
         vp.circle_filled(Pos2::new(x + 1.0, top), 2.5, col);
     }
-    if let Some(VelStroke { from, last, line: Some(curve), .. }) = &st.vel_drag {
-        let y_of = |v: f64| vel.bottom() - 2.0 - (vel.height() - 6.0) * v as f32 / 127.0;
+    if let Some(VelStroke { from, last, line: Some(shape), .. }) = &st.vel_drag {
+        let y_of = |v: f64| vel.bottom() - 2.0 - (vel.height() - 6.0) * v.clamp(1.0, 127.0) as f32 / 127.0;
         let points: Vec<Pos2> = (0..=24)
             .map(|k| {
                 let b = from.0 + (last.0 - from.0) * k as f64 / 24.0;
-                let v = note_ops::stroke_value(*from, *last, b, *curve);
-                Pos2::new(x_of(clip_start + b), y_of(f64::from(v)))
+                Pos2::new(x_of(clip_start + b), y_of(shape.value(*from, *last, b, k)))
             })
             .collect();
         vp.add(egui::Shape::line(points, Stroke::new(1.0_f32, Color32::WHITE)));
     }
     painter.rect_filled(
         Rect::from_min_max(
-            Pos2::new(side, vel.top()),
+            Pos2::new(side, lanes_top),
             Pos2::new(keys.right(), full.bottom()),
         ),
         CornerRadius::ZERO,
         S1Colors::BG_HEADER,
     );
+    // What each lane shows, picked at its left
+    for (k, (view, r)) in lane_rects.iter().enumerate() {
+        let head = Rect::from_min_max(Pos2::new(side, r.top()), Pos2::new(keys.right(), r.bottom()));
+        let mut hu = ui.new_child(
+            UiBuilder::new()
+                .max_rect(head.shrink(3.0))
+                .layout(Layout::top_down(Align::Center)),
+        );
+        egui::menu::menu_custom_button(
+            &mut hu,
+            egui::Button::new(RichText::new(view.short()).size(10.0)).min_size(Vec2::new(38.0, 16.0)),
+            |ui| lane_menu(ui, &mut st.lanes, k),
+        );
+    }
 
     // Ruler
     let rp = ui.painter_at(ruler);
@@ -2003,13 +2163,15 @@ pub fn draw_piano_roll(
     // While a button is down the edits stay here; then they go into the parts
     if ui.input(|i| i.pointer.any_down()) {
         st.work = Some(work);
-    } else if work.notes != work.original {
-        let refs = scatter(session, track_id, &work.notes);
+    } else if work.notes != work.original || work.controls != work.original_controls {
+        st.ctl.park(&work.controls);
+        let refs = scatter(session, track_id, &work.notes, &work.controls);
         st.refs = st.selected.map(|i| refs.get(i).copied());
         if let Some(r) = st.refs.items().first() {
             st.clip = Some(r.part);
         }
     } else {
+        st.ctl.park(&work.controls);
         st.refs = st.selected.map(|i| work.refs.get(i).copied());
     }
     if st.work.is_none() {
