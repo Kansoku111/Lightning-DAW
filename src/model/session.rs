@@ -401,8 +401,9 @@ pub struct Session {
     pub play_start: Option<f64>,
     #[serde(default)]
     pub play_start_enabled: bool,
-    /// Stop returns the cursor to where playback started
-    #[serde(default)]
+    /// Stop returns the cursor to where playback started. On by default; saved
+    /// under a new key because songs from before always stored `false`.
+    #[serde(rename = "stop_returns", default = "default_true")]
     pub return_on_stop: bool,
     /// Selecting events moves the loop range onto them
     #[serde(default)]
@@ -490,7 +491,7 @@ impl Session {
             song_end: None,
             play_start: None,
             play_start_enabled: false,
-            return_on_stop: false,
+            return_on_stop: true,
             loop_follows_selection: false,
             hidden_tracks: Vec::new(),
             quantize: Quantize::default(),
@@ -927,6 +928,10 @@ impl Session {
 
 fn default_loop_end() -> f64 {
     4.0 * BEATS_PER_BAR
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn db_to_linear(db: f32) -> f32 {

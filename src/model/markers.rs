@@ -238,12 +238,12 @@ mod tests {
         s.song_start = Some(4.0);
         s.play_start = Some(8.0);
         s.play_start_enabled = true;
-        s.return_on_stop = true;
+        s.return_on_stop = false;
         let json = serde_json::to_string(&s).unwrap();
         let back: Session = serde_json::from_str(&json).unwrap();
         assert_eq!(back.markers, s.markers);
         assert_eq!((back.song_start, back.play_start), (Some(4.0), Some(8.0)));
-        assert!(back.play_start_enabled && back.return_on_stop);
+        assert!(back.play_start_enabled && !back.return_on_stop);
 
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
         for key in [
@@ -253,11 +253,11 @@ mod tests {
             "song_end",
             "play_start",
             "play_start_enabled",
-            "return_on_stop",
+            "stop_returns",
         ] {
             old.as_object_mut().unwrap().remove(key);
         }
         let old: Session = serde_json::from_value(old).unwrap();
-        assert!(old.markers.is_empty() && old.song_start.is_none() && !old.return_on_stop);
+        assert!(old.markers.is_empty() && old.song_start.is_none() && old.return_on_stop);
     }
 }
