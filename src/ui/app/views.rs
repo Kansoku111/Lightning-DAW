@@ -433,13 +433,14 @@ impl LightningDawApp {
             .and_then(|id| self.session.find_clip(id))
             .is_some_and(|(_, c)| c.pattern.is_some());
         if pattern {
+            let tool = self.editor.tool;
             draw_pattern_editor(
                 ui,
                 &mut self.session,
                 &mut self.editor,
                 &self.engine,
                 playhead,
-                self.tool,
+                tool,
             );
         } else {
             draw_piano_roll(
@@ -448,7 +449,6 @@ impl LightningDawApp {
                 &mut self.editor,
                 &self.engine,
                 playhead,
-                self.tool,
                 actions,
             );
         }

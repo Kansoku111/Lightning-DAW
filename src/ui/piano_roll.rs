@@ -1,9 +1,11 @@
 use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
+use crate::model::pen::{self, Grab, PenDefaults};
 use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
 use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
+use egui::RichText;
 use crate::ui::pattern_editor::PatternGrid;
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::command::{self, Cmd, NavMode};
@@ -27,6 +29,10 @@ const PPB_RANGE: (f32, f32) = (8.0, 600.0);
 
 pub struct EditorState {
     pub clip: Option<ClipId>,
+    /// The editor's own mouse tool (the arrange view keeps another one)
+    pub tool: Tool,
+    /// Length and velocity of the next note the pen puts down
+    pub pen: PenDefaults,
     pub px_per_beat: f32,
     pub scroll_beats: f64,
     pub scroll_y: f32,
@@ -44,7 +50,19 @@ pub struct EditorState {
     /// Notes the eraser has touched, removed when the button is let go
     erasing: Vec<usize>,
     vel_drag: Option<usize>,
-    last_len: f64,
+    /// Arrow keys and wheel notches while a note is held: (length steps, velocity)
+    drag_keys: Vec<(i32, i32)>,
+    wheel: Vec2,
+    /// The note sounding while a note is held or the right button is down
+    held: Option<(TrackId, u8)>,
+    /// The right button sounds the row under it (pen on an empty place)
+    right_preview: bool,
+    /// Last right press, for the right double click (time, place)
+    right_press: Option<(f64, Pos2)>,
+    /// A right double click just switched tools: no menu from its release
+    no_menu: bool,
+    /// The left button went down on the ruler and is held
+    on_ruler: bool,
     center_pitch: Option<u8>,
     key_preview: Option<(TrackId, u8)>,
     note_preview: Option<(TrackId, u8, Instant)>,
@@ -58,16 +76,26 @@ pub struct EditorState {
 }
 
 struct NoteDrag {
-    resize: bool,
+    grab: Grab,
     grab_beat: f64,
     grab_pitch: i32,
     orig: Vec<(usize, MidiNote)>,
+    /// The pen put this note down with this press: it follows the pointer
+    placed: bool,
+    /// The note under the pointer (it sounds)
+    lead: usize,
+    origin: Pos2,
+    moved: bool,
+    /// Ctrl + press on a selected note: a click takes it out
+    toggle_off: bool,
 }
 
 impl Default for EditorState {
     fn default() -> Self {
         Self {
             clip: None,
+            tool: Tool::Arrow,
+            pen: PenDefaults::default(),
             px_per_beat: 64.0,
             scroll_beats: 0.0,
             scroll_y: 0.0,
@@ -81,7 +109,13 @@ impl Default for EditorState {
             rubber: None,
             erasing: Vec::new(),
             vel_drag: None,
-            last_len: 0.25,
+            drag_keys: Vec::new(),
+            wheel: Vec2::ZERO,
+            held: None,
+            right_preview: false,
+            right_press: None,
+            no_menu: false,
+            on_ruler: false,
             center_pitch: Some(60),
             key_preview: None,
             note_preview: None,
@@ -142,7 +176,40 @@ impl EditorState {
             if let Some((tid, pitch)) = self.key_preview.take() {
                 engine.preview_note(tid, pitch, false);
             }
+            self.hold(engine, None);
         }
+    }
+
+    /// Keeps `to` sounding (a held note, the right button), ending the one before.
+    fn hold(&mut self, engine: &AudioEngine, to: Option<(TrackId, u8)>) {
+        if self.held == to {
+            return;
+        }
+        if let Some((t, p)) = self.held.take() {
+            engine.preview_note(t, p, false);
+        }
+        if let Some((t, p)) = to {
+            engine.preview_note(t, p, true);
+        }
+        self.held = to;
+    }
+
+    /// Arrow keys while a note is held (Domino): left / right its length, up / down
+    /// its velocity (Shift: by 10). False when no note is held.
+    pub fn drag_key(&mut self, vk: u16, shift: bool) -> bool {
+        if self.drag.is_none() {
+            return false;
+        }
+        let v = if shift { 10 } else { 1 };
+        let adjust = match vk {
+            0x25 => (-1, 0),
+            0x27 => (1, 0),
+            0x26 => (0, v),
+            0x28 => (0, -v),
+            _ => return false,
+        };
+        self.drag_keys.push(adjust);
+        true
     }
 
     /// Height of the note area (`view` also holds the ruler).
@@ -279,6 +346,68 @@ fn transpose(notes: &mut [MidiNote], selected: &[usize], semitones: i32) {
     }
 }
 
+/// The select tool's right-click menu.
+fn edit_menu(
+    ui: &mut Ui,
+    st: &mut EditorState,
+    count: usize,
+    delete_selected: &mut bool,
+    quantize: &mut Option<f64>,
+) {
+    let has_sel = !st.selected.is_empty();
+    for (text, cmd, enabled) in [
+        ("切り取り", EditCmd::Cut, has_sel),
+        ("コピー", EditCmd::Copy, has_sel),
+        ("貼り付け", EditCmd::Paste, !st.clipboard.is_empty()),
+        ("複製", EditCmd::Duplicate, has_sel),
+    ] {
+        let text = command::label(text, Cmd::Edit(cmd));
+        if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+            st.pending.push(cmd);
+            ui.close_menu();
+        }
+    }
+    ui.separator();
+    if ui
+        .add_enabled(
+            has_sel,
+            egui::Button::new(command::label("削除", Cmd::Edit(EditCmd::Delete))),
+        )
+        .clicked()
+    {
+        *delete_selected = true;
+        ui.close_menu();
+    }
+    if ui.button("クオンタイズ").clicked() {
+        *quantize = Some(1.0);
+        ui.close_menu();
+    }
+    if ui
+        .button(command::label("クオンタイズ 50%", Cmd::Edit(EditCmd::QuantizeHalf)))
+        .clicked()
+    {
+        *quantize = Some(0.5);
+        ui.close_menu();
+    }
+    for (text, cmd, enabled) in [
+        ("タイミングを戻す", EditCmd::RestoreTiming, true),
+        ("結合", EditCmd::Merge, st.selected.items().len() > 1),
+    ] {
+        let button = egui::Button::new(command::label(text, Cmd::Edit(cmd)));
+        if ui.add_enabled(enabled, button).clicked() {
+            st.pending.push(cmd);
+            ui.close_menu();
+        }
+    }
+    if ui
+        .button(command::label("すべて選択", Cmd::Edit(EditCmd::SelectAll)))
+        .clicked()
+    {
+        st.selected.set_all((0..count).collect());
+        ui.close_menu();
+    }
+}
+
 fn is_black(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
 }
@@ -289,7 +418,6 @@ pub fn draw_piano_roll(
     st: &mut EditorState,
     engine: &AudioEngine,
     playhead: f64,
-    tool: Tool,
     actions: &mut Vec<UiAction>,
 ) {
     let full = ui.available_rect_before_wrap();
@@ -343,18 +471,35 @@ pub fn draw_piano_roll(
     st.selected.retain(|&i| i < count);
     st.erasing.retain(|&i| i < count);
 
-    // Toolbar: part name left, quantize grid right
-    painter.rect_filled(
-        Rect::from_min_size(toolbar.min + Vec2::new(8.0, 7.0), Vec2::new(12.0, 12.0)),
-        CornerRadius::same(2),
-        color,
+    // Toolbar: tools and part name left, what the pen puts down and the grid right
+    let mut lt = ui.new_child(
+        UiBuilder::new()
+            .max_rect(toolbar.shrink2(Vec2::new(6.0, 4.0)))
+            .layout(Layout::left_to_right(Align::Center)),
     );
-    painter.text(
-        toolbar.min + Vec2::new(26.0, TOOLBAR_H / 2.0),
-        Align2::LEFT_CENTER,
-        format!("{}  ·  {}", track_name, clip_name),
-        FontId::proportional(11.5),
-        S1Colors::TEXT_PRIMARY,
+    lt.spacing_mut().item_spacing.x = 2.0;
+    for (icon, choice, name) in [
+        (S1Icon::Pencil, Tool::Arrow, "ペン"),
+        (S1Icon::RangeTool, Tool::Range, "選択"),
+        (S1Icon::Eraser, Tool::Eraser, "消しゴム"),
+        (S1Icon::Knife, Tool::Split, "分割"),
+        (S1Icon::Monitor, Tool::Listen, "リッスン"),
+    ] {
+        if s1_icon_button(&mut lt, icon, st.tool == choice, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+            .on_hover_text(command::label(name, Cmd::Tool(choice)))
+            .clicked()
+        {
+            st.tool = choice;
+        }
+    }
+    lt.add_space(8.0);
+    let (swatch, _) = lt.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
+    lt.painter().rect_filled(swatch, CornerRadius::same(2), color);
+    lt.add_space(4.0);
+    lt.label(
+        RichText::new(format!("{}  ·  {}", track_name, clip_name))
+            .size(11.5)
+            .color(S1Colors::TEXT_PRIMARY),
     );
     let mut tb = ui.new_child(
         UiBuilder::new()
@@ -413,6 +558,23 @@ pub fn draw_piano_roll(
     )
     .response
     .on_hover_text("クオンタイズ設定");
+    tb.add_space(10.0);
+    let mut velocity = st.pen.velocity;
+    if tb
+        .add(egui::DragValue::new(&mut velocity).range(1..=127).prefix("V "))
+        .on_hover_text("ベロシティ")
+        .changed()
+    {
+        st.pen.velocity = velocity;
+    }
+    let mut ticks = pen::to_ticks(st.pen.length);
+    if tb
+        .add(egui::DragValue::new(&mut ticks).range(1..=7680).prefix("♪ "))
+        .on_hover_text("長さ (Tick)")
+        .changed()
+    {
+        st.pen.length = pen::from_ticks(ticks);
+    }
 
     let body_top = toolbar.bottom();
     let ruler = Rect::from_min_max(
@@ -437,9 +599,24 @@ pub fn draw_piano_roll(
         .input(|i| i.pointer.hover_pos())
         .filter(|p| full.contains(*p) && p.y > toolbar.bottom())
     {
-        let (delta, zoom, height) =
-            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), height_wheel(i)));
-        if height != 1.0 {
+        let (delta, zoom, height, raw) = ui.input(|i| {
+            (i.smooth_scroll_delta, i.zoom_delta(), height_wheel(i), i.raw_scroll_delta)
+        });
+        if st.drag.is_some() {
+            // Holding a note: notches change its velocity, Shift its length
+            st.wheel += raw;
+            const NOTCH: f32 = 40.0;
+            while st.wheel.y.abs() >= NOTCH {
+                let up = st.wheel.y > 0.0;
+                st.wheel.y -= NOTCH.copysign(st.wheel.y);
+                st.drag_keys.push((0, if up { 5 } else { -5 }));
+            }
+            while st.wheel.x.abs() >= NOTCH {
+                let longer = st.wheel.x > 0.0;
+                st.wheel.x -= NOTCH.copysign(st.wheel.x);
+                st.drag_keys.push((if longer { 1 } else { -1 }, 0));
+            }
+        } else if height != 1.0 {
             st.zooms.record_gesture(st.zoom(), Instant::now());
             let old = st.row_h;
             st.row_h = (old * height).clamp(ROW_H_RANGE.0, ROW_H_RANGE.1);
@@ -473,7 +650,10 @@ pub fn draw_piano_roll(
     let y_of = |pitch: u8| grid.top() + (127 - pitch as i32) as f32 * row_h - scroll_y;
     let pitch_at = |y: f32| -> i32 { 127 - ((y - grid.top() + scroll_y) / row_h).floor() as i32 };
     let grid_len = session.quantize.grid();
-    let free = modifiers.shift || !st.snap;
+    // Ctrl while holding a note turns the grid around (Domino); Shift is always free
+    let snapped = st.snap != (modifiers.command && st.drag.is_some());
+    let free = modifiers.shift || !snapped;
+    let grid_snap = (!free).then_some(grid_len);
     st.view = Some(Rect::from_min_max(ruler.min, grid.max));
     let note_rect = |n: &MidiNote| {
         let x0 = x_of(clip_start + n.start);
@@ -485,11 +665,20 @@ pub fn draw_piano_roll(
             ),
         )
     };
-    let hit = |notes: &Vec<MidiNote>, pos: Pos2| -> Option<(usize, bool)> {
+    let hit = |notes: &Vec<MidiNote>, pos: Pos2| -> Option<(usize, Grab)> {
         notes.iter().enumerate().rev().find_map(|(i, n)| {
             let r = note_rect(n);
-            r.contains(pos)
-                .then(|| (i, pos.x > r.right() - 5.0 && r.width() > 10.0))
+            r.contains(pos).then(|| {
+                let ends = r.width() > 10.0;
+                let grab = if ends && pos.x > r.right() - 5.0 {
+                    Grab::End
+                } else if ends && pos.x < r.left() + 4.0 {
+                    Grab::Start
+                } else {
+                    Grab::Body
+                };
+                (i, grab)
+            })
         })
     };
 
@@ -512,147 +701,187 @@ pub fn draw_piano_roll(
 
     // ---------- Note grid ----------
     let gresp = ui.interact(grid, Id::new("pr_grid"), Sense::click_and_drag());
-    // Alt gives the arrow for a moment
-    // Bend markers are for audio: here that tool is the arrow
-    let tool = if modifiers.alt || tool == Tool::Bend {
+    let (primary_pressed, primary_down, secondary_pressed, secondary_down, now) =
+        ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.secondary_pressed(),
+                i.pointer.secondary_down(),
+                i.time,
+            )
+        });
+    // Right button: cancels a held note, and a double click switches pen <-> select
+    // (Domino). The press may land on a menu that the first click opened.
+    let mut right_double = false;
+    if secondary_pressed && st.drag.is_some() {
+        st.pending.push(EditCmd::CancelDrag);
+        st.right_press = None;
+    } else if secondary_pressed {
+        // The first press of the two must land on the notes themselves
+        let on_grid = gresp.is_pointer_button_down_on() || st.right_press.is_some();
+        if let Some(p) = ptr_pos.filter(|p| on_grid && grid.contains(*p)) {
+            if st
+                .right_press
+                .is_some_and(|(t, o)| now - t < 0.35 && o.distance(p) < 8.0)
+            {
+                right_double = true;
+                st.right_press = None;
+                st.no_menu = true;
+                st.tool = match st.tool {
+                    Tool::Arrow => Tool::Range,
+                    Tool::Range => Tool::Arrow,
+                    t => t,
+                };
+            } else if gresp.is_pointer_button_down_on() {
+                st.right_press = Some((now, p));
+                st.no_menu = false;
+            } else {
+                st.right_press = None;
+            }
+        }
+    }
+    // Alt gives the pen for a moment
+    // Bend markers are for audio: here that tool is the pen
+    let tool = if modifiers.alt || st.tool == Tool::Bend {
         Tool::Arrow
     } else {
-        tool
+        st.tool
     };
-    let arrow = tool == Tool::Arrow;
-    if let Some(h) = gresp.hover_pos().filter(|_| arrow) {
+    let pen = tool == Tool::Arrow;
+    // Where the pen would put a note (Domino's placement frame)
+    let mut ghost = None;
+    if let Some(h) = gresp.hover_pos().filter(|_| pen && st.drag.is_none()) {
         match hit(notes, h) {
-            Some((_, true)) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
-            Some((_, false)) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
-            None => {}
+            Some((_, Grab::Body)) => ui.ctx().set_cursor_icon(CursorIcon::Move),
+            Some(_) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+            None => ghost = st.pen.place(beat_at(h.x), pitch_at(h.y), clip_start, grid_snap),
         }
     }
-    let press_origin = ui.input(|i| i.pointer.press_origin());
-    if gresp.drag_started() && arrow {
-        let origin = press_origin.unwrap_or_default();
-        if let Some((i, edge)) = hit(notes, origin) {
-            if !st.selected.contains(&i) {
-                if !modifiers.command {
-                    st.selected.clear();
-                }
-                st.selected.insert(i);
-            }
-            st.drag = Some(NoteDrag {
-                resize: edge,
-                grab_beat: beat_at(origin.x),
-                grab_pitch: pitch_at(origin.y),
-                orig: st.selected.iter().map(|&j| (j, notes[j])).collect(),
-            });
-        } else {
-            if !modifiers.command {
-                st.selected.clear();
-            }
-            st.rubber = Some(origin);
-        }
-    }
-    if let (Some(d), Some(p)) = (&st.drag, ptr_pos) {
-        if gresp.dragged() {
-            let db = beat_at(p.x) - d.grab_beat;
-            if d.resize {
-                for (j, o) in &d.orig {
-                    let end = clip_start + o.start + o.length + db;
-                    let end = if free {
-                        end
-                    } else {
-                        (end / grid_len).round() * grid_len
-                    };
-                    let min = if free {
-                        1.0 / 64.0
-                    } else {
-                        grid_len
-                    };
-                    if let Some(n) = notes.get_mut(*j) {
-                        n.length = (end - clip_start - o.start).max(min);
-                    }
-                }
-            } else {
-                let db = if free {
-                    db
-                } else {
-                    (db / grid_len).round() * grid_len
-                };
-                let dp = pitch_at(p.y) - d.grab_pitch;
-                for (j, o) in &d.orig {
-                    if let Some(n) = notes.get_mut(*j) {
-                        n.start = (o.start + db).max(0.0);
-                        n.pitch = (o.pitch as i32 + dp).clamp(0, 127) as u8;
-                    }
-                }
-            }
-        }
-    }
-    if gresp.drag_stopped() {
-        if let Some(d) = st.drag.take() {
-            if d.resize && d.orig.len() == 1 {
-                if let Some(n) = notes.get(d.orig[0].0) {
-                    st.last_len = n.length;
-                }
-            }
-        }
-        if let (Some(o), Some(p)) = (st.rubber.take(), ptr_pos) {
-            let mut band = Rect::from_two_pos(o, p);
-            if tool == Tool::Range {
-                band.min.y = f32::MIN;
-                band.max.y = f32::MAX;
-            }
-            for (i, n) in notes.iter().enumerate() {
-                if note_rect(n).intersects(band) {
-                    st.selected.insert(i);
-                }
-            }
-        }
-    }
-    if gresp.clicked() && arrow {
-        if let Some(p) = gresp.interact_pointer_pos() {
+    // Pen: a press holds a note (a new one on an empty place) until the release
+    if pen && primary_pressed && st.drag.is_none() && gresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos {
+            let mut drag = NoteDrag {
+                grab: Grab::Body,
+                grab_beat: beat_at(p.x),
+                grab_pitch: pitch_at(p.y),
+                orig: Vec::new(),
+                placed: false,
+                lead: 0,
+                origin: p,
+                moved: false,
+                toggle_off: false,
+            };
             match hit(notes, p) {
-                Some((i, _)) => {
-                    if modifiers.command {
-                        if !st.selected.remove(&i) {
-                            st.selected.insert(i);
+                Some((i, grab)) => {
+                    drag.toggle_off = modifiers.command && st.selected.contains(&i);
+                    if !st.selected.contains(&i) {
+                        if !modifiers.command {
+                            st.selected.clear();
                         }
-                    } else {
-                        st.selected.clear();
                         st.selected.insert(i);
                     }
+                    drag.grab = grab;
+                    drag.lead = i;
+                    drag.orig = st.selected.iter().map(|&j| (j, notes[j])).collect();
+                    st.drag = Some(drag);
                 }
                 None => {
-                    let at = beat_at(p.x);
-                    let start_abs = if free {
-                        at
-                    } else {
-                        (at / grid_len).floor() * grid_len
-                    };
-                    let rel = start_abs - clip_start;
-                    let pitch = pitch_at(p.y);
-                    if rel >= 0.0 && (0..=127).contains(&pitch) {
-                        let pitch = pitch as u8;
-                        let length = st.last_len.max(1.0 / 64.0);
-                        notes.push(MidiNote::new(pitch, rel, length, 100));
-                        st.selected.clear();
-                        st.selected.insert(notes.len() - 1);
-                        if let Some((t, old, _)) = st.note_preview.take() {
-                            engine.preview_note(t, old, false);
+                    let placed = st.pen.place(beat_at(p.x), pitch_at(p.y), clip_start, grid_snap);
+                    if let Some(n) = placed {
+                        notes.push(n);
+                        let i = notes.len() - 1;
+                        if !modifiers.command {
+                            st.selected.clear();
                         }
-                        engine.preview_note(track_id, pitch, true);
-                        st.note_preview =
-                            Some((track_id, pitch, Instant::now() + Duration::from_millis(220)));
+                        st.selected.insert(i);
+                        drag.placed = true;
+                        drag.lead = i;
+                        drag.orig = vec![(i, n)];
+                        st.drag = Some(drag);
                     }
                 }
             }
         }
     }
-    if gresp.double_clicked() && arrow {
+    // Keys and wheel notches while holding: length and velocity
+    let adjustments = std::mem::take(&mut st.drag_keys);
+    if let Some(d) = &mut st.drag {
+        for (steps, velocity) in adjustments {
+            for (_, o) in &mut d.orig {
+                pen::adjust(o, steps, velocity, grid_len);
+            }
+            if d.placed {
+                st.pen.pick(&d.orig[0].1);
+            }
+        }
+    }
+    if let (Some(d), Some(p), true) = (&mut st.drag, ptr_pos, primary_down) {
+        d.moved |= p.distance(d.origin) > 3.0;
+        let db = beat_at(p.x) - d.grab_beat;
+        let dp = pitch_at(p.y) - d.grab_pitch;
+        for (j, o) in &d.orig {
+            let new = if d.placed {
+                // A new note sits on the row and grid cell under the pointer
+                st.pen
+                    .place(beat_at(p.x), pitch_at(p.y), clip_start, grid_snap)
+                    .map(|n| MidiNote {
+                        length: o.length,
+                        velocity: o.velocity,
+                        ..n
+                    })
+            } else {
+                Some(pen::dragged(o, d.grab, db, dp, clip_start, grid_snap))
+            };
+            if let (Some(new), Some(n)) = (new, notes.get_mut(*j)) {
+                *n = new;
+            }
+        }
+    }
+    if !primary_down {
+        if let Some(d) = st.drag.take() {
+            if !d.moved && !d.placed {
+                if d.toggle_off {
+                    st.selected.remove(&d.lead);
+                } else if !modifiers.command {
+                    st.selected.clear();
+                    st.selected.insert(d.lead);
+                }
+            }
+            // The length last given by hand is the next note's
+            if !d.placed && d.grab != Grab::Body && d.orig.len() == 1 {
+                if let Some(n) = notes.get(d.lead) {
+                    st.pen.length = n.length;
+                }
+            }
+            st.wheel = Vec2::ZERO;
+        }
+    }
+    if pen && gresp.double_clicked() {
         if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
             notes.remove(i);
             st.selected.clear();
         }
     }
-    if gresp.secondary_clicked() {
+    // Pen, right button: the dropper on a note, the row's sound on an empty place
+    if pen && secondary_pressed && !right_double && st.drag.is_none() && gresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos {
+            match hit(notes, p) {
+                Some((i, _)) => st.pen.pick(&notes[i]),
+                None => st.right_preview = true,
+            }
+        }
+    }
+    if !secondary_down || st.drag.is_some() {
+        st.right_preview = false;
+    }
+    let lead = st.drag.as_ref().and_then(|d| notes.get(d.lead));
+    let right = ptr_pos
+        .filter(|_| st.right_preview)
+        .map(|p| pitch_at(p.y).clamp(0, 127) as u8);
+    let sounding = lead.map(|n| n.pitch).or(right).map(|p| (track_id, p));
+    st.hold(engine, sounding);
+    if tool == Tool::Range && gresp.secondary_clicked() {
         if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
             if !st.selected.contains(&i) {
                 st.selected.clear();
@@ -679,7 +908,18 @@ pub fn draw_piano_roll(
                 if !modifiers.shift {
                     st.selected.clear();
                 }
-                st.rubber = Some(press_origin.unwrap_or_default());
+                st.rubber = ui.input(|i| i.pointer.press_origin());
+            }
+            if gresp.drag_stopped() {
+                if let (Some(o), Some(p)) = (st.rubber.take(), ptr_pos) {
+                    let mut band = Rect::from_two_pos(o, p);
+                    (band.min.y, band.max.y) = (f32::MIN, f32::MAX);
+                    for (i, n) in notes.iter().enumerate() {
+                        if note_rect(n).intersects(band) {
+                            st.selected.insert(i);
+                        }
+                    }
+                }
             }
             if gresp.clicked() {
                 if let Some(p) = gresp.interact_pointer_pos() {
@@ -734,60 +974,17 @@ pub fn draw_piano_roll(
     let mut delete_selected = false;
     // Quantize strength (1.0 = fully onto the grid)
     let mut quantize: Option<f64> = None;
-    gresp.context_menu(|ui| {
-        let has_sel = !st.selected.is_empty();
-        for (text, cmd, enabled) in [
-            ("切り取り", EditCmd::Cut, has_sel),
-            ("コピー", EditCmd::Copy, has_sel),
-            ("貼り付け", EditCmd::Paste, !st.clipboard.is_empty()),
-            ("複製", EditCmd::Duplicate, has_sel),
-        ] {
-            let text = command::label(text, Cmd::Edit(cmd));
-            if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
-                st.pending.push(cmd);
+    // The menu belongs to the select tool (Domino); one left open by it is closed
+    let with_menu = tool == Tool::Range && !st.no_menu;
+    if with_menu || gresp.context_menu_opened() {
+        gresp.context_menu(|ui| {
+            if !with_menu {
                 ui.close_menu();
+                return;
             }
-        }
-        ui.separator();
-        if ui
-            .add_enabled(
-                has_sel,
-                egui::Button::new(command::label("削除", Cmd::Edit(EditCmd::Delete))),
-            )
-            .clicked()
-        {
-            delete_selected = true;
-            ui.close_menu();
-        }
-        if ui.button("クオンタイズ").clicked() {
-            quantize = Some(1.0);
-            ui.close_menu();
-        }
-        if ui
-            .button(command::label("クオンタイズ 50%", Cmd::Edit(EditCmd::QuantizeHalf)))
-            .clicked()
-        {
-            quantize = Some(0.5);
-            ui.close_menu();
-        }
-        for (text, cmd, enabled) in [
-            ("タイミングを戻す", EditCmd::RestoreTiming, true),
-            ("結合", EditCmd::Merge, st.selected.items().len() > 1),
-        ] {
-            let button = egui::Button::new(command::label(text, Cmd::Edit(cmd)));
-            if ui.add_enabled(enabled, button).clicked() {
-                st.pending.push(cmd);
-                ui.close_menu();
-            }
-        }
-        if ui
-            .button(command::label("すべて選択", Cmd::Edit(EditCmd::SelectAll)))
-            .clicked()
-        {
-            st.selected.set_all((0..notes.len()).collect());
-            ui.close_menu();
-        }
-    });
+            edit_menu(ui, st, notes.len(), &mut delete_selected, &mut quantize);
+        });
+    }
 
     // Edit commands (keys / menus, routed here by the app)
     for cmd in std::mem::take(&mut st.pending) {
@@ -883,7 +1080,13 @@ pub fn draw_piano_roll(
                 }
             }
             EditCmd::CancelDrag => {
-                if let Some(drag) = st.drag.take() {
+                if let Some(drag) = st.drag.take().filter(|d| d.placed) {
+                    // A note the pen was about to put down goes away
+                    if drag.lead < notes.len() {
+                        notes.remove(drag.lead);
+                    }
+                    st.selected.clear();
+                } else if let Some(drag) = st.drag.take() {
                     for (j, original) in drag.orig {
                         if let Some(n) = notes.get_mut(j) {
                             *n = original;
@@ -987,7 +1190,12 @@ pub fn draw_piano_roll(
 
     // ---------- Ruler (locate) ----------
     let rresp = ui.interact(ruler, Id::new("pr_ruler"), Sense::click_and_drag());
-    if rresp.is_pointer_button_down_on() {
+    // Only the left button, pressed on the ruler itself
+    if primary_pressed && rresp.hovered() {
+        st.on_ruler = true;
+    }
+    st.on_ruler &= primary_down;
+    if st.on_ruler {
         if let Some(p) = ptr_pos {
             let b = ((beat_at(p.x) / grid_len).round() * grid_len).max(0.0);
             if (b - playhead).abs() > 1e-6 {
@@ -1100,14 +1308,20 @@ pub fn draw_piano_roll(
             dashed_outline(&gp, r.expand(1.0));
         }
     }
+    if let Some(n) = ghost {
+        gp.rect_stroke(
+            note_rect(&n),
+            CornerRadius::same(1),
+            Stroke::new(1.0_f32, color.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+    }
     if let Some(beat) = split_mark {
         gp.vline(x_of(beat), grid.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
     }
     if let (Some(o), Some(p)) = (st.rubber, ptr_pos) {
         let mut band = Rect::from_two_pos(o, p);
-        if tool == Tool::Range {
-            (band.min.y, band.max.y) = (grid.top(), grid.bottom());
-        }
+        (band.min.y, band.max.y) = (grid.top(), grid.bottom());
         gp.rect_filled(
             band,
             CornerRadius::ZERO,

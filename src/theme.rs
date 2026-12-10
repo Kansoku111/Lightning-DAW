@@ -225,6 +225,8 @@ pub enum S1Icon {
     Knife,
     Eraser,
     Bend,
+    /// The piano roll's pen (Domino)
+    Pencil,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -419,6 +421,21 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 [Pos2::new(c.x + 2.5, c.y - 2.0), Pos2::new(c.x + 6.0, c.y - 5.5)],
                 Stroke::new(2.2_f32, col),
             );
+        }
+        S1Icon::Pencil => {
+            p.line_segment(
+                [Pos2::new(c.x - 2.5, c.y + 2.5), Pos2::new(c.x + 4.5, c.y - 4.5)],
+                Stroke::new(3.2_f32, col),
+            );
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 6.0, c.y + 6.0),
+                    Pos2::new(c.x - 4.6, c.y + 1.4),
+                    Pos2::new(c.x - 1.4, c.y + 4.6),
+                ],
+                col,
+                Stroke::NONE,
+            ));
         }
         S1Icon::Eraser => {
             p.add(Shape::convex_polygon(

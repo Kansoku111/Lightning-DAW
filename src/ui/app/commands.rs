@@ -10,7 +10,7 @@ use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
 use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::selection::step_target;
-use crate::ui::finder::FinderKind;
+use crate::ui::finder::{FinderKind, Place};
 use crate::ui::{format_bbt, BrowserTab, EditArea, EditCmd, LowerView, UiAction};
 
 impl LightningDawApp {
@@ -37,6 +37,11 @@ impl LightningDawApp {
                 }
             }
             if !press.down {
+                continue;
+            }
+            // Arrow keys while a note is held change it (Domino)
+            if !typing && !press.mods.alt && self.editor.drag_key(press.vk, press.mods.shift) {
+                ran = true;
                 continue;
             }
             let Some(cmd) = command::lookup(&press) else {
@@ -153,7 +158,14 @@ impl LightningDawApp {
                 }
             }
             Cmd::Autoscroll => self.arrange.follow = !self.arrange.follow,
-            Cmd::Tool(tool) => self.tool = tool,
+            // The tool of the side the mouse is on: the editor keeps its own
+            Cmd::Tool(tool) => {
+                if self.editor_shown() && self.place() == Place::Editor {
+                    self.editor.tool = tool;
+                } else {
+                    self.tool = tool;
+                }
+            }
             Cmd::CreateRanges => self.create_ranges(),
             Cmd::CreateRangesOnTracks => self.create_ranges_on_tracks(),
             Cmd::SplitRange => self.cut_out_ranges(),

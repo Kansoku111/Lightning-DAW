@@ -6,6 +6,7 @@ pub mod markers;
 pub mod melodyne;
 pub mod mixer;
 pub mod pattern;
+pub mod pen;
 pub mod plugin;
 pub mod prefs;
 pub mod quantize;
