@@ -325,7 +325,10 @@ impl LightningDawApp {
         if let Some(path) = std::env::args_os()
             .nth(1)
             .map(PathBuf::from)
-            .filter(|p| p.extension().map(|e| e == "ldaw").unwrap_or(false))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| song::SONG_FILES.iter().any(|k| e.eq_ignore_ascii_case(k)))
+            })
         {
             app.load_session(path, false);
         }
@@ -943,8 +946,8 @@ impl LightningDawApp {
         if self.song_switch_blocked() {
             return;
         }
-        match Session::load_from_file(path) {
-            Ok(loaded) => {
+        match self.read_song_file(path) {
+            Ok((loaded, converted)) => {
                 let keep_audio_cfg = self.session.audio_config.clone();
                 self.engine.transport_stop();
                 self.close_melodyne();
@@ -973,6 +976,15 @@ impl LightningDawApp {
                 self.mark_saved();
                 self.status_message =
                     format!("セッションを読み込みました: {}", self.session.display_name());
+                if let Some(shortfall) = converted {
+                    // Not saved anywhere yet: closing asks about it
+                    self.saved.clear();
+                    self.status_message = format!(
+                        "Studio One のソングを読み込みました: {}{}",
+                        self.session.display_name(),
+                        shortfall
+                    );
+                }
             }
             Err(e) => self.status_message = format!("読込エラー: {}", e),
         }
@@ -1897,7 +1909,7 @@ impl LightningDawApp {
                     let folder = songs_folder();
                     let _ = std::fs::create_dir_all(&folder);
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Lightning Session", &["ldaw"])
+                        .add_filter("Song", &song::SONG_FILES)
                         .set_directory(&folder)
                         .pick_file()
                     {

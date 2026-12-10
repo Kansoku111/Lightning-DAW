@@ -818,6 +818,68 @@ impl Vst2Instance {
 const STATE_CHUNK: &[u8] = b"LDV2C";
 const STATE_PARAMS: &[u8] = b"LDV2P";
 
+/// The plugin's own data in a VST2 preset file that keeps it as a chunk.
+pub fn fx_file_chunk(file: &[u8]) -> Option<&[u8]> {
+    let int = |at: usize| -> Option<usize> {
+        Some(u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    if file.get(0..4)? != b"CcnK" {
+        return None;
+    }
+    let size_at = match file.get(8..12)? {
+        // Bank chunk: header, program count, 128 reserved bytes, size, data
+        b"FBCh" => 156,
+        // Program chunk: header, count, name[28], size, data
+        b"FxCh" => 56,
+        _ => return None,
+    };
+    file.get(size_at + 4..size_at + 4 + int(size_at)?)
+}
+
+/// A VST2 preset file (`.fxb` bank or `.fxp` program, as other hosts save them)
+/// as the settings `load_state_hex` takes: the plugin's chunk, or the
+/// parameters of the current program.
+pub fn state_from_fx_file(file: &[u8]) -> Option<Vec<u8>> {
+    let int = |at: usize| -> Option<usize> {
+        Some(u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let params = |program: usize, from: usize| -> Option<Vec<u8>> {
+        // FxCk: magic, size, "FxCk", version, id, fx version, count, name[28], values
+        if file.get(from..from + 4)? != b"CcnK" || file.get(from + 8..from + 12)? != b"FxCk" {
+            return None;
+        }
+        let count = int(from + 24)?;
+        let values = file.get(from + 56..from + 56 + count.checked_mul(4)?)?;
+        let mut out = STATE_PARAMS.to_vec();
+        out.extend((program as i32).to_le_bytes());
+        for v in values.as_chunks::<4>().0 {
+            out.extend(f32::from_be_bytes(*v).to_le_bytes());
+        }
+        Some(out)
+    };
+    if file.get(0..4)? != b"CcnK" {
+        return None;
+    }
+    if let Some(chunk) = fx_file_chunk(file) {
+        return Some([STATE_CHUNK, chunk].concat());
+    }
+    match file.get(8..12)? {
+        b"FxCk" => params(0, 0),
+        // Bank of programs: version 2 names the current one; each is an FxCk
+        b"FxBk" => {
+            let count = int(24)?;
+            let current = if int(12)? >= 2 { int(28)? } else { 0 };
+            let current = if current < count { current } else { 0 };
+            let mut at: usize = 156;
+            for _ in 0..current {
+                at = at.checked_add(8 + int(at + 4)?)?;
+            }
+            params(current, at)
+        }
+        _ => None,
+    }
+}
+
 impl Drop for Vst2Instance {
     fn drop(&mut self) {
         self.close_editor();
@@ -936,6 +998,52 @@ fn pe_exports(path: &Path) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fx_header(kind: &[u8; 4], version: u32, count: u32) -> Vec<u8> {
+        let mut out = b"CcnK".to_vec();
+        out.extend(0u32.to_be_bytes());
+        out.extend(kind);
+        out.extend(version.to_be_bytes());
+        out.extend(b"Test");
+        out.extend(1u32.to_be_bytes());
+        out.extend(count.to_be_bytes());
+        out
+    }
+
+    fn fx_program(values: &[f32]) -> Vec<u8> {
+        let mut out = fx_header(b"FxCk", 1, values.len() as u32);
+        out.extend([0u8; 28]);
+        for v in values {
+            out.extend(v.to_be_bytes());
+        }
+        let size = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&size.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn reads_fx_files() {
+        let mut bank = fx_header(b"FBCh", 2, 1);
+        bank.extend([0u8; 128]);
+        bank.extend(3u32.to_be_bytes());
+        bank.extend(b"abc");
+        assert_eq!(state_from_fx_file(&bank).unwrap(), b"LDV2Cabc");
+
+        // A bank of programs: the current one (the second) is taken
+        let mut bank = fx_header(b"FxBk", 2, 2);
+        let mut reserved = [0u8; 128];
+        reserved[..4].copy_from_slice(&1u32.to_be_bytes());
+        bank.extend(reserved);
+        bank.extend(fx_program(&[0.25, 0.5]));
+        bank.extend(fx_program(&[1.0, 0.75]));
+        let mut want = b"LDV2P".to_vec();
+        want.extend(1i32.to_le_bytes());
+        want.extend(1.0f32.to_le_bytes());
+        want.extend(0.75f32.to_le_bytes());
+        assert_eq!(state_from_fx_file(&bank).unwrap(), want);
+        assert!(state_from_fx_file(&bank[..bank.len() - 2]).is_none());
+        assert!(state_from_fx_file(b"VST3").is_none());
+    }
 
     #[test]
     fn abi_sizes() {

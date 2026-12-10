@@ -5,6 +5,7 @@ use super::LightningDawApp;
 use crate::model::markers::parse_position;
 use crate::model::session::{AudioConfig, InsertId, Session, TrackId, TrackKind};
 use crate::model::song::{next_version, version_path, NewTracks};
+use crate::model::studio_one;
 use crate::ui::format_bbt;
 use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::song_windows::{
@@ -29,7 +30,21 @@ fn fingerprint(session: &Session) -> String {
     serde_json::to_string(&s).unwrap_or_default()
 }
 
+/// The file kinds Open and Import Song Data take.
+pub(super) const SONG_FILES: [&str; 2] = ["ldaw", "song"];
+
 impl LightningDawApp {
+    /// A Lightning song, or a Studio One song turned into one. For the latter
+    /// also what did not come along (it has no file of its own yet).
+    pub(super) fn read_song_file(&self, path: PathBuf) -> Result<(Session, Option<String>), String> {
+        if !studio_one::is_studio_one_song(&path) {
+            return Session::load_from_file(path).map(|s| (s, None));
+        }
+        let imported = studio_one::read_song(&path, &self.plugin_cache.plugins)?;
+        let note = imported.shortfall();
+        Ok((imported.session, Some(note)))
+    }
+
     /// The song now counts as unchanged.
     pub(super) fn mark_saved(&mut self) {
         self.capture_all_plugin_states();
@@ -108,7 +123,7 @@ impl LightningDawApp {
     /// Ctrl+Shift+I: picks a song; the window then asks what to bring in.
     pub(super) fn pick_song_to_import(&mut self) {
         let picked = rfd::FileDialog::new()
-            .add_filter("Lightning Session", &["ldaw"])
+            .add_filter("Song", &SONG_FILES)
             .set_directory(crate::model::songs_folder::songs_folder())
             .pick_file();
         if let Some(path) = picked {
@@ -117,8 +132,8 @@ impl LightningDawApp {
     }
 
     fn open_import(&mut self, path: PathBuf) {
-        match Session::load_from_file(path) {
-            Ok(mut song) => {
+        match self.read_song_file(path) {
+            Ok((mut song, _)) => {
                 // Tracks come with the events of the song, not of a pad left open
                 song.show_pad(None);
                 self.song_window = Some(SongWindow::Import(Box::new(SongImport::new(song))));

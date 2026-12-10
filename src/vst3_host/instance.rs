@@ -956,30 +956,77 @@ impl Vst3Instance {
         }
     }
 
+    /// The plugin's settings: its component state, and the controller's own
+    /// state when it keeps one (see `pack_state`).
     pub fn save_state_hex(&self) -> Option<String> {
         let comp = self.component.as_ref()?;
         let stream = ComWrapper::new(MemoryStream::new(Vec::new()));
         let stream_ptr = stream.as_com_ref::<IBStream>().unwrap().as_ptr();
-        let ok = unsafe { comp.getState(stream_ptr) == kResultOk };
-        ok.then(|| to_hex(&stream.to_bytes()))
+        if unsafe { comp.getState(stream_ptr) } != kResultOk {
+            return None;
+        }
+        let component = stream.to_bytes();
+        let controller = self.controller.as_ref().and_then(|ctrl| {
+            let stream = ComWrapper::new(MemoryStream::new(Vec::new()));
+            let ok = unsafe {
+                ctrl.getState(stream.as_com_ref::<IBStream>().unwrap().as_ptr()) == kResultOk
+            };
+            Some(stream.to_bytes()).filter(|b| ok && !b.is_empty())
+        });
+        Some(to_hex(&pack_state(&component, controller.as_deref())))
     }
 
     pub fn load_state_hex(&mut self, hex: &str) {
-        let Some(ref comp) = self.component else {
-            return;
-        };
         let Some(bytes) = from_hex(hex) else {
             return;
         };
-        let stream = ComWrapper::new(MemoryStream::new(bytes.clone()));
+        let (component, controller) = unpack_state(&bytes);
+        let Some(ref comp) = self.component else {
+            return;
+        };
+        let stream = |bytes: &[u8]| ComWrapper::new(MemoryStream::new(bytes.to_vec()));
         unsafe {
-            let _ = comp.setState(stream.as_com_ref::<IBStream>().unwrap().as_ptr());
+            let state = stream(component);
+            let _ = comp.setState(state.as_com_ref::<IBStream>().unwrap().as_ptr());
             if let Some(ref ctrl) = self.controller {
-                let ctrl_stream = ComWrapper::new(MemoryStream::new(bytes));
-                let _ =
-                    ctrl.setComponentState(ctrl_stream.as_com_ref::<IBStream>().unwrap().as_ptr());
+                let state = stream(component);
+                let _ = ctrl.setComponentState(state.as_com_ref::<IBStream>().unwrap().as_ptr());
+                if let Some(own) = controller {
+                    let own = stream(own);
+                    let _ = ctrl.setState(own.as_com_ref::<IBStream>().unwrap().as_ptr());
+                }
             }
         }
+    }
+}
+
+/// Marks a saved state that carries the controller's state too.
+const STATE_WITH_CONTROLLER: &[u8] = b"LDV3";
+
+/// The component state alone, or, when the controller keeps its own state (the
+/// editor's view and such), both: the marker, the component's length, the
+/// component, the controller.
+pub fn pack_state(component: &[u8], controller: Option<&[u8]>) -> Vec<u8> {
+    let Some(controller) = controller.filter(|c| !c.is_empty()) else {
+        return component.to_vec();
+    };
+    let mut out = STATE_WITH_CONTROLLER.to_vec();
+    out.extend((component.len() as u32).to_le_bytes());
+    out.extend_from_slice(component);
+    out.extend_from_slice(controller);
+    out
+}
+
+/// Inverse of `pack_state`; states saved before it are the component's alone.
+pub fn unpack_state(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let split = bytes.strip_prefix(STATE_WITH_CONTROLLER).and_then(|rest| {
+        let (len, rest) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        (len <= rest.len()).then(|| rest.split_at(len))
+    });
+    match split {
+        Some((component, controller)) => (component, Some(controller).filter(|c| !c.is_empty())),
+        None => (bytes, None),
     }
 }
 

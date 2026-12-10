@@ -16,4 +16,5 @@ pub mod scratch;
 pub mod session;
 pub mod song;
 pub mod songs_folder;
+pub mod studio_one;
 pub mod takes;
