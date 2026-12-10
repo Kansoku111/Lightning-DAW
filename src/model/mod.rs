@@ -20,4 +20,5 @@ pub mod song;
 pub mod songs_folder;
 pub mod studio_one;
 pub mod takes;
+pub mod track_view;
 pub mod track_notes;

@@ -2,7 +2,9 @@ use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
 use crate::model::note_edit::{duplicate, Area, Clipboard};
 use crate::model::pen::{self, Grab, PenDefaults};
-use crate::model::track_notes::{gather, scatter, NoteRef, PartSpan};
+use crate::model::track_notes::{editable, gather, scatter, NoteRef, PartSpan};
+use crate::model::track_view::{step_track, KeyMemory};
+use crate::model::session::TrackKind;
 use std::collections::HashMap;
 use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
@@ -24,6 +26,9 @@ use std::time::{Duration, Instant};
 const TOOLBAR_H: f32 = 26.0;
 const RULER_H: f32 = 18.0;
 const KEYS_W: f32 = 46.0;
+/// The track list left of the keys
+const LIST_W: f32 = 96.0;
+const LIST_ROW_H: f32 = 22.0;
 const VEL_H: f32 = 58.0;
 /// Note row height: the default and the limits of the vertical zoom
 const DEFAULT_ROW_H: f32 = 12.0;
@@ -58,6 +63,12 @@ pub struct EditorState {
     work: Option<Work>,
     /// Song range and pitch range of the selection, last frame
     span: Option<(f64, f64, u8, u8)>,
+    /// The keys each track was showing
+    keys: KeyMemory,
+    /// The track to show next (once no button is down)
+    switch_to: Option<TrackId>,
+    list_scroll: f32,
+    alt_wheel: f32,
     drag: Option<NoteDrag>,
     rubber: Option<Pos2>,
     /// Notes the eraser has touched, removed when the button is let go
@@ -142,6 +153,10 @@ impl Default for EditorState {
             refs: Selection::default(),
             work: None,
             span: None,
+            keys: KeyMemory::default(),
+            switch_to: None,
+            list_scroll: 0.0,
+            alt_wheel: 0.0,
             drag: None,
             rubber: None,
             erasing: Vec::new(),
@@ -336,6 +351,7 @@ impl EditorState {
 
     /// Opens `track` at its part `clip`.
     pub fn open(&mut self, track: TrackId, clip: &Clip) {
+        self.leave_track();
         self.track = Some(track);
         self.clip = Some(clip.id);
         self.selected.clear();
@@ -352,6 +368,47 @@ impl EditorState {
             _ => 60,
         };
         self.center_pitch = Some(center);
+    }
+
+    /// Remembers the keys the track shows.
+    fn leave_track(&mut self) {
+        if let Some(old) = self.track {
+            self.keys.leave(old, self.scroll_y, self.row_h, self.grid_height());
+        }
+    }
+
+    /// Shows another track of the song, with the keys it showed last time.
+    fn show_track(&mut self, session: &Session, to: TrackId) {
+        let Some(t) = session.find_track(to) else {
+            return;
+        };
+        self.leave_track();
+        self.track = Some(to);
+        let view = (self.scroll_beats, self.scroll_beats + self.view_beats());
+        let parts: Vec<&Clip> = t.clips.iter().filter(|c| editable(c)).collect();
+        self.clip = parts
+            .iter()
+            .find(|c| c.start < view.1 && c.end() > view.0)
+            .or(parts.first())
+            .map(|c| c.id);
+        self.selected.clear();
+        self.refs.clear();
+        self.area = None;
+        self.work = None;
+        match self.keys.enter(to, self.row_h, self.grid_height()) {
+            Some(y) => self.scroll_y = y,
+            None => {
+                let pitches: Vec<u32> = parts
+                    .iter()
+                    .flat_map(|c| match &c.content {
+                        ClipContent::Midi { notes } => notes.iter().map(|n| n.pitch as u32).collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                let mid = pitches.iter().sum::<u32>().checked_div(pitches.len() as u32);
+                self.center_pitch = Some(mid.unwrap_or(60) as u8);
+            }
+        }
     }
 
     /// Nothing open (another song).
@@ -635,22 +692,32 @@ pub fn draw_piano_roll(
     }
 
     let body_top = toolbar.bottom();
+    let side = full.left() + LIST_W;
+    let list = Rect::from_min_max(Pos2::new(full.left(), body_top), Pos2::new(side - 1.0, full.bottom()));
     let ruler = Rect::from_min_max(
-        Pos2::new(full.left() + KEYS_W, body_top),
+        Pos2::new(side + KEYS_W, body_top),
         Pos2::new(full.right(), body_top + RULER_H),
     );
     let vel = Rect::from_min_max(
-        Pos2::new(full.left() + KEYS_W, full.bottom() - VEL_H),
+        Pos2::new(side + KEYS_W, full.bottom() - VEL_H),
         full.right_bottom(),
     );
     let grid = Rect::from_min_max(
-        Pos2::new(full.left() + KEYS_W, ruler.bottom()),
+        Pos2::new(side + KEYS_W, ruler.bottom()),
         Pos2::new(full.right(), vel.top() - 1.0),
     );
     let keys = Rect::from_min_max(
-        Pos2::new(full.left(), grid.top()),
+        Pos2::new(side, grid.top()),
         Pos2::new(grid.left() - 1.0, grid.bottom()),
     );
+    // The instrument tracks, for moving between them (Domino's track select pane)
+    let order: Vec<TrackId> = session
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Instrument && !session.is_hidden(t.id))
+        .map(|t| t.id)
+        .collect();
+    track_list(ui, session, st, list, &order);
 
     // Wheel: vertical scroll, Shift = horizontal, Ctrl = zoom, Ctrl+Shift = key height
     if let Some(hover) = ui
@@ -660,7 +727,18 @@ pub fn draw_piano_roll(
         let (delta, zoom, height, raw) = ui.input(|i| {
             (i.smooth_scroll_delta, i.zoom_delta(), height_wheel(i), i.raw_scroll_delta)
         });
-        if st.drag.is_some() {
+        if modifiers.alt && st.drag.is_none() {
+            // Alt + wheel: the track before / after
+            st.alt_wheel += raw.y + raw.x;
+            const NOTCH: f32 = 40.0;
+            if st.alt_wheel.abs() >= NOTCH {
+                let step = if st.alt_wheel > 0.0 { -1 } else { 1 };
+                st.alt_wheel = 0.0;
+                if let Some(to) = step_track(&order, track_id, step) {
+                    st.switch_to = Some(to);
+                }
+            }
+        } else if st.drag.is_some() {
             // Holding a note: notches change its velocity, Shift its length
             st.wheel += raw;
             const NOTCH: f32 = 40.0;
@@ -1379,7 +1457,7 @@ pub fn draw_piano_roll(
     }
     // The corner left of the ruler selects everything (Domino)
     let corner = Rect::from_min_max(
-        Pos2::new(full.left(), body_top),
+        Pos2::new(side, body_top),
         Pos2::new(keys.right(), ruler.bottom()),
     );
     if ui.interact(corner, Id::new("pr_corner"), Sense::click()).clicked() {
@@ -1597,7 +1675,7 @@ pub fn draw_piano_roll(
     }
     painter.rect_filled(
         Rect::from_min_max(
-            Pos2::new(full.left(), vel.top()),
+            Pos2::new(side, vel.top()),
             Pos2::new(keys.right(), full.bottom()),
         ),
         CornerRadius::ZERO,
@@ -1618,7 +1696,7 @@ pub fn draw_piano_roll(
     paint_ruler_numbers(&rp, ruler, 0.0, scroll, ppb, view_beats);
     painter.rect_filled(
         Rect::from_min_max(
-            Pos2::new(full.left(), body_top),
+            Pos2::new(side, body_top),
             Pos2::new(keys.right(), ruler.bottom()),
         ),
         CornerRadius::ZERO,
@@ -1652,5 +1730,85 @@ pub fn draw_piano_roll(
         }
     } else {
         st.refs = st.selected.map(|i| work.refs.get(i).copied());
+    }
+    if st.work.is_none() {
+        if let Some(to) = st.switch_to.take().filter(|to| st.track != Some(*to)) {
+            st.show_track(session, to);
+            actions.push(UiAction::SelectTrack(to));
+        }
+    }
+}
+
+/// The track list: color and name, click to show that track; mute and solo.
+fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Rect, order: &[TrackId]) {
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    let rows = order.len() as f32 * LIST_ROW_H;
+    if ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| rect.contains(h)) {
+        st.list_scroll -= ui.input(|i| i.smooth_scroll_delta.y);
+    }
+    st.list_scroll = st.list_scroll.clamp(0.0, (rows - rect.height()).max(0.0));
+    for (k, &id) in order.iter().enumerate() {
+        let top = rect.top() + k as f32 * LIST_ROW_H - st.list_scroll;
+        let row = Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(rect.width(), LIST_ROW_H));
+        if !row.intersects(rect) {
+            continue;
+        }
+        let Some(t) = session.tracks.iter_mut().find(|t| t.id == id) else {
+            continue;
+        };
+        let current = st.track == Some(id);
+        let resp = ui.interact(row.intersect(rect), Id::new(("pr_list", id)), Sense::click());
+        if current {
+            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_STRIP_SELECTED);
+        } else if resp.hovered() {
+            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_SLOT);
+        }
+        let c = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+        p.rect_filled(
+            Rect::from_min_size(row.min + Vec2::new(3.0, 4.0), Vec2::new(3.0, LIST_ROW_H - 8.0)),
+            CornerRadius::ZERO,
+            c,
+        );
+        // M and S at the right end
+        let button = |n: f32| {
+            Rect::from_min_size(
+                Pos2::new(row.right() - 18.0 * n, row.top() + 4.0),
+                Vec2::new(15.0, LIST_ROW_H - 8.0),
+            )
+        };
+        let (m, s) = (button(2.0), button(1.0));
+        let name_room = Rect::from_min_max(row.min + Vec2::new(10.0, 0.0), Pos2::new(m.left() - 2.0, row.bottom()));
+        ui.painter_at(name_room.intersect(rect)).text(
+            Pos2::new(name_room.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            &t.name,
+            FontId::proportional(10.5),
+            if current { S1Colors::TEXT_PRIMARY } else { S1Colors::TEXT_SECONDARY },
+        );
+        for (r, on, label, col, key) in [
+            (m, t.mute, "M", S1Colors::MUTE_RED, "m"),
+            (s, t.solo, "S", S1Colors::SOLO_YELLOW, "s"),
+        ] {
+            let b = ui.interact(r.intersect(rect), Id::new(("pr_list", id, key)), Sense::click());
+            p.rect_filled(r, CornerRadius::same(2), if on { col } else { S1Colors::BG_BUTTON });
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(9.0),
+                if on { Color32::BLACK } else { S1Colors::TEXT_SECONDARY },
+            );
+            if b.clicked() {
+                if key == "m" {
+                    t.mute = !t.mute;
+                } else {
+                    t.solo = !t.solo;
+                }
+            }
+        }
+        if resp.clicked() && !current {
+            st.switch_to = Some(id);
+        }
     }
 }
