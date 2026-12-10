@@ -1536,6 +1536,11 @@ pub struct AudioEngine {
     meters: Arc<Mutex<HashMap<TrackId, MeterLevels>>>,
     cpu_load_bits: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
+    /// Set when the device drops a stream (e.g. its buffer size was changed)
+    stream_fault: Arc<AtomicBool>,
+    /// Counts output callbacks; a stalled count means the device went quiet
+    heartbeat: Arc<AtomicU64>,
+    last_beat: (u64, Instant),
     pub actual_sample_rate: u32,
     pub actual_buffer_size: u32,
     pub active_output_name: String,
@@ -1581,6 +1586,9 @@ impl AudioEngine {
             meters: Arc::new(Mutex::new(HashMap::new())),
             cpu_load_bits: Arc::new(AtomicU32::new(0)),
             running: Arc::new(AtomicBool::new(false)),
+            stream_fault: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::new(AtomicU64::new(0)),
+            last_beat: (0, Instant::now()),
             actual_sample_rate: initial_session.audio_config.sample_rate,
             actual_buffer_size: initial_session.audio_config.buffer_size,
             active_output_name: "Not started".to_string(),
@@ -1762,6 +1770,22 @@ impl AudioEngine {
         self.meters.lock().clone()
     }
 
+    /// The running stream has died or stopped calling back: it must be started again.
+    pub fn stream_lost(&mut self) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        if self.stream_fault.load(Ordering::Relaxed) {
+            return true;
+        }
+        let beat = self.heartbeat.load(Ordering::Relaxed);
+        if beat != self.last_beat.0 {
+            self.last_beat = (beat, Instant::now());
+            return false;
+        }
+        self.last_beat.1.elapsed() > Duration::from_secs(2)
+    }
+
     pub fn stop(&mut self) {
         self.output_stream = None;
         self.input_stream = None;
@@ -1900,6 +1924,13 @@ impl AudioEngine {
         };
 
         let (in_tx, in_rx) = bounded::<Vec<f32>>(8);
+        // A fresh flag per start, so a dying old stream cannot mark the new one
+        self.stream_fault = Arc::new(AtomicBool::new(false));
+        let fault = &Arc::clone(&self.stream_fault);
+        let on_error = |f: &Arc<AtomicBool>| {
+            let f = Arc::clone(f);
+            move |_: cpal::StreamError| f.store(true, Ordering::Relaxed)
+        };
 
         let mut active_in_name = "None".to_string();
         let mut active_in_rate = None;
@@ -1948,7 +1979,7 @@ impl AudioEngine {
                             }
                             let _ = tx_clone.try_send(stereo);
                         },
-                        |_| {},
+                        on_error(fault),
                         None,
                     ),
                     SampleFormat::I16 => in_dev.build_input_stream(
@@ -1968,7 +1999,7 @@ impl AudioEngine {
                             }
                             let _ = tx_clone.try_send(stereo);
                         },
-                        |_| {},
+                        on_error(fault),
                         None,
                     ),
                     _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
@@ -2005,12 +2036,14 @@ impl AudioEngine {
 
         let mut tmp_l = vec![0.0_f32; 2048];
         let mut tmp_r = vec![0.0_f32; 2048];
+        let beat = Arc::clone(&self.heartbeat);
 
         let stream = match default_out_cfg.sample_format() {
             SampleFormat::F32 => out_device
                 .build_output_stream(
                     &out_stream_cfg,
                     move |data: &mut [f32], _| {
+                        beat.fetch_add(1, Ordering::Relaxed);
                         let ch = out_channels.max(1);
                         let frames = data.len() / ch;
                         if tmp_l.len() < frames {
@@ -2028,7 +2061,7 @@ impl AudioEngine {
                             }
                         }
                     },
-                    |_| {},
+                    on_error(fault),
                     None,
                 )
                 .map_err(|e| format!("Failed to build f32 output stream: {}", e))?,
@@ -2036,6 +2069,7 @@ impl AudioEngine {
                 .build_output_stream(
                     &out_stream_cfg,
                     move |data: &mut [i16], _| {
+                        beat.fetch_add(1, Ordering::Relaxed);
                         let ch = out_channels.max(1);
                         let frames = data.len() / ch;
                         if tmp_l.len() < frames {
@@ -2053,7 +2087,7 @@ impl AudioEngine {
                             }
                         }
                     },
-                    |_| {},
+                    on_error(fault),
                     None,
                 )
                 .map_err(|e| format!("Failed to build i16 output stream: {}", e))?,
@@ -2070,6 +2104,7 @@ impl AudioEngine {
         self.active_output_name = out_name;
         self.active_input_name = active_in_name;
         self.input_sample_rate = active_in_rate;
+        self.last_beat = (self.heartbeat.load(Ordering::Relaxed), Instant::now());
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
