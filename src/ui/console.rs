@@ -8,7 +8,7 @@ use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
     s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
-    S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
+    S1Icon, CARD_GAP, CARD_R, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
     add_track_menu, group_menu, insert_rack, instrument_slot, plugin_pick_menu,
@@ -73,7 +73,7 @@ pub fn draw_console(
     let h = ui.available_height().max(360.0);
 
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
+        ui.spacing_mut().item_spacing = Vec2::new(CARD_GAP, 0.0);
 
         if *state.show_channel_list {
             draw_channel_list(ui, h, session, state.tracks, actions);
@@ -107,7 +107,7 @@ pub fn draw_console(
         let meters = state.meters;
         let holds = state.peak_holds;
 
-        let scroll_w = (ui.available_width() - MAIN_W - 1.0).max(120.0);
+        let scroll_w = (ui.available_width() - MAIN_W - CARD_GAP).max(120.0);
         ui.allocate_ui_with_layout(
             Vec2::new(scroll_w, h),
             Layout::top_down(Align::Min),
@@ -120,7 +120,7 @@ pub fn draw_console(
                         // take a scroll request: ask only after drawing them
                         let mut reveal = None;
                         ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
                             let hidden = session.hidden_tracks.clone();
                             for (idx, track) in session.tracks.iter_mut().enumerate() {
                                 if hidden.contains(&track.id) {
@@ -186,7 +186,7 @@ pub fn draw_console(
 fn side_panel(ui: &mut Ui, h: f32, w: f32, salt: &str) -> (Ui, Rect) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_PANEL);
+        .rect_filled(rect, CornerRadius::same(CARD_R), S1Colors::BG_PANEL);
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(salt)
@@ -379,7 +379,7 @@ fn draw_empty_area(
             Align2::CENTER_CENTER,
             "+",
             FontId::proportional(22.0),
-            S1Colors::ACCENT_BLUE,
+            S1Colors::ACCENT,
         );
     }
 }
@@ -425,7 +425,7 @@ fn draw_channel_strip(
 
     ui.painter().rect_filled(
         rect,
-        CornerRadius::ZERO,
+        CornerRadius::same(CARD_R),
         if selected {
             S1Colors::BG_STRIP_SELECTED
         } else {
@@ -585,7 +585,7 @@ fn draw_channel_strip(
                 track.arm = !track.arm;
                 actions.push(UiAction::SelectTrack(track_id));
             }
-            if s1_icon_button(ui, S1Icon::Monitor, track.monitor, S1Colors::MONITOR_BLUE, b)
+            if s1_icon_button(ui, S1Icon::Monitor, track.monitor, S1Colors::MONITOR, b)
                 .on_hover_text("Monitor (U)")
                 .clicked()
             {
@@ -630,7 +630,7 @@ fn draw_channel_strip(
         );
         if let Some(badge) = cx.badges.get(&track_id) {
             ui.label(RichText::new(&badge.text).size(9.0).color(if badge.active {
-                S1Colors::ACCENT_BLUE
+                S1Colors::ACCENT
             } else {
                 S1Colors::TEXT_MUTED
             }))
@@ -655,7 +655,7 @@ fn draw_channel_strip(
 
 fn rack_ui(ui: &mut Ui, rect: Rect, salt: (&'static str, TrackId), highlight: bool) -> Ui {
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(2), S1Colors::BG_DEEP);
+        .rect_filled(rect, CornerRadius::same(4), S1Colors::BG_DEEP);
     if highlight {
         s1_highlight(ui.painter(), rect);
     }
@@ -807,11 +807,11 @@ fn draw_nameplate(
         } else {
             color.gamma_multiply(0.78)
         };
-        p.rect_filled(rect, CornerRadius::same(2), fill);
+        p.rect_filled(rect, CornerRadius::same(4), fill);
         if selected {
             p.rect_stroke(
                 rect,
-                CornerRadius::same(2),
+                CornerRadius::same(4),
                 Stroke::new(1.0_f32, Color32::WHITE),
                 StrokeKind::Inside,
             );

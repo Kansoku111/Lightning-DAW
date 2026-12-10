@@ -12,6 +12,7 @@ use crate::model::ripple::Origin;
 use crate::model::takes::{pieces, same_material};
 use crate::theme::{
     flat_widgets, mix_color, s1_icon_button, s1_toggle_button, text_on, S1Colors, S1Icon,
+    CARD_GAP, CARD_R,
 };
 use crate::ui::automation_lane::{draw_choosers, draw_lanes, LaneState, LaneView};
 use crate::ui::command::{self, Cmd};
@@ -714,7 +715,7 @@ pub fn draw_arrange(
         st.selected_lyric = None;
     }
     let ruler = Rect::from_min_max(
-        Pos2::new(heads.right() + 1.0, full.top()),
+        Pos2::new(heads.right() + CARD_GAP, full.top()),
         Pos2::new(full.right(), full.top() + RULER_H),
     );
     let lanes = Rect::from_min_max(
@@ -1615,8 +1616,14 @@ pub fn draw_arrange(
     }
 
     // ---------- Paint ----------
+    // Two cards: the track list and the timeline
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP);
+    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_APP);
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(ruler.left(), full.top()), full.max),
+        CornerRadius::same(CARD_R),
+        S1Colors::BG_DEEP,
+    );
 
     // Lanes background + grid
     let lp = ui.painter_at(lanes);
@@ -1630,9 +1637,9 @@ pub fn draw_arrange(
             r.shrink2(Vec2::new(0.0, 0.5)),
             CornerRadius::ZERO,
             if selected {
-                Color32::from_rgb(40, 45, 52)
+                Color32::from_rgb(36, 33, 32)
             } else {
-                Color32::from_rgb(33, 36, 42)
+                Color32::from_rgb(27, 25, 25)
             },
         );
     }
@@ -1645,7 +1652,7 @@ pub fn draw_arrange(
         lp.rect_filled(
             lr,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(72, 160, 228, 5),
+            Color32::from_rgba_unmultiplied(246, 184, 46, 5),
         );
     }
 
@@ -1693,7 +1700,7 @@ pub fn draw_arrange(
             lp.rect_filled(
                 lane.shrink2(Vec2::new(0.0, 0.5)),
                 CornerRadius::ZERO,
-                Color32::from_rgb(25, 27, 32),
+                Color32::from_rgb(22, 21, 21),
             );
             for c in &layer.clips {
                 let r = clip_rect(c, top, layer_h, &x_of);
@@ -1709,7 +1716,7 @@ pub fn draw_arrange(
                     lp.rect_stroke(
                         clip_rect(c, top, layer_h, &x_of),
                         CornerRadius::same(2),
-                        Stroke::new(1.5_f32, S1Colors::ACCENT_BLUE),
+                        Stroke::new(1.5_f32, S1Colors::ACCENT),
                         StrokeKind::Inside,
                     );
                 }
@@ -1739,12 +1746,12 @@ pub fn draw_arrange(
         lp.rect_filled(
             band,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(72, 160, 228, 30),
+            Color32::from_rgba_unmultiplied(246, 184, 46, 30),
         );
         lp.rect_stroke(
             band,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+            Stroke::new(1.0_f32, S1Colors::ACCENT),
             StrokeKind::Inside,
         );
     }
@@ -1788,7 +1795,7 @@ pub fn draw_arrange(
                     continue;
                 };
                 let x = x_of(beat);
-                let ink = Color32::from_rgb(120, 200, 255);
+                let ink = Color32::from_rgb(255, 206, 110);
                 lp.vline(x, top..=bottom, Stroke::new(1.0_f32, ink));
                 if (time - m.source).abs() > 1e-4 {
                     let side = if time > m.source { 6.0 } else { -6.0 };
@@ -1875,7 +1882,7 @@ pub fn draw_arrange(
             painter.rect_stroke(
                 r.shrink(1.0),
                 CornerRadius::same(2),
-                Stroke::new(1.5_f32, S1Colors::ACCENT_BLUE),
+                Stroke::new(1.5_f32, S1Colors::ACCENT),
                 StrokeKind::Inside,
             );
         }
@@ -1884,19 +1891,19 @@ pub fn draw_arrange(
         painter.rect_stroke(
             lanes.shrink(1.0),
             CornerRadius::same(2),
-            Stroke::new(2.0_f32, S1Colors::ACCENT_BLUE),
+            Stroke::new(2.0_f32, S1Colors::ACCENT),
             StrokeKind::Inside,
         );
     }
 
     // Ruler
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    rp.rect_filled(ruler, top_corners(), S1Colors::BG_HEADER);
     let band = Rect::from_min_max(
         ruler.min,
         Pos2::new(ruler.right(), ruler.top() + LOOP_BAND_H),
     );
-    rp.rect_filled(band, CornerRadius::ZERO, S1Colors::BG_LCD);
+    rp.rect_filled(band, top_corners(), S1Colors::BG_LCD);
     let lr = Rect::from_x_y_ranges(
         x_of(session.loop_start)..=x_of(session.loop_end),
         band.y_range(),
@@ -1910,7 +1917,7 @@ pub fn draw_arrange(
             if punch {
                 S1Colors::ARM_RED
             } else {
-                S1Colors::ACCENT_BLUE
+                S1Colors::ACCENT
             },
         );
     } else {
@@ -1974,7 +1981,7 @@ pub fn draw_arrange(
 
     // Track headers
     let hp = ui.painter_at(heads);
-    hp.rect_filled(heads, CornerRadius::ZERO, S1Colors::BG_PANEL);
+    hp.rect_filled(heads, bottom_corners(), S1Colors::BG_PANEL);
     for (ri, &ti) in rows.iter().enumerate() {
         let y0 = row_top(ri);
         let r = Rect::from_min_size(Pos2::new(heads.left(), y0), Vec2::new(TRACK_HEAD_W, row_h));
@@ -2028,16 +2035,9 @@ pub fn draw_arrange(
         }
     }
     draw_choosers(ui, session, &mut st.lane, &lane_view, actions);
-    painter.line_segment(
-        [
-            Pos2::new(heads.right() + 0.5, full.top()),
-            Pos2::new(heads.right() + 0.5, full.bottom()),
-        ],
-        Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
-    );
 
     // Corner above the track list: add track
-    painter.rect_filled(corner, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    painter.rect_filled(corner, top_corners(), S1Colors::BG_HEADER);
     if lyric_h > 0.0 {
         painter.text(
             Pos2::new(corner.right() - 8.0, corner.bottom() - lyric_h / 2.0),
@@ -2090,20 +2090,20 @@ pub fn draw_arrange(
         );
     }
     cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+        if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("スナップ", Cmd::Snap))
             .clicked()
         {
             st.snap = !st.snap;
         }
-        if s1_icon_button(ui, S1Icon::Follow, st.follow, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+        if s1_icon_button(ui, S1Icon::Follow, st.follow, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("オートスクロール", Cmd::Autoscroll))
             .clicked()
         {
             st.follow = !st.follow;
         }
         let ripple = session.ripple_edit;
-        if s1_icon_button(ui, S1Icon::Ripple, ripple, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+        if s1_icon_button(ui, S1Icon::Ripple, ripple, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("リップル編集", Cmd::ToggleRipple))
             .clicked()
         {
@@ -2125,7 +2125,7 @@ pub fn draw_arrange(
                 (((p.x - sbar.left()) / tw) as f64 * total_beats - view_beats / 2.0).max(0.0);
         }
     }
-    painter.rect_filled(sbar, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    painter.rect_filled(sbar, bottom_corners(), S1Colors::BG_HEADER);
     painter.rect_filled(
         Rect::from_min_size(
             Pos2::new(thumb_x, sbar.top() + 2.0),
@@ -2347,7 +2347,7 @@ fn lyric_lane(
             }
         });
         let fill = if st.selected_lyric == Some(lyric.id) {
-            S1Colors::ACCENT_BLUE
+            S1Colors::ACCENT
         } else if singing == Some(lyric.id) {
             Color32::from_gray(110)
         } else {
@@ -2457,9 +2457,9 @@ fn paint_grid(p: &Painter, area: Rect, scroll: f64, ppb: f32, view_beats: f64) {
             if (b / BEATS_PER_BAR as i64) % bar_every != 0 {
                 continue;
             }
-            Color32::from_rgb(52, 57, 66)
+            Color32::from_rgb(52, 49, 47)
         } else if ppb >= 9.0 {
-            Color32::from_rgb(40, 44, 51)
+            Color32::from_rgb(38, 36, 35)
         } else {
             continue;
         };
@@ -2524,7 +2524,7 @@ fn paint_range(p: &Painter, area: Rect) {
     p.rect_filled(
         area,
         CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(200, 215, 235, 55),
+        Color32::from_rgba_unmultiplied(235, 222, 200, 55),
     );
     p.vline(area.left(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
     p.vline(area.right(), area.y_range(), Stroke::new(1.0_f32, Color32::WHITE));
@@ -2560,7 +2560,7 @@ fn paint_clip(
     beat_at: &impl Fn(f32) -> f64,
 ) {
     let base = if c.muted {
-        Color32::from_rgb(96, 100, 108)
+        Color32::from_rgb(104, 98, 94)
     } else {
         color
     };
@@ -2821,14 +2821,12 @@ fn draw_track_header(
     } else {
         S1Colors::BG_STRIP
     };
-    p.rect_filled(r.shrink2(Vec2::new(0.0, 0.5)), CornerRadius::ZERO, bg);
+    let card = r.shrink2(Vec2::new(4.0, 1.5));
+    p.rect_filled(card, CornerRadius::same(5), bg);
     let col = track_color(track.color);
     p.rect_filled(
-        Rect::from_min_size(
-            r.min + Vec2::new(0.0, 0.5),
-            Vec2::new(5.0, r.height() - 1.0),
-        ),
-        CornerRadius::ZERO,
+        Rect::from_min_size(card.min, Vec2::new(4.0, card.height())),
+        CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 },
         col,
     );
     p.text(
@@ -2901,7 +2899,7 @@ fn draw_track_header(
         if let Some(badge) = &group.badge {
             let at = Pos2::new(r.right() - name_end, r.top() + name_y);
             let color = if badge.active {
-                S1Colors::ACCENT_BLUE
+                S1Colors::ACCENT
             } else {
                 S1Colors::TEXT_MUTED
             };
@@ -2959,7 +2957,7 @@ fn draw_track_header(
         &mut bui,
         S1Icon::Monitor,
         track.monitor,
-        S1Colors::MONITOR_BLUE,
+        S1Colors::MONITOR,
         b,
     )
     .clicked()
@@ -2979,4 +2977,13 @@ fn draw_track_header(
             }
         }
     }
+}
+
+/// Rounded top of a card (the bottom meets what is under it)
+fn top_corners() -> CornerRadius {
+    CornerRadius { nw: CARD_R, ne: CARD_R, sw: 0, se: 0 }
+}
+
+fn bottom_corners() -> CornerRadius {
+    CornerRadius { nw: 0, ne: 0, sw: CARD_R, se: CARD_R }
 }

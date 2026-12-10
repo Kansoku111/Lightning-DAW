@@ -493,7 +493,7 @@ pub fn insert_rack(
             ins.enabled,
             !ins.deactivated,
             open_editor_ids.contains(&ins.id),
-            S1Colors::ACCENT_BLUE,
+            S1Colors::ACCENT,
         );
         let insert_id = ins.id;
         if slot.power_clicked {
@@ -555,13 +555,13 @@ pub fn insert_rack(
             g if g == rects.len() => rects[g - 1].bottom(),
             g => (rects[g - 1].bottom() + rects[g].top()) * 0.5,
         };
-        layer.hline(home.x_range(), y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT_BLUE));
+        layer.hline(home.x_range(), y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT));
     }
     layer.rect(
         ghost,
         2.0,
         S1Colors::BG_SLOT_HOVER,
-        egui::Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+        egui::Stroke::new(1.0_f32, S1Colors::ACCENT),
         egui::StrokeKind::Inside,
     );
     layer.text(

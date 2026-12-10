@@ -2,13 +2,15 @@
 //! pad.
 
 use crate::model::session::Session;
-use crate::theme::S1Colors;
+use crate::theme::{S1Colors, CARD_R};
 use crate::ui::UiAction;
-use egui::{Frame, Margin, Ui};
+use egui::{CornerRadius, Frame, Margin, Ui};
 
 pub fn draw_pad_tabs(ui: &mut Ui, session: &Session, actions: &mut Vec<UiAction>) {
     Frame::new()
         .fill(S1Colors::BG_HEADER)
+        .corner_radius(CornerRadius::same(CARD_R))
+        .outer_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 })
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

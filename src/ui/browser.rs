@@ -55,7 +55,7 @@ pub fn draw_browser(
                 (BrowserSort::Type, "Type"),
             ] {
                 let text = RichText::new(label).size(10.5).color(if state.sort == sort {
-                    S1Colors::ACCENT_BLUE
+                    S1Colors::ACCENT
                 } else {
                     S1Colors::TEXT_MUTED
                 });
@@ -263,7 +263,7 @@ fn plugin_row(
         let accent = if plugin.category == PluginCategory::Instrument {
             S1Colors::INSTRUMENT_VIOLET
         } else {
-            S1Colors::ACCENT_BLUE
+            S1Colors::ACCENT
         };
         p.rect_filled(
             Rect::from_center_size(Pos2::new(rect.left() + 9.0, rect.center().y), Vec2::splat(9.0)),
@@ -349,7 +349,7 @@ fn name_row(ui: &mut Ui, name: &str, note: &str) -> egui::Response {
         p.rect_filled(
             Rect::from_center_size(Pos2::new(rect.left() + 9.0, rect.center().y), Vec2::splat(7.0)),
             CornerRadius::same(4),
-            S1Colors::ACCENT_BLUE,
+            S1Colors::ACCENT,
         );
         let mut right = rect.right();
         if !note.is_empty() {

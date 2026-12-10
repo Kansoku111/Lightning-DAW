@@ -28,7 +28,7 @@ use crate::ui::qwerty::Qwerty;
 use crate::ui::record_panel::{draw_record_panel, free_space, ArmedTrack};
 use crate::ui::{EditArea, EditCmd, LowerView, Tool};
 use std::path::{Path, PathBuf};
-use crate::theme::{apply_studio_one_theme, S1Colors};
+use crate::theme::{apply_studio_one_theme, S1Colors, CARD_R};
 use crate::ui::browser::{draw_browser, BrowserCtx};
 use crate::ui::finder::{draw_finder, Finder};
 use crate::ui::settings_modal::draw_settings_modal;
@@ -2414,9 +2414,8 @@ impl eframe::App for LightningDawApp {
         egui::TopBottomPanel::top("s1_top_bar")
             .frame(
                 Frame::new()
-                    .fill(S1Colors::BG_HEADER)
-                    .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                    .inner_margin(Margin::symmetric(6, 3)),
+                    .fill(S1Colors::BG_APP)
+                    .inner_margin(Margin::symmetric(8, 4)),
             )
             .show(ctx, |ui| {
                 draw_top_bar(
@@ -2448,9 +2447,10 @@ impl eframe::App for LightningDawApp {
         egui::TopBottomPanel::bottom("s1_bottom_transport")
             .frame(
                 Frame::new()
-                    .fill(S1Colors::BG_HEADER)
-                    .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                    .inner_margin(Margin::symmetric(8, 4)),
+                    .fill(S1Colors::BG_PANEL)
+                    .corner_radius(CornerRadius::same(CARD_R))
+                    .outer_margin(Margin { left: 6, right: 6, top: 3, bottom: 6 })
+                    .inner_margin(Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
                 draw_bottom_transport(
@@ -2486,8 +2486,9 @@ impl eframe::App for LightningDawApp {
                 .frame(
                     Frame::new()
                         .fill(S1Colors::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
-                        .inner_margin(Margin::same(8)),
+                        .corner_radius(CornerRadius::same(CARD_R))
+                        .outer_margin(Margin { left: 3, right: 6, top: 3, bottom: 3 })
+                        .inner_margin(Margin::same(10)),
                 )
                 .show(ctx, |ui| {
                     draw_browser(
@@ -2522,27 +2523,29 @@ impl eframe::App for LightningDawApp {
         };
         let allow_drop = !self.show_settings;
         self.lower_rect = None;
-        let zone = |id: &'static str, height: f32, min: f32| {
+        // The console is cards of its own; the editor is one card
+        let zone = |id: &'static str, height: f32, min: f32, fill: Color32| {
             egui::TopBottomPanel::bottom(id)
                 .resizable(true)
                 .default_height(height)
                 .min_height(min)
                 .frame(
                     Frame::new()
-                        .fill(S1Colors::BG_DEEP)
-                        .stroke(Stroke::new(1.0_f32, S1Colors::BORDER_DARK))
+                        .fill(fill)
+                        .corner_radius(CornerRadius::same(CARD_R))
+                        .outer_margin(Margin { left: 6, right: 3, top: 3, bottom: 3 })
                         .inner_margin(Margin::same(0)),
                 )
         };
         match self.lower {
             Some(LowerView::Console) if !self.console_float.detached => {
-                let panel = zone("s1_console_zone", 392.0, 360.0).show(ctx, |ui| {
+                let panel = zone("s1_console_zone", 392.0, 360.0, S1Colors::BG_APP).show(ctx, |ui| {
                     self.draw_console_view(ui, &levels, allow_drop, &mut actions)
                 });
                 self.lower_rect = Some(panel.response.rect);
             }
             Some(LowerView::Editor) if !self.editor_float.detached => {
-                let panel = zone("s1_editor_zone", 340.0, 180.0)
+                let panel = zone("s1_editor_zone", 340.0, 180.0, S1Colors::BG_DEEP)
                     .show(ctx, |ui| self.draw_editor_view(ui, playhead, &mut actions));
                 self.lower_rect = Some(panel.response.rect);
             }
@@ -2555,7 +2558,8 @@ impl eframe::App for LightningDawApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(S1Colors::BG_DEEP)
+                    .fill(S1Colors::BG_APP)
+                    .outer_margin(Margin { left: 6, right: 3, top: 3, bottom: 3 })
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
@@ -2689,8 +2693,8 @@ impl eframe::App for LightningDawApp {
                 painter.rect(
                     rect,
                     CornerRadius::same(3),
-                    Color32::from_rgba_unmultiplied(40, 62, 86, 240),
-                    Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+                    Color32::from_rgba_unmultiplied(74, 54, 20, 240),
+                    Stroke::new(1.0_f32, S1Colors::ACCENT),
                     egui::StrokeKind::Inside,
                 );
                 painter.text(

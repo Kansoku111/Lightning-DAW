@@ -150,15 +150,15 @@ impl Qwerty {
                     let down = self.held.iter().any(|h| h.1 == pitch);
                     let black = is_black(up);
                     let fill = match (down, black) {
-                        (true, _) => S1Colors::ACCENT_BLUE,
-                        (false, true) => Color32::from_rgb(28, 30, 34),
-                        (false, false) => Color32::from_rgb(222, 224, 228),
+                        (true, _) => S1Colors::ACCENT,
+                        (false, true) => Color32::from_rgb(28, 26, 25),
+                        (false, false) => Color32::from_rgb(226, 221, 214),
                     };
                     painter.rect_filled(r.shrink(0.5), CornerRadius::same(2), fill);
                     painter.rect_stroke(
                         r.shrink(0.5),
                         CornerRadius::same(2),
-                        Stroke::new(1.0_f32, Color32::from_rgb(20, 22, 26)),
+                        Stroke::new(1.0_f32, Color32::from_rgb(18, 17, 16)),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -169,7 +169,7 @@ impl Qwerty {
                         if black || down {
                             Color32::WHITE
                         } else {
-                            Color32::from_rgb(70, 74, 82)
+                            Color32::from_rgb(72, 68, 64)
                         },
                     );
                 }

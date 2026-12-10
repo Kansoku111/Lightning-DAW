@@ -375,7 +375,7 @@ pub fn draw_piano_roll(
             &mut tb,
             label,
             (session.quantize.grid() - g).abs() < 1e-9,
-            S1Colors::ACCENT_BLUE,
+            S1Colors::ACCENT,
             Vec2::new(34.0, 18.0),
         )
         .clicked()
@@ -384,7 +384,7 @@ pub fn draw_piano_roll(
         }
     }
     tb.add_space(6.0);
-    if s1_icon_button(&mut tb, S1Icon::Magnet, st.snap, S1Colors::ACCENT_BLUE, Vec2::new(22.0, 18.0))
+    if s1_icon_button(&mut tb, S1Icon::Magnet, st.snap, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
         .on_hover_text(command::label("スナップ", Cmd::Snap))
         .clicked()
     {
@@ -1009,15 +1009,15 @@ pub fn draw_piano_roll(
             r,
             CornerRadius::ZERO,
             if is_black(pitch) {
-                Color32::from_rgb(30, 33, 38)
+                Color32::from_rgb(25, 23, 23)
             } else {
-                Color32::from_rgb(37, 41, 47)
+                Color32::from_rgb(32, 30, 29)
             },
         );
         if pitch % 12 == 0 {
             gp.line_segment(
                 [r.left_bottom(), r.right_bottom()],
-                Stroke::new(1.0_f32, Color32::from_rgb(58, 63, 72)),
+                Stroke::new(1.0_f32, Color32::from_rgb(58, 54, 51)),
             );
         }
     }
@@ -1033,11 +1033,11 @@ pub fn draw_piano_roll(
         let b = k as f64 * sub;
         let x = x_of(b);
         let col = if (b / BEATS_PER_BAR).fract().abs() < 1e-9 {
-            Color32::from_rgb(70, 76, 86)
+            Color32::from_rgb(70, 66, 62)
         } else if b.fract().abs() < 1e-9 {
-            Color32::from_rgb(52, 57, 65)
+            Color32::from_rgb(50, 47, 45)
         } else {
-            Color32::from_rgb(43, 47, 54)
+            Color32::from_rgb(40, 38, 36)
         };
         gp.line_segment(
             [Pos2::new(x, grid.top()), Pos2::new(x, grid.bottom())],
@@ -1111,19 +1111,19 @@ pub fn draw_piano_roll(
         gp.rect_filled(
             band,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(72, 160, 228, 30),
+            Color32::from_rgba_unmultiplied(246, 184, 46, 30),
         );
         gp.rect_stroke(
             band,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+            Stroke::new(1.0_f32, S1Colors::ACCENT),
             StrokeKind::Inside,
         );
     }
 
     // Keyboard
     let kp = ui.painter_at(keys);
-    kp.rect_filled(keys, CornerRadius::ZERO, Color32::from_rgb(210, 213, 218));
+    kp.rect_filled(keys, CornerRadius::ZERO, Color32::from_rgb(218, 213, 206));
     for pitch in first_pitch..=last_pitch {
         let y = y_of(pitch);
         let r = Rect::from_min_size(Pos2::new(keys.left(), y), Vec2::new(keys.width(), row_h));
@@ -1133,19 +1133,19 @@ pub fn draw_piano_roll(
                 Rect::from_min_size(r.min, Vec2::new(keys.width() * 0.62, row_h)),
                 CornerRadius::ZERO,
                 if down {
-                    S1Colors::ACCENT_BLUE
+                    S1Colors::ACCENT
                 } else {
-                    Color32::from_rgb(28, 30, 34)
+                    Color32::from_rgb(28, 26, 25)
                 },
             );
         } else {
             if down {
-                kp.rect_filled(r, CornerRadius::ZERO, S1Colors::ACCENT_BLUE);
+                kp.rect_filled(r, CornerRadius::ZERO, S1Colors::ACCENT);
             }
             if matches!(pitch % 12, 0 | 5) {
                 kp.line_segment(
                     [r.left_bottom(), r.right_bottom()],
-                    Stroke::new(1.0_f32, Color32::from_rgb(150, 154, 160)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(158, 151, 144)),
                 );
             }
         }
@@ -1155,7 +1155,7 @@ pub fn draw_piano_roll(
                 Align2::RIGHT_CENTER,
                 note_name(pitch),
                 FontId::proportional(8.5),
-                Color32::from_rgb(40, 42, 46),
+                Color32::from_rgb(42, 39, 37),
             );
         }
     }

@@ -260,7 +260,7 @@ pub fn draw_top_bar(
             (S1Icon::Monitor, Tool::Listen, "リッスンツール"),
         ] {
             let on = *tool == choice;
-            if s1_icon_button(ui, icon, on, S1Colors::ACCENT_BLUE, Vec2::new(24.0, 20.0))
+            if s1_icon_button(ui, icon, on, S1Colors::ACCENT, Vec2::new(24.0, 20.0))
                 .on_hover_text(command::label(name, Cmd::Tool(choice)))
                 .clicked()
             {
@@ -307,10 +307,12 @@ pub fn draw_bottom_transport(
         .data(|d| d.get_temp::<f32>(width_id))
         .unwrap_or(250.0);
     let center = Rect::from_center_size(bar.center(), Vec2::new(center_w, BAR_H));
-    ui.painter().rect_filled(
-        center.expand2(Vec2::new(8.0, 1.0)),
-        CornerRadius::same(3),
+    ui.painter().rect(
+        center.expand2(Vec2::new(10.0, 3.0)),
+        CornerRadius::same(5),
         S1Colors::BG_LCD,
+        Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE),
+        StrokeKind::Outside,
     );
 
     ui.allocate_ui_with_layout(bar.size(), Layout::left_to_right(Align::Center), |ui| {
@@ -337,7 +339,7 @@ pub fn draw_bottom_transport(
                 } else if cpu > 45.0 {
                     S1Colors::METER_YELLOW
                 } else {
-                    S1Colors::METER_BLUE
+                    S1Colors::METER_GREEN
                 },
             );
         }
@@ -405,7 +407,7 @@ pub fn draw_bottom_transport(
         let b = Vec2::new(24.0, 20.0);
 
         let running = engine.is_running();
-        if s1_icon_button(ui, S1Icon::Power, running, S1Colors::ACCENT_BLUE, b)
+        if s1_icon_button(ui, S1Icon::Power, running, S1Colors::ACCENT, b)
             .on_hover_text("Audio Engine")
             .clicked()
         {
@@ -415,13 +417,13 @@ pub fn draw_bottom_transport(
         // Transport
         ui.spacing_mut().item_spacing.x = 2.0;
         let playing = engine.transport_playing();
-        if s1_icon_button(ui, S1Icon::ToStart, false, S1Colors::ACCENT_BLUE, b)
+        if s1_icon_button(ui, S1Icon::ToStart, false, S1Colors::ACCENT, b)
             .on_hover_text(command::key_of(TO_START))
             .clicked()
         {
             actions.push(UiAction::Cmd(TO_START));
         }
-        if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT_BLUE, b).clicked() {
+        if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT, b).clicked() {
             actions.push(UiAction::Cmd(Cmd::Stop));
         }
         if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::PLAY_GREEN, b)
@@ -436,7 +438,7 @@ pub fn draw_bottom_transport(
         {
             actions.push(UiAction::ToggleRecord);
         }
-        if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT_BLUE, b)
+        if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT, b)
             .on_hover_text(command::key_of(Cmd::Loop))
             .clicked()
         {
@@ -484,7 +486,7 @@ pub fn draw_bottom_transport(
             ui,
             S1Icon::Metronome,
             session.metronome_enabled,
-            S1Colors::ACCENT_BLUE,
+            S1Colors::ACCENT,
             b,
         )
         .on_hover_text(command::label("Metronome", Cmd::Click))
