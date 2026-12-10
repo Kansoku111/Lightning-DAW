@@ -1,6 +1,6 @@
 use crate::audio::AudioDeviceLists;
 use crate::model::plugin::PluginCache;
-use crate::model::session::AudioConfig;
+use crate::model::session::{AudioConfig, AudioDriver};
 use crate::theme::S1Colors;
 use crate::ui::UiAction;
 use egui::{Context, RichText};
@@ -11,6 +11,7 @@ pub fn draw_settings_modal(
     ctx: &Context,
     open: &mut bool,
     audio_cfg: &mut AudioConfig,
+    on_asio: bool,
     devices: &AudioDeviceLists,
     midi_ports: &[String],
     plugin_cache: &mut PluginCache,
@@ -31,49 +32,73 @@ pub fn draw_settings_modal(
             ui.label(RichText::new("オーディオデバイス").strong().size(13.0));
             ui.separator();
 
-            // Output device
-            let out_label = audio_cfg
-                .output_device
-                .clone()
-                .unwrap_or_else(|| "System Default".to_string());
+            // Audio device: an ASIO driver, or Windows audio with its own devices
+            let asio = audio_cfg.driver.asio(&devices.asio_drivers).map(str::to_string);
             ui.horizontal(|ui| {
-                ui.label("出力デバイス:");
-                egui::ComboBox::from_id_salt("cfg_out_dev")
-                    .selected_text(out_label)
+                ui.label("オーディオデバイス:");
+                egui::ComboBox::from_id_salt("cfg_driver")
+                    .selected_text(asio.as_deref().unwrap_or("Windows Audio"))
                     .width(320.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut audio_cfg.output_device, None, "System Default");
-                        for dev in &devices.output_devices {
-                            ui.selectable_value(
-                                &mut audio_cfg.output_device,
-                                Some(dev.clone()),
-                                dev,
-                            );
+                        for name in &devices.asio_drivers {
+                            if ui.selectable_label(asio.as_ref() == Some(name), name).clicked() {
+                                audio_cfg.driver = AudioDriver::Asio(name.clone());
+                            }
+                        }
+                        if ui.selectable_label(asio.is_none(), "Windows Audio").clicked() {
+                            audio_cfg.driver = AudioDriver::Windows;
                         }
                     });
+                if asio.is_some() && ui.add_enabled(on_asio, egui::Button::new("コントロールパネル")).clicked() {
+                    actions.push(UiAction::AsioControlPanel);
+                }
             });
 
-            // Input device
-            let in_label = audio_cfg
-                .input_device
-                .clone()
-                .unwrap_or_else(|| "System Default".to_string());
-            ui.horizontal(|ui| {
-                ui.label("入力デバイス:");
-                egui::ComboBox::from_id_salt("cfg_in_dev")
-                    .selected_text(in_label)
-                    .width(320.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut audio_cfg.input_device, None, "System Default");
-                        for dev in &devices.input_devices {
-                            ui.selectable_value(
-                                &mut audio_cfg.input_device,
-                                Some(dev.clone()),
-                                dev,
-                            );
-                        }
-                    });
-            });
+            if asio.is_none() {
+                // Output device
+                let out_label = audio_cfg
+                    .output_device
+                    .clone()
+                    .unwrap_or_else(|| "System Default".to_string());
+                ui.horizontal(|ui| {
+                    ui.label("出力デバイス:");
+                    egui::ComboBox::from_id_salt("cfg_out_dev")
+                        .selected_text(out_label)
+                        .width(320.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut audio_cfg.output_device, None, "System Default");
+                            for dev in &devices.output_devices {
+                                ui.selectable_value(
+                                    &mut audio_cfg.output_device,
+                                    Some(dev.clone()),
+                                    dev,
+                                );
+                            }
+                        });
+                });
+
+                // Input device
+                let in_label = audio_cfg
+                    .input_device
+                    .clone()
+                    .unwrap_or_else(|| "System Default".to_string());
+                ui.horizontal(|ui| {
+                    ui.label("入力デバイス:");
+                    egui::ComboBox::from_id_salt("cfg_in_dev")
+                        .selected_text(in_label)
+                        .width(320.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut audio_cfg.input_device, None, "System Default");
+                            for dev in &devices.input_devices {
+                                ui.selectable_value(
+                                    &mut audio_cfg.input_device,
+                                    Some(dev.clone()),
+                                    dev,
+                                );
+                            }
+                        });
+                });
+            }
 
             // MIDI Input port
             ui.add_space(6.0);

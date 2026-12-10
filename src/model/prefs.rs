@@ -1,5 +1,6 @@
 //! Settings of the app itself (not of a song).
 
+use crate::model::session::AudioConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -10,6 +11,8 @@ pub struct Prefs {
     pub files_folder: Option<PathBuf>,
     /// Folders listed in the browser's Loops tab
     pub loop_folders: Vec<PathBuf>,
+    /// Audio device and MIDI port last applied
+    pub audio: Option<AudioConfig>,
 }
 
 impl Prefs {
@@ -30,6 +33,7 @@ impl Prefs {
             files_folder: directories::UserDirs::new()
                 .and_then(|u| u.audio_dir().map(PathBuf::from)),
             loop_folders: Vec::new(),
+            audio: None,
         })
     }
 

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub mod asio;
 pub mod bounce;
 pub mod engine;
 pub mod media;

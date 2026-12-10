@@ -141,8 +141,10 @@ pub struct LightningDawApp {
     audio_lost: Option<(String, Instant)>,
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
     pending_drops: Vec<Arc<Mutex<PluginInstance>>>,
-    /// Settings of the app (browser folders)
+    /// Settings of the app (browser folders, audio device)
     prefs: Prefs,
+    /// Why the audio device could not be opened, until dismissed
+    audio_alert: Option<String>,
     /// An audio file being dragged out of the browser
     dragging_file: Option<PathBuf>,
     finder: Option<Finder>,
@@ -208,7 +210,11 @@ impl LightningDawApp {
 
         let plugin_cache = PluginCache::load_from_disk();
 
-        let session = Session::new_song();
+        let prefs = Prefs::load();
+        let mut session = Session::new_song();
+        if let Some(audio) = &prefs.audio {
+            session.audio_config = audio.clone();
+        }
         let mut engine = AudioEngine::new(&session);
         let devices = AudioEngine::list_devices();
         let midi_ports = MidiManager::list_input_ports();
@@ -284,7 +290,8 @@ impl LightningDawApp {
             audio_lost: None,
             open_editors: HashMap::new(),
             pending_drops: Vec::new(),
-            prefs: Prefs::load(),
+            prefs,
+            audio_alert: None,
             dragging_file: None,
             finder: None,
             editor_float: Float::default(),
@@ -2069,6 +2076,10 @@ impl LightningDawApp {
                     self.audio_lost = None;
                     self.devices = AudioEngine::list_devices();
                     self.midi_ports = MidiManager::list_input_ports();
+                    if !self.ui_only {
+                        self.prefs.audio = Some(self.session.audio_config.clone());
+                        self.prefs.save();
+                    }
                     let midi_errors = self.midi.connect(
                         self.session.audio_config.midi_input_port.as_deref(),
                         &self.engine.midi_tx,
@@ -2093,6 +2104,7 @@ impl LightningDawApp {
                         }
                     }
                 }
+                UiAction::AsioControlPanel => self.engine.asio_control_panel(),
                 UiAction::SendTestMidiNote => {
                     if self.test_note_off_at.is_some() {
                         let _ = self.engine.midi_tx.try_send(MidiEvent::NoteOff {
@@ -2549,12 +2561,39 @@ impl eframe::App for LightningDawApp {
             ctx,
             &mut self.show_settings,
             &mut self.session.audio_config,
+            self.engine.on_asio(),
             &self.devices,
             &self.midi_ports,
             &mut self.plugin_cache,
             &mut self.new_scan_path_input,
             &mut actions,
         );
+
+        if let Some(e) = self.engine.asio_error.take() {
+            self.audio_alert = Some(e);
+        }
+        if let Some(msg) = &self.audio_alert {
+            let mut close = false;
+            egui::Modal::new(egui::Id::new("audio_alert")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(egui::RichText::new("オーディオデバイスに接続できません").strong());
+                ui.label(msg.as_str());
+                ui.label(format!("{} で再生しています", self.engine.active_output_name));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("再試行").clicked() {
+                        actions.push(UiAction::ApplyAudioMidiSettings);
+                        close = true;
+                    }
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.audio_alert = None;
+            }
+        }
 
         if let Some((kind, text)) = draw_prompt(ctx, &mut self.prompt) {
             self.answer_prompt(kind, &text);

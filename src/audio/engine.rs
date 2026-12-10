@@ -2,7 +2,7 @@ use crate::audio::media::{AudioData, AudioPool};
 use crate::model::automation::{fader_norm_to_db, value_at, AutoMode, ParamTarget, Point};
 use crate::model::render::event_level;
 use crate::model::session::{
-    db_to_linear, AudioConfig, AudioInputRoute, ClipContent, ClipId, InsertId, Session, TrackId,
+    db_to_linear, AudioConfig, AudioDriver, AudioInputRoute, ClipContent, ClipId, InsertId, Session, TrackId,
     TrackKind, TrackOutputRoute,
 };
 use crate::vst3_host::{MidiEvent, PluginInstance};
@@ -15,8 +15,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+fn asio_drivers() -> Vec<String> {
+    #[cfg(windows)]
+    return super::asio::driver_names();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AudioDeviceLists {
+    pub asio_drivers: Vec<String>,
     pub output_devices: Vec<String>,
     pub input_devices: Vec<String>,
 }
@@ -1514,6 +1522,10 @@ fn make_renderer(
 pub struct AudioEngine {
     /// Parameters whose envelopes wait because the user is holding them
     pub held_params: HeldParams,
+    #[cfg(windows)]
+    asio: Option<super::asio::AsioStream>,
+    /// Why the ASIO driver could not be opened, when Windows audio took over
+    pub asio_error: Option<String>,
     output_stream: Option<Stream>,
     input_stream: Option<Stream>,
     snapshot: Arc<Mutex<Arc<MixerSnapshot>>>,
@@ -1566,6 +1578,9 @@ impl AudioEngine {
             &AraPlayers::new(),
         );
         Self {
+            #[cfg(windows)]
+            asio: None,
+            asio_error: None,
             output_stream: None,
             input_stream: None,
             snapshot: Arc::new(Mutex::new(Arc::new(first))),
@@ -1611,6 +1626,7 @@ impl AudioEngine {
             .map(|iter| iter.filter_map(|d| d.name().ok()).collect())
             .unwrap_or_default();
         AudioDeviceLists {
+            asio_drivers: asio_drivers(),
             output_devices,
             input_devices,
         }
@@ -1787,6 +1803,10 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(windows)]
+        {
+            self.asio = None;
+        }
         self.output_stream = None;
         self.input_stream = None;
         self.input_sample_rate = None;
@@ -1896,24 +1916,104 @@ impl AudioEngine {
         self.open(cfg, false)
     }
 
-    /// Starts on the named output only, never on the system default instead.
+    /// Starts on the named output (an ASIO driver or a Windows device) only,
+    /// never on another one instead.
     pub fn start_on(&mut self, cfg: &AudioConfig, output: &str) -> Result<(), String> {
-        let cfg = AudioConfig {
-            output_device: Some(output.to_string()),
-            ..cfg.clone()
+        let cfg = if asio_drivers().iter().any(|n| n == output) {
+            AudioConfig {
+                driver: AudioDriver::Asio(output.to_string()),
+                ..cfg.clone()
+            }
+        } else {
+            AudioConfig {
+                driver: AudioDriver::Windows,
+                output_device: Some(output.to_string()),
+                ..cfg.clone()
+            }
         };
         self.open(&cfg, true)
     }
 
     pub fn has_output(name: &str) -> bool {
-        cpal::default_host()
-            .output_devices()
-            .map(|mut it| it.any(|d| d.name().ok().as_deref() == Some(name)))
-            .unwrap_or(false)
+        asio_drivers().iter().any(|n| n == name)
+            || cpal::default_host()
+                .output_devices()
+                .map(|mut it| it.any(|d| d.name().ok().as_deref() == Some(name)))
+                .unwrap_or(false)
+    }
+
+    /// Playing through an ASIO driver.
+    pub fn on_asio(&self) -> bool {
+        #[cfg(windows)]
+        return self.asio.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Opens the running ASIO driver's own settings.
+    pub fn asio_control_panel(&self) {
+        #[cfg(windows)]
+        if let Some(asio) = &self.asio {
+            asio.control_panel();
+        }
+    }
+
+    fn render_io(&self, in_rx: Receiver<Vec<f32>>) -> RenderIo {
+        RenderIo {
+            snapshot_ref: Arc::clone(&self.snapshot),
+            snap_ver_ref: Arc::clone(&self.snapshot_version),
+            plugins_ref: Arc::clone(&self.plugins),
+            plug_ver_ref: Arc::clone(&self.plugins_version),
+            meters_ref: Arc::clone(&self.meters),
+            cpu_ref: Arc::clone(&self.cpu_load_bits),
+            in_rx,
+            midi_rx: self.midi_rx.clone(),
+            preview_rx: self.preview_rx.clone(),
+            transport: Arc::clone(&self.transport),
+            retired_tx: self.retired_tx.clone(),
+            rec_tx: self.rec_tx.clone(),
+            retro_tx: self.retro_tx.clone(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_asio(&mut self, name: &str) -> Result<(), String> {
+        let (in_tx, in_rx) = bounded::<Vec<f32>>(8);
+        self.stream_fault = Arc::new(AtomicBool::new(false));
+        let io = self.render_io(in_rx);
+        let stream = super::asio::AsioStream::open(
+            name,
+            move |rate| Box::new(make_renderer(io, rate)),
+            in_tx,
+            Arc::clone(&self.heartbeat),
+            Arc::clone(&self.stream_fault),
+        )?;
+        self.actual_sample_rate = stream.sample_rate;
+        self.actual_buffer_size = stream.buffer_size;
+        self.active_output_name = stream.name.clone();
+        self.active_input_name = if stream.has_input {
+            stream.name.clone()
+        } else {
+            "None".to_string()
+        };
+        self.input_sample_rate = stream.has_input.then_some(stream.sample_rate);
+        self.asio = Some(stream);
+        self.last_beat = (self.heartbeat.load(Ordering::Relaxed), Instant::now());
+        self.running.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn open(&mut self, cfg: &AudioConfig, exact: bool) -> Result<(), String> {
         self.stop();
+
+        #[cfg(windows)]
+        if let Some(name) = cfg.driver.asio(&asio_drivers()).map(str::to_string) {
+            match self.open_asio(&name) {
+                Ok(()) => return Ok(()),
+                Err(e) if exact => return Err(e),
+                Err(e) => self.asio_error = Some(format!("{}: {}", name, e)),
+            }
+        }
 
         let host = cpal::default_host();
 
@@ -2035,24 +2135,7 @@ impl AudioEngine {
             }
         }
 
-        let mut render_block = make_renderer(
-            RenderIo {
-                snapshot_ref: Arc::clone(&self.snapshot),
-                snap_ver_ref: Arc::clone(&self.snapshot_version),
-                plugins_ref: Arc::clone(&self.plugins),
-                plug_ver_ref: Arc::clone(&self.plugins_version),
-                meters_ref: Arc::clone(&self.meters),
-                cpu_ref: Arc::clone(&self.cpu_load_bits),
-                in_rx,
-                midi_rx: self.midi_rx.clone(),
-                preview_rx: self.preview_rx.clone(),
-                transport: Arc::clone(&self.transport),
-                retired_tx: self.retired_tx.clone(),
-                rec_tx: self.rec_tx.clone(),
-                retro_tx: self.retro_tx.clone(),
-            },
-            sample_rate,
-        );
+        let mut render_block = make_renderer(self.render_io(in_rx), sample_rate);
 
         let mut tmp_l = vec![0.0_f32; 2048];
         let mut tmp_r = vec![0.0_f32; 2048];

@@ -346,8 +346,31 @@ impl Track {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Studio One's audio device choice: an ASIO driver, or Windows audio.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum AudioDriver {
+    /// The first installed ASIO driver, else Windows audio
+    #[default]
+    Auto,
+    Asio(String),
+    Windows,
+}
+
+impl AudioDriver {
+    /// The ASIO driver to open, out of `installed`.
+    pub fn asio<'a>(&'a self, installed: &'a [String]) -> Option<&'a str> {
+        match self {
+            Self::Auto => installed.first().map(String::as_str),
+            Self::Asio(name) => Some(name),
+            Self::Windows => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
+    #[serde(default)]
+    pub driver: AudioDriver,
     pub output_device: Option<String>,
     pub input_device: Option<String>,
     pub midi_input_port: Option<String>,
@@ -358,6 +381,7 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            driver: AudioDriver::Auto,
             output_device: None,
             input_device: None,
             midi_input_port: None,

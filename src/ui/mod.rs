@@ -244,6 +244,8 @@ pub enum UiAction {
     RescanPlugins,
     ToggleAudioEngine,
     ApplyAudioMidiSettings,
+    /// The ASIO driver's own settings window
+    AsioControlPanel,
     SendTestMidiNote,
     /// File dialog, then audio events on the selected audio track (or new tracks)
     ImportAudioDialog,
