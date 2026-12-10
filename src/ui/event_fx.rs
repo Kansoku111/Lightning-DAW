@@ -37,7 +37,7 @@ pub fn draw_event_fx(
                     ui.close_menu();
                 }
             });
-            insert_rack(ui, &event.fx, open_editor_ids, actions);
+            insert_rack(ui, &event.fx, open_editor_ids, None, actions);
         });
     if !shown {
         *open = None;

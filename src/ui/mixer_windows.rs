@@ -48,7 +48,7 @@ pub fn draw_channel_editor(
                     ui.close_menu();
                 }
             });
-            insert_rack(ui, &track.inserts, open_editor_ids, actions);
+            insert_rack(ui, &track.inserts, open_editor_ids, None, actions);
         });
     shown
 }

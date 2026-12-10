@@ -236,7 +236,7 @@ pub fn draw_inspector(
                         ui.close_menu();
                     }
                 });
-                insert_rack(ui, &track.inserts, open_editor_ids, actions);
+                insert_rack(ui, &track.inserts, open_editor_ids, None, actions);
             });
 
             // Sends

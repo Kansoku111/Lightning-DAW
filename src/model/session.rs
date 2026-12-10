@@ -610,6 +610,7 @@ impl Session {
     }
 
     /// Moves an effect up or down within its rack.
+    /// Moves an insert `delta` places within its rack.
     pub fn move_insert(&mut self, id: InsertId, delta: isize) {
         for t in self.tracks.iter_mut().chain(std::iter::once(&mut self.master)) {
             let events = t.clips.iter_mut().map(|c| &mut c.fx);
@@ -618,7 +619,8 @@ impl Session {
                     continue;
                 };
                 if let Some(to) = at.checked_add_signed(delta).filter(|to| *to < rack.len()) {
-                    rack.swap(at, to);
+                    let slot = rack.remove(at);
+                    rack.insert(to, slot);
                 }
                 return;
             }
@@ -1103,6 +1105,21 @@ mod tests {
             state_hex: None,
             deactivated: false,
         }
+    }
+
+    #[test]
+    fn inserts_move_past_several_slots() {
+        let mut session = Session::new_song();
+        let mut track = session.create_track("Audio", TrackKind::Audio);
+        track.inserts = (1..=4).map(|id| slot(id, PluginCategory::Effect)).collect();
+        session.tracks.push(track);
+        let order = |s: &Session| s.tracks[0].inserts.iter().map(|i| i.id).collect::<Vec<_>>();
+        session.move_insert(1, 3);
+        assert_eq!(order(&session), [2, 3, 4, 1]);
+        session.move_insert(4, -2);
+        assert_eq!(order(&session), [4, 2, 3, 1]);
+        session.move_insert(3, 5);
+        assert_eq!(order(&session), [4, 2, 3, 1]);
     }
 
     #[test]

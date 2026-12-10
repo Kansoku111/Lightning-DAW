@@ -490,8 +490,11 @@ pub fn insert_rack(
     ui: &mut Ui,
     inserts: &[InsertSlot],
     open_editor_ids: &HashSet<InsertId>,
+    select: Option<TrackId>,
     actions: &mut Vec<UiAction>,
 ) {
+    let mut rects = Vec::with_capacity(inserts.len());
+    let mut dragged = None;
     for (index, ins) in inserts.iter().enumerate() {
         let slot = crate::theme::s1_insert_slot(
             ui,
@@ -510,11 +513,48 @@ pub fn insert_rack(
                 UiAction::ToggleInsertBypass { insert_id }
             });
         }
-        if slot.body.clicked() {
+        let body = slot.body.on_hover_text(&ins.plugin.name);
+        if body.clicked() {
+            if let Some(track_id) = select {
+                actions.push(UiAction::SelectTrack(track_id));
+            }
             actions.push(UiAction::OpenPluginEditor { insert_id });
         }
-        insert_context_menu(&slot.body, ins, index, inserts.len(), actions);
+        if body.dragged() || body.drag_stopped() {
+            dragged = Some((index, insert_id, body.drag_stopped()));
+        }
+        rects.push(body.rect);
+        insert_context_menu(&body, ins, index, inserts.len(), actions);
     }
+    let Some((from, insert_id, dropped)) = dragged else {
+        return;
+    };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // The gap the pointer is in, and where the slot lands once taken out
+    let gap = rects.iter().filter(|r| r.center().y < pointer.y).count();
+    let to = if gap > from { gap - 1 } else { gap };
+    if to == from {
+        return;
+    }
+    if dropped {
+        actions.push(UiAction::MoveInsert {
+            insert_id,
+            delta: to as isize - from as isize,
+        });
+        return;
+    }
+    let y = match gap {
+        0 => rects[0].top(),
+        g if g == rects.len() => rects[g - 1].bottom(),
+        g => (rects[g - 1].bottom() + rects[g].top()) * 0.5,
+    };
+    let x = rects[from].x_range();
+    ui.ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("insert_drop")))
+        .hline(x, y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT_BLUE));
 }
 
 /// Instrument slot of an instrument track: the instrument (click for its editor),

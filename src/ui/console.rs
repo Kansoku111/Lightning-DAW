@@ -7,12 +7,12 @@ use crate::model::session::{
 use crate::ui::command::{self, Cmd};
 use crate::ui::selection::Selection;
 use crate::theme::{
-    pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_insert_slot, s1_pan_bar,
+    pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
     s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, text_on, S1Colors,
     S1Icon, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
-    add_track_menu, group_menu, insert_context_menu, instrument_slot, plugin_pick_menu,
+    add_track_menu, group_menu, insert_rack, instrument_slot, plugin_pick_menu,
     rack_header, track_color_swatches, PickKind, UiAction,
 };
 use egui::{
@@ -553,32 +553,7 @@ fn draw_channel_strip(
             .id_salt(("ins_scroll", track_id))
             .auto_shrink([false, false])
             .show(&mut rack, |ui| {
-                let len = track.inserts.len();
-                for (idx, ins) in track.inserts.iter().enumerate() {
-                    let accent = S1Colors::ACCENT_BLUE;
-                    let slot = s1_insert_slot(
-                        ui,
-                        &ins.plugin.name,
-                        ins.enabled,
-                        !ins.deactivated,
-                        cx.open_editor_ids.contains(&ins.id),
-                        accent,
-                    );
-                    if slot.power_clicked {
-                        // A deactivated plugin comes back with the power button
-                        actions.push(if ins.deactivated {
-                            UiAction::ToggleInsertActive { insert_id: ins.id }
-                        } else {
-                            UiAction::ToggleInsertBypass { insert_id: ins.id }
-                        });
-                    }
-                    let body = slot.body.on_hover_text(&ins.plugin.name);
-                    if body.clicked() {
-                        actions.push(UiAction::SelectTrack(track_id));
-                        actions.push(UiAction::OpenPluginEditor { insert_id: ins.id });
-                    }
-                    insert_context_menu(&body, ins, idx, len, actions);
-                }
+                insert_rack(ui, &track.inserts, cx.open_editor_ids, Some(track_id), actions);
             });
 
         if has_sends {

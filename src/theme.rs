@@ -550,7 +550,8 @@ pub struct InsertSlotResponse {
     pub body: Response,
 }
 
-/// Insert rack slot: [power dot][plugin name]. Click the name to open the editor.
+/// Insert rack slot: [power dot][plugin name]. Click the name to open the editor,
+/// drag it to reorder.
 /// A deactivated plugin (`active` false) is drawn dimmer than a bypassed one.
 pub fn s1_insert_slot(
     ui: &mut Ui,
@@ -566,7 +567,7 @@ pub fn s1_insert_slot(
         let (pr, presp) = ui.allocate_exact_size(Vec2::new(SLOT_POWER_W, SLOT_H), Sense::click());
         let (br, bresp) = ui.allocate_exact_size(
             Vec2::new((w - SLOT_POWER_W).max(10.0), SLOT_H),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
         let rect = pr.union(br);
         if ui.is_rect_visible(rect) {
