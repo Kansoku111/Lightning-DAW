@@ -9,6 +9,7 @@ pub mod note_edit;
 pub mod note_ops;
 pub mod event_list;
 pub mod controls;
+pub mod step_input;
 pub mod pattern;
 pub mod pen;
 pub mod plugin;

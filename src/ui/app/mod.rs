@@ -1712,7 +1712,8 @@ impl LightningDawApp {
         self.engine.sync_session(&self.session);
     }
 
-    fn send_midi(&self, events: Vec<MidiEvent>) {
+    fn send_midi(&mut self, events: Vec<MidiEvent>) {
+        self.editor.step_played(&events);
         for ev in events {
             let _ = self.engine.midi_tx.try_send(ev);
         }
@@ -2387,6 +2388,9 @@ impl eframe::App for LightningDawApp {
             self.editor.focused = false;
         }
         let typing = ctx.wants_keyboard_input() || self.detached_typing;
+        // Keys of the MIDI keyboard also go to the step input
+        let played = self.midi.notes();
+        self.editor.step_played(&played);
         let ran_key = self.handle_keys(typing, &mut actions);
         self.take_tab_clicks(&mut actions);
         if std::mem::take(&mut self.fullscreen_requested) {

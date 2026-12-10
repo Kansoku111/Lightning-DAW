@@ -20,6 +20,7 @@ pub struct MidiManager {
     last_scan: Instant,
     controls: Controls,
     control_rx: Receiver<(u8, u8, f32)>,
+    note_rx: Receiver<MidiEvent>,
 }
 
 /// Where control changes go besides the instruments.
@@ -29,11 +30,16 @@ struct Controls {
     seen: Sender<(u8, u8, f32)>,
     /// Controls assigned to a parameter: instruments do not get them
     linked: Arc<Mutex<HashSet<(u8, u8)>>>,
+    /// Keys played, for the piano roll's step input
+    notes: Sender<MidiEvent>,
 }
 
 impl Controls {
     /// Takes note of the event; false when it is only for the parameter.
     fn pass(&self, event: &MidiEvent) -> bool {
+        if matches!(event, MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. }) {
+            let _ = self.notes.try_send(*event);
+        }
         let MidiEvent::ControlChange { channel, cc, value } = *event else {
             return true;
         };
@@ -45,12 +51,15 @@ impl Controls {
 impl MidiManager {
     pub fn new() -> Self {
         let (seen, control_rx) = bounded(256);
+        let (notes, note_rx) = bounded(256);
         Self {
             controls: Controls {
                 seen,
                 linked: Arc::default(),
+                notes,
             },
             control_rx,
+            note_rx,
             wanted: None,
             connections: Vec::new(),
             failed: Vec::new(),
@@ -62,6 +71,11 @@ impl MidiManager {
     /// Control changes since the last call: (channel, number, value).
     pub fn controls(&self) -> Vec<(u8, u8, f32)> {
         self.control_rx.try_iter().collect()
+    }
+
+    /// Keys played since the last call.
+    pub fn notes(&self) -> Vec<MidiEvent> {
+        self.note_rx.try_iter().collect()
     }
 
     /// The controls that move a parameter instead of reaching the instruments.

@@ -4,6 +4,8 @@ use crate::model::note_edit::{duplicate, take_over, Area, Clipboard};
 use crate::model::note_ops::{self, Change};
 use crate::model::event_list::{bbt_text, eval, parse_pitch, parse_position};
 use crate::model::controls::{Control, Lane, Shape};
+use crate::model::step_input::{Step, StepInput};
+use crate::vst3_host::MidiEvent;
 use crate::ui::control_lane::{self, control_lane, paint_shape, CtlState, LaneInput, LaneView};
 use crate::model::pen::{self, Grab, PenDefaults};
 use crate::model::track_notes::{editable, gather, scatter, NoteRef, PartSpan};
@@ -105,6 +107,10 @@ pub struct EditorState {
     pub ops: Vec<NoteOp>,
     /// The values a batch edit asks for
     op_window: Option<OpWindow>,
+    /// Step input: on while Some
+    pub step: Option<StepInput>,
+    /// Keys played and Next / Back, for the step input
+    step_events: Vec<Step>,
     /// The lanes under the notes (one or two)
     pub lanes: Vec<LaneView>,
     /// How the pen draws in the lanes
@@ -235,6 +241,8 @@ impl Default for EditorState {
             vel_drag: None,
             ops: Vec::new(),
             op_window: None,
+            step: None,
+            step_events: Vec::new(),
             lanes: vec![LaneView::Velocity],
             shape: Shape::Free,
             ctl: CtlState::default(),
@@ -330,6 +338,34 @@ impl EditorState {
 
     /// Arrow keys while a note is held (Domino): left / right its length, up / down
     /// its velocity (Shift: by 10). False when no note is held.
+    /// Keys played (MIDI or the QWERTY keyboard) go to the step input when it is on.
+    pub fn step_played(&mut self, events: &[MidiEvent]) {
+        if self.step.is_none() {
+            return;
+        }
+        for ev in events {
+            match *ev {
+                MidiEvent::NoteOn { note, velocity, .. } => self.step_events.push(Step::Down {
+                    pitch: note,
+                    velocity: (velocity * 127.0).round().clamp(1.0, 127.0) as u8,
+                }),
+                MidiEvent::NoteOff { note, .. } => self.step_events.push(Step::Up(note)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Step input: → is Next (a rest, or a tie while keys are held), ← is Back.
+    pub fn step_key(&mut self, vk: u16) -> bool {
+        const LEFT: u16 = 0x25;
+        const RIGHT: u16 = 0x27;
+        if self.step.is_none() || !matches!(vk, LEFT | RIGHT) {
+            return false;
+        }
+        self.step_events.push(if vk == RIGHT { Step::Next } else { Step::Back });
+        true
+    }
+
     pub fn drag_key(&mut self, vk: u16, shift: bool) -> bool {
         if self.drag.is_none() {
             return false;
@@ -679,6 +715,25 @@ fn run_op(
     }
 }
 
+/// Back / Next of the step input: a triangle pointing that way.
+fn step_button(ui: &mut Ui, forward: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+    let bg = if resp.hovered() { S1Colors::BG_SLOT } else { S1Colors::BG_BUTTON };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    let c = rect.center();
+    let d = if forward { 1.0 } else { -1.0 };
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x + 4.0 * d, c.y),
+            Pos2::new(c.x - 3.0 * d, c.y - 4.5),
+            Pos2::new(c.x - 3.0 * d, c.y + 4.5),
+        ],
+        S1Colors::TEXT_PRIMARY,
+        Stroke::NONE,
+    ));
+    resp
+}
+
 /// Picks what lane `k` shows; a second lane can be opened or closed.
 fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, k: usize) {
     let pick = |ui: &mut Ui, lanes: &mut Vec<LaneView>, view: LaneView, text: String| {
@@ -861,6 +916,27 @@ pub fn draw_piano_roll(
         },
     );
     shape_resp.on_hover_text("描く形");
+    // Step input, and its Back / Next while it is on
+    if s1_icon_button(&mut lt, S1Icon::Keyboard, st.step.is_some(), S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+        .on_hover_text("ステップ入力")
+        .clicked()
+    {
+        st.step = match st.step {
+            Some(_) => None,
+            None => {
+                let g = session.quantize.grid();
+                Some(StepInput::new((playhead / g).floor() * g))
+            }
+        };
+        st.step_events.clear();
+    }
+    if st.step.is_some() {
+        for forward in [false, true] {
+            if step_button(&mut lt, forward).clicked() {
+                st.step_events.push(if forward { Step::Next } else { Step::Back });
+            }
+        }
+    }
     lt.add_space(8.0);
     let (swatch, _) = lt.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
     lt.painter().rect_filled(swatch, CornerRadius::same(2), color);
@@ -1713,6 +1789,23 @@ pub fn draw_piano_roll(
         }
     }
 
+    // Step input: keys played put notes down at its position
+    if let Some(step) = &mut st.step {
+        let events = std::mem::take(&mut st.step_events);
+        let moved = !events.is_empty();
+        for ev in events {
+            if let Some(i) = step.feed(notes, ev, st.pen.length) {
+                st.selected.only(i);
+            }
+        }
+        if moved {
+            let view = (grid.width() / ppb) as f64;
+            if step.at < st.scroll_beats || step.at > st.scroll_beats + view * 0.9 {
+                st.scroll_beats = (step.at - view * 0.25).max(0.0);
+            }
+        }
+    }
+
     // Batch edits: those with values ask for them first
     for op in std::mem::take(&mut st.ops) {
         if st.selected.is_empty() && !NoteOp::FILTERS.contains(&op) {
@@ -2143,6 +2236,17 @@ pub fn draw_piano_roll(
         CornerRadius::ZERO,
         S1Colors::BG_HEADER,
     );
+
+    // Where step input puts the next note
+    if let Some(step) = &st.step {
+        let x = x_of(step.at);
+        if x >= grid.left() && x <= grid.right() {
+            painter.line_segment(
+                [Pos2::new(x, ruler.top()), Pos2::new(x, grid.bottom())],
+                Stroke::new(2.0_f32, S1Colors::ACCENT.gamma_multiply(0.8)),
+            );
+        }
+    }
 
     // Playhead
     let px = x_of(playhead);
