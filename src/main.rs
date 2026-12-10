@@ -73,6 +73,9 @@ fn main() -> eframe::Result<()> {
         .with_title("Lightning DAW")
         .with_inner_size([1360.0, 820.0])
         .with_min_inner_size([1024.0, 620.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     // Scripted UI checks stay off the user's screen and never take the focus
     if crate::ui::keys::scripted() {
         viewport = viewport.with_active(false).with_position([-5000.0, 100.0]);

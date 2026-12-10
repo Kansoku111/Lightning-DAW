@@ -19,6 +19,9 @@ directories = "5"
 vst3 = "0.3"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "flac", "ogg", "vorbis", "aac", "isomp4"] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 # Same winit as eframe; used for the window message hook (keyboard shortcuts)
 winit = "0.30"
