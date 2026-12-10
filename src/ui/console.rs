@@ -432,6 +432,14 @@ fn draw_channel_strip(
             S1Colors::BG_STRIP
         },
     );
+    if selected {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(CARD_R),
+            Stroke::new(1.5_f32, S1Colors::SELECT_OUTLINE),
+            StrokeKind::Inside,
+        );
+    }
 
     let inner = rect.shrink(PAD);
     let fader_h = (inner.height() * 0.36).clamp(96.0, 230.0);

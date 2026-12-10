@@ -1637,7 +1637,7 @@ pub fn draw_arrange(
             r.shrink2(Vec2::new(0.0, 0.5)),
             CornerRadius::ZERO,
             if selected {
-                Color32::from_rgb(36, 33, 32)
+                S1Colors::BG_LANE_SELECTED
             } else {
                 Color32::from_rgb(27, 25, 25)
             },
@@ -2823,6 +2823,14 @@ fn draw_track_header(
     };
     let card = r.shrink2(Vec2::new(4.0, 1.5));
     p.rect_filled(card, CornerRadius::same(5), bg);
+    if selected {
+        p.rect_stroke(
+            card,
+            CornerRadius::same(5),
+            Stroke::new(1.5_f32, S1Colors::SELECT_OUTLINE),
+            StrokeKind::Inside,
+        );
+    }
     let col = track_color(track.color);
     p.rect_filled(
         Rect::from_min_size(card.min, Vec2::new(4.0, card.height())),

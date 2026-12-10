@@ -15,7 +15,11 @@ impl S1Colors {
     pub const BG_LCD: Color32 = Color32::from_rgb(15, 14, 14);
     pub const BG_PANEL: Color32 = Color32::from_rgb(31, 29, 28);
     pub const BG_STRIP: Color32 = Color32::from_rgb(38, 35, 34);
-    pub const BG_STRIP_SELECTED: Color32 = Color32::from_rgb(55, 50, 47);
+    pub const BG_STRIP_SELECTED: Color32 = Color32::from_rgb(74, 64, 50);
+    /// Outline of a selected track's header and mixer strip
+    pub const SELECT_OUTLINE: Color32 = Color32::from_rgb(214, 160, 46);
+    /// Arrange lane behind a selected track
+    pub const BG_LANE_SELECTED: Color32 = Color32::from_rgb(46, 41, 34);
     pub const BG_SLOT: Color32 = Color32::from_rgb(47, 44, 42);
     pub const BG_SLOT_HOVER: Color32 = Color32::from_rgb(63, 59, 56);
     pub const BG_HEADER: Color32 = Color32::from_rgb(27, 25, 25);
