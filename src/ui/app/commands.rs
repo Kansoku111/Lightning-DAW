@@ -433,6 +433,11 @@ impl LightningDawApp {
                     self.session.quantize.set_grid(grid);
                 }
             }
+            Cmd::EventList => {
+                if self.editor_shown() {
+                    self.editor.events_shown = !self.editor.events_shown;
+                }
+            }
             Cmd::Notes(op) => {
                 if self.editor_shown() && self.editor.track.is_some() {
                     self.editor.ops.push(op);
@@ -762,7 +767,12 @@ impl LightningDawApp {
         if cursor_key && mode == NavMode::Move {
             self.move_cursor(dir, in_editor);
         } else if in_editor {
+            let list = self.editor.events_shown && self.editor.list_focused;
             match (dir, mode) {
+                // In the event list Up / Down go along the rows
+                (Dir::Up | Dir::Down, _) if list => {
+                    self.editor.pending.push(EditCmd::Navigate(dir, mode))
+                }
                 // Up / Down move the notes: a semitone, with Shift an octave
                 (Dir::Up | Dir::Down, NavMode::Move | NavMode::Extend) => {
                     let step = if mode == NavMode::Extend { 12 } else { 1 };

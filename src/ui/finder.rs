@@ -114,7 +114,7 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
                         | ZoomSelection | ZoomSelectionH | ZoomLoop | UndoZoom | RedoZoom
                         | ToggleZoom | StoreZoom | Snap | Nav(..) | FocusNext | FocusPrevious
                         | Cancel | InvertSelection | Undo | Redo | Edit(_) | Grid(_)
-                        | QuantizeProgram(_) | Tool(_) | Notes(_)
+                        | QuantizeProgram(_) | Tool(_) | Notes(_) | EventList
                 )
         }
         Place::Console => {
@@ -136,7 +136,7 @@ fn works_in(cmd: Cmd, place: Place) -> bool {
         // Everything but what only the editor and the browser take
         Place::Arrange => !matches!(
             cmd,
-            Grid(_) | Notes(_) | ShowInstruments | ShowEffects | ShowPool | Search
+            Grid(_) | Notes(_) | EventList | ShowInstruments | ShowEffects | ShowPool | Search
         ),
     }
 }

@@ -227,6 +227,8 @@ pub enum S1Icon {
     Bend,
     /// The piano roll's pen (Domino)
     Pencil,
+    /// The piano roll's event list
+    List,
 }
 
 /// Same as the toggle button but with a painted glyph (no font dependency).
@@ -421,6 +423,15 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 [Pos2::new(c.x + 2.5, c.y - 2.0), Pos2::new(c.x + 6.0, c.y - 5.5)],
                 Stroke::new(2.2_f32, col),
             );
+        }
+        S1Icon::List => {
+            for k in [-4.0_f32, 0.0, 4.0] {
+                p.circle_filled(Pos2::new(c.x - 5.0, c.y + k), 1.1, col);
+                p.line_segment(
+                    [Pos2::new(c.x - 2.5, c.y + k), Pos2::new(c.x + 6.0, c.y + k)],
+                    Stroke::new(1.4_f32, col),
+                );
+            }
         }
         S1Icon::Pencil => {
             p.line_segment(

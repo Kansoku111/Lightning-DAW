@@ -216,6 +216,8 @@ pub enum Cmd {
     QuantizeProgram(u8),
     /// Piano roll batch edits (no keys: menus and the command search)
     Notes(NoteOp),
+    /// Show / hide the piano roll's event list
+    EventList,
 }
 
 /// (command, name, keys). The first key is the one menus show.
@@ -464,6 +466,7 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Edit(EditCmd::PasteOriginal), "元の位置に貼り付け", &["Ctrl+Shift+V"]),
     (Cmd::Edit(EditCmd::Merge), "結合", &["G"]),
     (Cmd::Edit(EditCmd::SeparateShared), "共有を解除", &["Alt+C"]),
+    (Cmd::EventList, "イベントリスト", &[]),
     (Cmd::Notes(NoteOp::Batch), NoteOp::Batch.name(), &[]),
     (Cmd::Notes(NoteOp::Compress), NoteOp::Compress.name(), &[]),
     (Cmd::Notes(NoteOp::StrumUp), NoteOp::StrumUp.name(), &[]),
