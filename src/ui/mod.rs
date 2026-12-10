@@ -536,25 +536,50 @@ pub fn insert_rack(
     // The gap the pointer is in, and where the slot lands once taken out
     let gap = rects.iter().filter(|r| r.center().y < pointer.y).count();
     let to = if gap > from { gap - 1 } else { gap };
-    if to == from {
-        return;
-    }
     if dropped {
-        actions.push(UiAction::MoveInsert {
-            insert_id,
-            delta: to as isize - from as isize,
-        });
+        if to != from {
+            actions.push(UiAction::MoveInsert {
+                insert_id,
+                delta: to as isize - from as isize,
+            });
+        }
         return;
     }
-    let y = match gap {
-        0 => rects[0].top(),
-        g if g == rects.len() => rects[g - 1].bottom(),
-        g => (rects[g - 1].bottom() + rects[g].top()) * 0.5,
-    };
-    let x = rects[from].x_range();
-    ui.ctx()
-        .layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("insert_drop")))
-        .hline(x, y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT_BLUE));
+    // The slot leaves a faded gap and follows the pointer up and down
+    let home = rects[from];
+    ui.painter()
+        .rect_filled(home, 2.0, S1Colors::BG_PANEL.gamma_multiply(0.7));
+    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+    let top = rects[0].top();
+    let bottom = rects[rects.len() - 1].bottom() - home.height();
+    let shift = (home.top() + pointer.y - origin.y).clamp(top, bottom) - home.top();
+    let ghost = home.translate(egui::vec2(0.0, shift));
+    let layer = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        ui.id().with("insert_drag"),
+    ));
+    if to != from {
+        let y = match gap {
+            0 => rects[0].top(),
+            g if g == rects.len() => rects[g - 1].bottom(),
+            g => (rects[g - 1].bottom() + rects[g].top()) * 0.5,
+        };
+        layer.hline(home.x_range(), y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT_BLUE));
+    }
+    layer.rect(
+        ghost,
+        2.0,
+        S1Colors::BG_SLOT_HOVER,
+        egui::Stroke::new(1.0_f32, S1Colors::ACCENT_BLUE),
+        egui::StrokeKind::Inside,
+    );
+    layer.text(
+        egui::pos2(ghost.left() + 1.0, ghost.center().y),
+        egui::Align2::LEFT_CENTER,
+        &inserts[from].plugin.name,
+        egui::FontId::proportional(10.0),
+        S1Colors::TEXT_PRIMARY,
+    );
 }
 
 /// Instrument slot of an instrument track: the instrument (click for its editor),
