@@ -91,6 +91,15 @@ impl Area {
     }
 }
 
+/// The notes of another track (the onion skin) that sound inside `area`, as new
+/// notes of this one.
+pub fn take_over(others: &[MidiNote], area: &Area) -> Vec<MidiNote> {
+    area.notes(others, 0.0)
+        .into_iter()
+        .map(|i| MidiNote::new(others[i].pitch, others[i].start, others[i].length, others[i].velocity))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +127,16 @@ mod tests {
         assert_eq!(copies, vec![2, 3]);
         assert_eq!((notes[2].pitch, notes[3].pitch), (62, 60));
         assert_eq!(notes.len(), 4);
+    }
+
+    #[test]
+    fn onion_notes_come_over() {
+        let mut other = vec![n(60, 4.0), n(72, 5.0), n(61, 9.0)];
+        other[0].home = Some((3, 4.0));
+        let area = Area { start: 4.0, end: 8.0, low: 55, high: 65 };
+        let got = take_over(&other, &area);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].pitch, got[0].start, got[0].home), (60, 4.0, None));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::audio::AudioEngine;
 use crate::model::events::merge_notes;
-use crate::model::note_edit::{duplicate, Area, Clipboard};
+use crate::model::note_edit::{duplicate, take_over, Area, Clipboard};
 use crate::model::pen::{self, Grab, PenDefaults};
 use crate::model::track_notes::{editable, gather, scatter, NoteRef, PartSpan};
 use crate::model::track_view::{step_track, KeyMemory};
@@ -455,6 +455,7 @@ fn edit_menu(
     count: usize,
     delete_selected: &mut bool,
     quantize: &mut Option<f64>,
+    onion: Option<&mut bool>,
 ) {
     let has_sel = !st.selected.is_empty();
     for (text, cmd, enabled) in [
@@ -507,6 +508,17 @@ fn edit_menu(
     {
         st.selected.set_all((0..count).collect());
         ui.close_menu();
+    }
+    // The onion skin notes inside the selection, copied to this track
+    if let Some(take) = onion {
+        ui.separator();
+        if ui
+            .add_enabled(st.area.is_some() || has_sel, egui::Button::new("重ねた音符を写す"))
+            .clicked()
+        {
+            *take = true;
+            ui.close_menu();
+        }
     }
 }
 
@@ -573,15 +585,24 @@ pub fn draw_piano_roll(
         .and_then(|id| session.tracks[ti].clips.iter().find(|c| c.id == id))
         .map(|c| c.name.clone());
     let parts = work.parts.clone();
+    // Other tracks' notes, faint behind (Domino's onion skin)
+    let ghosts: Vec<(MidiNote, Color32, TrackId)> = session
+        .onion
+        .iter()
+        .filter(|id| **id != track_id)
+        .filter_map(|id| session.find_track(*id))
+        .flat_map(|t| {
+            let c = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+            let id = t.id;
+            gather(&t.clips).notes.into_iter().map(move |n| (n, c, id))
+        })
+        .collect();
     // Song positions: the notes are not counted from a part's start
     let clip_start = 0.0;
     let notes = &mut work.notes;
     let count = notes.len();
     st.selected.retain(|&i| i < count);
     st.erasing.retain(|&i| i < count);
-    if st.selected.is_empty() && st.drag.is_none() && st.ruler_from.is_none() {
-        st.area = None;
-    }
 
     // Toolbar: tools and part name left, what the pen puts down and the grid right
     let mut lt = ui.new_child(
@@ -1116,8 +1137,18 @@ pub fn draw_piano_roll(
             let inside = at.is_some_and(|p| in_selection(st, notes, p));
             if gresp.clicked() && !inside {
                 if let Some(p) = at {
-                    st.selected.clear();
-                    actions.push(UiAction::Locate(on_grid(beat_at(p.x)).max(0.0)));
+                    // On an onion skin note: to its track (Domino)
+                    let other = (hit(notes, p).is_none())
+                        .then(|| ghosts.iter().rev().find(|g| note_rect(&g.0).contains(p)))
+                        .flatten();
+                    match other {
+                        Some(g) => st.switch_to = Some(g.2),
+                        None => {
+                            st.selected.clear();
+                            st.area = None;
+                            actions.push(UiAction::Locate(on_grid(beat_at(p.x)).max(0.0)));
+                        }
+                    }
                 }
             }
             // Double click: copy on the selection, paste anywhere else (Domino)
@@ -1191,6 +1222,7 @@ pub fn draw_piano_roll(
     }
 
     let mut delete_selected = false;
+    let mut take_ghosts = false;
     // Quantize strength (1.0 = fully onto the grid)
     let mut quantize: Option<f64> = None;
     // The menu belongs to the select tool (Domino); one left open by it is closed
@@ -1201,8 +1233,29 @@ pub fn draw_piano_roll(
                 ui.close_menu();
                 return;
             }
-            edit_menu(ui, st, notes.len(), &mut delete_selected, &mut quantize);
+            let take = (!ghosts.is_empty()).then_some(&mut take_ghosts);
+            edit_menu(ui, st, notes.len(), &mut delete_selected, &mut quantize, take);
         });
+    }
+
+    if take_ghosts {
+        let area = st.area.or_else(|| {
+            let sel = st.selected.iter().filter_map(|&i| notes.get(i));
+            sel.map(|n| Area { start: n.start, end: n.start + n.length, low: n.pitch, high: n.pitch })
+                .reduce(|a, b| Area {
+                    start: a.start.min(b.start),
+                    end: a.end.max(b.end),
+                    low: a.low.min(b.low),
+                    high: a.high.max(b.high),
+                })
+        });
+        if let Some(area) = area {
+            let others: Vec<MidiNote> = ghosts.iter().map(|g| g.0).collect();
+            let first = notes.len();
+            notes.extend(take_over(&others, &area));
+            st.selected.set_all((first..notes.len()).collect());
+            st.area = Some(area);
+        }
     }
 
     // Edit commands (keys / menus, routed here by the app)
@@ -1535,6 +1588,12 @@ pub fn draw_piano_roll(
             }
         }
     }
+    for (n, c, _) in &ghosts {
+        let r = note_rect(n);
+        if r.intersects(grid) {
+            gp.rect_filled(r, CornerRadius::same(1), c.gamma_multiply(0.28));
+        }
+    }
     // Notes
     for (i, n) in notes.iter().enumerate() {
         let r = note_rect(n);
@@ -1592,7 +1651,7 @@ pub fn draw_piano_roll(
     // The selection area (select tool), and a rectangle being dragged
     let area = st
         .area
-        .filter(|_| tool == Tool::Range && !st.selected.is_empty())
+        .filter(|_| tool == Tool::Range)
         .map(|a| {
             Rect::from_min_max(
                 Pos2::new(x_of(a.start), y_of(a.high)),
@@ -1742,6 +1801,8 @@ pub fn draw_piano_roll(
 /// The track list: color and name, click to show that track; mute and solo.
 fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Rect, order: &[TrackId]) {
     let p = ui.painter_at(rect);
+    let modifiers = ui.input(|i| i.modifiers);
+    let mut onion = session.onion.clone();
     p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER);
     let rows = order.len() as f32 * LIST_ROW_H;
     if ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| rect.contains(h)) {
@@ -1754,6 +1815,7 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
         if !row.intersects(rect) {
             continue;
         }
+        let layered = onion.contains(&id);
         let Some(t) = session.tracks.iter_mut().find(|t| t.id == id) else {
             continue;
         };
@@ -1770,6 +1832,10 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
             CornerRadius::ZERO,
             c,
         );
+        // Shown faintly behind the track being edited
+        if layered && !current {
+            p.rect_filled(row, CornerRadius::ZERO, c.gamma_multiply(0.12));
+        }
         // M and S at the right end
         let button = |n: f32| {
             Rect::from_min_size(
@@ -1807,8 +1873,21 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
                 }
             }
         }
-        if resp.clicked() && !current {
-            st.switch_to = Some(id);
+        if resp.clicked() {
+            if modifiers.command {
+                // Ctrl: this track on / off the onion skin
+                if !onion.contains(&id) {
+                    onion.push(id);
+                } else {
+                    onion.retain(|o| *o != id);
+                }
+            } else if modifiers.shift {
+                // Shift: only this one
+                onion = vec![id];
+            } else if !current {
+                st.switch_to = Some(id);
+            }
         }
     }
+    session.onion = onion;
 }

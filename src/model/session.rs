@@ -481,6 +481,10 @@ pub struct Session {
     /// Whether the lyrics track is shown (a setting, not part of undo)
     #[serde(default)]
     pub show_lyrics: bool,
+    /// Tracks whose notes the piano roll shows faintly behind the track it edits
+    /// (Domino's onion skin; a setting, not part of undo)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub onion: Vec<TrackId>,
     /// The scratch pad on the timeline instead of the song
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown_pad: Option<u32>,
@@ -536,6 +540,7 @@ impl Session {
             lyrics: Vec::new(),
             next_lyric_id: 0,
             show_lyrics: false,
+            onion: Vec::new(),
             scratch_pads: Vec::new(),
             next_pad_id: 0,
             shown_pad: None,
@@ -774,6 +779,7 @@ impl Session {
             || self.groups_suspended != from.groups_suspended
             || self.scene_recall != from.scene_recall
             || self.show_lyrics != from.show_lyrics
+            || self.onion != from.onion
             || self.return_on_stop != from.return_on_stop
             || self.loop_follows_selection != from.loop_follows_selection
             || self.melodyne_data != from.melodyne_data
@@ -790,6 +796,7 @@ impl Session {
             self.groups_suspended = from.groups_suspended;
             self.scene_recall = from.scene_recall;
             self.show_lyrics = from.show_lyrics;
+            self.onion = from.onion.clone();
             self.return_on_stop = from.return_on_stop;
             self.loop_follows_selection = from.loop_follows_selection;
         }
