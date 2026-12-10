@@ -3,17 +3,20 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
+use std::collections::HashMap;
+use std::ffi::{c_char, CStr, CString};
 use vst3::Steinberg::Vst::{
-    Event, IComponentHandler, IComponentHandlerTrait, IEventList, IEventListTrait,
-    IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait,
-    IParameterChanges, IParameterChangesTrait, ParamID, ParamValue, String128,
+    Event, IAttributeList, IAttributeListTrait, IAttributeList_::AttrID, IComponentHandler,
+    IComponentHandlerTrait, IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait,
+    IMessage, IMessageTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
+    IParameterChangesTrait, ParamID, ParamValue, String128, TChar,
 };
 use vst3::Steinberg::{
-    int32, int64, kInvalidArgument, kNotImplemented, kResultFalse, kResultOk, tresult, IBStream,
-    IBStreamTrait, IBStream_::IStreamSeekMode_, IPlugFrame, IPlugFrameTrait, IPlugView,
-    IPlugViewTrait, ViewRect, TUID,
+    int32, int64, kInvalidArgument, kNotImplemented, kResultFalse, kResultOk, tresult, uint32,
+    FIDString, IBStream, IBStreamTrait, IBStream_::IStreamSeekMode_, IPlugFrame, IPlugFrameTrait,
+    IPlugView, IPlugViewTrait, ViewRect, TUID,
 };
-use vst3::{Class, ComRef, ComWrapper};
+use vst3::{Class, ComRef, ComWrapper, Interface};
 
 const MAX_MEMORY_STREAM_BYTES: usize = 64 * 1024 * 1024; // 64 MB safety cap
 
@@ -39,16 +42,204 @@ impl IHostApplicationTrait for HostApplication {
         kResultOk
     }
 
+    /// Plugins ask the host for message and attribute objects to talk between
+    /// their halves (some use them without checking that they got one).
     unsafe fn createInstance(
         &self,
-        _cid: *mut TUID,
+        cid: *mut TUID,
         _iid: *mut TUID,
         obj: *mut *mut c_void,
     ) -> tresult {
-        if !obj.is_null() {
-            *obj = std::ptr::null_mut();
+        if obj.is_null() {
+            return kInvalidArgument;
         }
-        kNotImplemented
+        *obj = std::ptr::null_mut();
+        if cid.is_null() {
+            return kInvalidArgument;
+        }
+        let cid: [u8; 16] = std::mem::transmute(*cid);
+        let made = if cid == IMessage::IID {
+            ComWrapper::new(HostMessage::default())
+                .to_com_ptr::<IMessage>()
+                .map(|p| p.into_raw() as *mut c_void)
+        } else if cid == IAttributeList::IID {
+            ComWrapper::new(HostAttributeList::default())
+                .to_com_ptr::<IAttributeList>()
+                .map(|p| p.into_raw() as *mut c_void)
+        } else {
+            None
+        };
+        match made {
+            Some(ptr) => {
+                *obj = ptr;
+                kResultOk
+            }
+            None => kNotImplemented,
+        }
+    }
+}
+
+/// `IMessage`: an id and a list of attributes.
+pub struct HostMessage {
+    id: Mutex<Option<CString>>,
+    attributes: ComWrapper<HostAttributeList>,
+}
+
+impl Default for HostMessage {
+    fn default() -> Self {
+        Self {
+            id: Mutex::new(None),
+            attributes: ComWrapper::new(HostAttributeList::default()),
+        }
+    }
+}
+
+impl Class for HostMessage {
+    type Interfaces = (IMessage,);
+}
+
+impl IMessageTrait for HostMessage {
+    unsafe fn getMessageID(&self) -> FIDString {
+        // The text lives as long as the message keeps this id
+        self.id
+            .lock()
+            .as_ref()
+            .map_or(std::ptr::null(), |id| id.as_ptr() as FIDString)
+    }
+
+    unsafe fn setMessageID(&self, id: FIDString) {
+        *self.id.lock() = (!id.is_null()).then(|| CStr::from_ptr(id as *const c_char).to_owned());
+    }
+
+    unsafe fn getAttributes(&self) -> *mut IAttributeList {
+        self.attributes
+            .as_com_ref::<IAttributeList>()
+            .map_or(std::ptr::null_mut(), |a| a.as_ptr())
+    }
+}
+
+enum Attribute {
+    Int(i64),
+    Float(f64),
+    /// UTF-16 without the terminating zero
+    Text(Vec<u16>),
+    Binary(Vec<u8>),
+}
+
+/// `IAttributeList`: values by name.
+#[derive(Default)]
+pub struct HostAttributeList {
+    values: Mutex<HashMap<Vec<u8>, Attribute>>,
+}
+
+impl Class for HostAttributeList {
+    type Interfaces = (IAttributeList,);
+}
+
+unsafe fn attr_key(id: AttrID) -> Option<Vec<u8>> {
+    (!id.is_null()).then(|| CStr::from_ptr(id).to_bytes().to_vec())
+}
+
+impl HostAttributeList {
+    unsafe fn set(&self, id: AttrID, value: Attribute) -> tresult {
+        match attr_key(id) {
+            Some(key) => {
+                self.values.lock().insert(key, value);
+                kResultOk
+            }
+            None => kInvalidArgument,
+        }
+    }
+}
+
+impl IAttributeListTrait for HostAttributeList {
+    unsafe fn setInt(&self, id: AttrID, value: int64) -> tresult {
+        self.set(id, Attribute::Int(value))
+    }
+
+    unsafe fn getInt(&self, id: AttrID, value: *mut int64) -> tresult {
+        let values = self.values.lock();
+        match (attr_key(id).and_then(|k| values.get(&k)), value.is_null()) {
+            (Some(Attribute::Int(v)), false) => {
+                *value = *v;
+                kResultOk
+            }
+            _ => kResultFalse,
+        }
+    }
+
+    unsafe fn setFloat(&self, id: AttrID, value: f64) -> tresult {
+        self.set(id, Attribute::Float(value))
+    }
+
+    unsafe fn getFloat(&self, id: AttrID, value: *mut f64) -> tresult {
+        let values = self.values.lock();
+        match (attr_key(id).and_then(|k| values.get(&k)), value.is_null()) {
+            (Some(Attribute::Float(v)), false) => {
+                *value = *v;
+                kResultOk
+            }
+            _ => kResultFalse,
+        }
+    }
+
+    unsafe fn setString(&self, id: AttrID, string: *const TChar) -> tresult {
+        if string.is_null() {
+            return kInvalidArgument;
+        }
+        let mut text = Vec::new();
+        while *string.add(text.len()) != 0 {
+            text.push(*string.add(text.len()));
+        }
+        self.set(id, Attribute::Text(text))
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn getString(&self, id: AttrID, string: *mut TChar, sizeInBytes: uint32) -> tresult {
+        let values = self.values.lock();
+        let Some(Attribute::Text(text)) = attr_key(id).and_then(|k| values.get(&k)) else {
+            return kResultFalse;
+        };
+        let room = sizeInBytes as usize / 2;
+        if string.is_null() || room == 0 {
+            return kInvalidArgument;
+        }
+        let n = text.len().min(room - 1);
+        for (i, ch) in text[..n].iter().enumerate() {
+            *string.add(i) = *ch;
+        }
+        *string.add(n) = 0;
+        kResultOk
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn setBinary(&self, id: AttrID, data: *const c_void, sizeInBytes: uint32) -> tresult {
+        let bytes = if data.is_null() || sizeInBytes == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data as *const u8, sizeInBytes as usize).to_vec()
+        };
+        self.set(id, Attribute::Binary(bytes))
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn getBinary(
+        &self,
+        id: AttrID,
+        data: *mut *const c_void,
+        sizeInBytes: *mut uint32,
+    ) -> tresult {
+        let values = self.values.lock();
+        let Some(Attribute::Binary(bytes)) = attr_key(id).and_then(|k| values.get(&k)) else {
+            return kResultFalse;
+        };
+        if data.is_null() || sizeInBytes.is_null() {
+            return kInvalidArgument;
+        }
+        // Stays valid while the value is not replaced
+        *data = bytes.as_ptr() as *const c_void;
+        *sizeInBytes = bytes.len() as uint32;
+        kResultOk
     }
 }
 
