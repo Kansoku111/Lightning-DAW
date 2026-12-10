@@ -137,6 +137,8 @@ pub struct LightningDawApp {
     test_note_off_at: Option<Instant>,
     /// Next attempt to reconnect a lost audio device
     audio_retry_at: Option<Instant>,
+    /// The output that dropped off, and since when
+    audio_lost: Option<(String, Instant)>,
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
     pending_drops: Vec<Arc<Mutex<PluginInstance>>>,
     /// Settings of the app (browser folders)
@@ -279,6 +281,7 @@ impl LightningDawApp {
             scan_quiet: false,
             test_note_off_at: None,
             audio_retry_at: None,
+            audio_lost: None,
             open_editors: HashMap::new(),
             pending_drops: Vec::new(),
             prefs: Prefs::load(),
@@ -2029,6 +2032,7 @@ impl LightningDawApp {
                 }
                 UiAction::ToggleAudioEngine => {
                     self.audio_retry_at = None;
+                    self.audio_lost = None;
                     if self.engine.is_running() {
                         self.engine.end_recording();
                         self.engine.stop();
@@ -2050,13 +2054,14 @@ impl LightningDawApp {
                     // The restarted stream cannot continue a take
                     self.engine.end_recording();
                     self.audio_retry_at = None;
+                    self.audio_lost = None;
                     self.devices = AudioEngine::list_devices();
                     self.midi_ports = MidiManager::list_input_ports();
                     let midi_errors = self.midi.connect(
                         self.session.audio_config.midi_input_port.as_deref(),
                         &self.engine.midi_tx,
                     );
-                    match self.restart_audio() {
+                    match self.restart_audio(None) {
                         Ok(()) => {
                             let new_sr = self.engine.actual_sample_rate;
                             let mut midi_info = format!(
@@ -2095,10 +2100,14 @@ impl LightningDawApp {
         }
     }
 
-    /// Starts the device again; plugins follow a changed sample rate.
-    fn restart_audio(&mut self) -> Result<(), String> {
+    /// Starts the device again, on `output` only when one is named;
+    /// plugins follow a changed sample rate.
+    fn restart_audio(&mut self, output: Option<&str>) -> Result<(), String> {
         let prev_sr = self.engine.actual_sample_rate;
-        self.engine.start(&self.session.audio_config)?;
+        match output {
+            Some(name) => self.engine.start_on(&self.session.audio_config, name)?,
+            None => self.engine.start(&self.session.audio_config)?,
+        }
         let new_sr = self.engine.actual_sample_rate;
         if new_sr != prev_sr {
             let bs = self.engine.actual_buffer_size as usize;
@@ -2115,22 +2124,41 @@ impl LightningDawApp {
         Ok(())
     }
 
-    /// The device drops the stream when its buffer size or format is changed
-    /// in its own control panel: reconnect, retrying while it comes back.
+    /// The interface drops off for a few seconds when its buffer size is
+    /// changed, and Windows moves the default output elsewhere meanwhile.
+    /// Wait for the same device; play on the default only if it stays away,
+    /// and go back to it once it returns.
     fn watch_audio_device(&mut self) {
         let now = Instant::now();
         if self.audio_retry_at.is_none() && self.engine.stream_lost() {
+            self.audio_lost = Some((self.engine.active_output_name.clone(), now));
             self.audio_retry_at = Some(now);
         }
-        let Some(at) = self.audio_retry_at else { return };
+        let (Some(at), Some((name, since))) = (self.audio_retry_at, self.audio_lost.clone()) else {
+            return;
+        };
         if now < at {
+            return;
+        }
+        let fallback = !AudioEngine::has_output(&name) && now - since > Duration::from_secs(10);
+        if fallback && self.engine.is_running() && !self.engine.stream_lost() {
+            self.audio_retry_at = Some(now + Duration::from_secs(2));
             return;
         }
         // The restarted stream cannot continue a take
         self.engine.end_recording();
-        match self.restart_audio() {
+        let result = self.restart_audio((!fallback).then_some(name.as_str()));
+        match result {
+            Ok(()) if fallback => {
+                self.audio_retry_at = Some(now + Duration::from_secs(2));
+                self.status_message = format!(
+                    "{} が見つからないため {} で再生中",
+                    name, self.engine.active_output_name
+                );
+            }
             Ok(()) => {
                 self.audio_retry_at = None;
+                self.audio_lost = None;
                 self.status_message = format!(
                     "オーディオ再接続: {} ({} Hz)",
                     self.engine.active_output_name, self.engine.actual_sample_rate

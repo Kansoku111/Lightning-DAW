@@ -1893,6 +1893,26 @@ impl AudioEngine {
     }
 
     pub fn start(&mut self, cfg: &AudioConfig) -> Result<(), String> {
+        self.open(cfg, false)
+    }
+
+    /// Starts on the named output only, never on the system default instead.
+    pub fn start_on(&mut self, cfg: &AudioConfig, output: &str) -> Result<(), String> {
+        let cfg = AudioConfig {
+            output_device: Some(output.to_string()),
+            ..cfg.clone()
+        };
+        self.open(&cfg, true)
+    }
+
+    pub fn has_output(name: &str) -> bool {
+        cpal::default_host()
+            .output_devices()
+            .map(|mut it| it.any(|d| d.name().ok().as_deref() == Some(name)))
+            .unwrap_or(false)
+    }
+
+    fn open(&mut self, cfg: &AudioConfig, exact: bool) -> Result<(), String> {
         self.stop();
 
         let host = cpal::default_host();
@@ -1901,7 +1921,7 @@ impl AudioEngine {
             host.output_devices()
                 .ok()
                 .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(wanted.as_str())))
-                .or_else(|| host.default_output_device())
+                .or_else(|| if exact { None } else { host.default_output_device() })
         } else {
             host.default_output_device()
         }
