@@ -583,7 +583,7 @@ const VELOCITY_HUE_LOUD: f32 = 30.0;
 
 /// How much color the roll's background rows take, and where the octaves' hues start and how
 /// far they step (11 octaves, MIDI 0..=127, go once around the wheel)
-const OCTAVE_TINT_C: f32 = 0.02;
+const OCTAVE_TINT_C: f32 = 0.05;
 const OCTAVE_HUE0: f32 = 40.0;
 const OCTAVE_HUE_STEP: f32 = 360.0 / 11.0;
 
@@ -1793,7 +1793,7 @@ mod note_color_tests {
             for pitch in 0..=127u8 {
                 let (l, c, _) = oklch(octave_tint(row, pitch));
                 assert!((l - l0).abs() <= 0.006, "{row:?} {pitch}: L {l} vs {l0}");
-                assert!(c >= 0.012 && c <= 0.035, "{pitch}: C {c}");
+                assert!(c >= 0.035 && c <= 0.065, "{pitch}: C {c}");
             }
         }
     }
