@@ -1157,6 +1157,35 @@ impl LightningDawApp {
 
     /// Studio One "Insert Pattern": an empty pattern of one pass, opened in the
     /// editor.
+    /// An empty MIDI clip on the track, opened in the editor.
+    fn create_midi_clip(&mut self, track_id: TrackId, start: f64, length: f64) {
+        let clip_id = self.session.alloc_clip_id();
+        if let Some(tr) = self.session.find_track_mut(track_id) {
+            let clip = Clip {
+                id: clip_id,
+                name: tr.name.clone(),
+                start: start.max(0.0),
+                length,
+                muted: false,
+                shared: None,
+                content: ClipContent::Midi { notes: Vec::new() },
+                quantized_by: 0.0,
+                gain_db: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                fx: Vec::new(),
+                melodyne: None,
+                pattern: None,
+                controls: Vec::new(),
+            };
+            self.editor.open(track_id, &clip);
+            tr.clips.push(clip);
+            self.selected_track_id = track_id;
+            self.arrange.events.only(clip_id);
+            self.show_view(LowerView::Editor);
+        }
+    }
+
     fn create_pattern(&mut self, track_id: TrackId, beat: f64) {
         let id = self.session.alloc_clip_id();
         let Some(track) = self
@@ -2116,31 +2145,10 @@ impl LightningDawApp {
                 UiAction::DeleteEvents(ids) => self.delete_events(&ids),
                 UiAction::Listen(track, beat) => self.start_listening(track, beat),
                 UiAction::CreateMidiClip { track_id, beat } => {
-                    let clip_id = self.session.alloc_clip_id();
-                    if let Some(tr) = self.session.find_track_mut(track_id) {
-                        let clip = Clip {
-                            id: clip_id,
-                            name: tr.name.clone(),
-                            start: beat.max(0.0),
-                            length: 4.0 * BEATS_PER_BAR,
-                            muted: false,
-                            shared: None,
-                            content: ClipContent::Midi { notes: Vec::new() },
-                            quantized_by: 0.0,
-                            gain_db: 0.0,
-                            fade_in: 0.0,
-                            fade_out: 0.0,
-                            fx: Vec::new(),
-                            melodyne: None,
-                            pattern: None,
-                            controls: Vec::new(),
-                        };
-                        self.editor.open(track_id, &clip);
-                        tr.clips.push(clip);
-                        self.selected_track_id = track_id;
-                        self.arrange.events.only(clip_id);
-                        self.show_view(LowerView::Editor);
-                    }
+                    self.create_midi_clip(track_id, beat, 4.0 * BEATS_PER_BAR)
+                }
+                UiAction::DrawMidiClip { track_id, start, length } => {
+                    self.create_midi_clip(track_id, start, length)
                 }
                 UiAction::CreatePattern { track_id, beat } => self.create_pattern(track_id, beat),
                 UiAction::NewLyric(beat) => {

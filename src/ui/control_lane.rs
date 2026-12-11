@@ -188,8 +188,8 @@ pub fn control_lane(
     if primary_pressed && resp.is_pointer_button_down_on() && st.gesture.is_none() {
         if let (Some(p), Some(h)) = (ptr, here) {
             let kind = match inp.tool {
-                Tool::Arrow => Some(Kind::Draw),
-                Tool::Range => Some(match hit {
+                Tool::Pen => Some(Kind::Draw),
+                Tool::Arrow => Some(match hit {
                     Some(i) => {
                         if inp.modifiers.command {
                             match st.selected.iter().position(|&s| s == i) {
@@ -227,7 +227,7 @@ pub fn control_lane(
             }
         }
     }
-    if resp.double_clicked() && inp.tool == Tool::Range {
+    if resp.double_clicked() && inp.tool == Tool::Arrow {
         if let Some(i) = hit {
             if !st.selected.contains(&i) {
                 st.selected = vec![i];

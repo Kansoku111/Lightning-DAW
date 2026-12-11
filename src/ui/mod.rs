@@ -35,13 +35,15 @@ pub enum LowerView {
     Editor,
 }
 
-/// The mouse tool (Studio One's toolbar).
+/// The mouse tool, the same in every view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tool {
+    /// Select tool (Q): selects and moves, never draws
     #[default]
     Arrow,
-    /// Selects time on tracks
-    Range,
+    /// Pen tool (B): draws notes, clips and points
+    Pen,
+    /// Split tool (X)
     Split,
     Eraser,
     /// Places and drags bend markers
@@ -319,6 +321,12 @@ pub enum UiAction {
     CreateMidiClip {
         track_id: TrackId,
         beat: f64,
+    },
+    /// A MIDI clip drawn with the pen over this stretch
+    DrawMidiClip {
+        track_id: TrackId,
+        start: f64,
+        length: f64,
     },
     OpenClipEditor(ClipId),
     Locate(f64),

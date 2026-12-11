@@ -583,7 +583,7 @@ impl LightningDawApp {
 
     fn transform_range(&mut self) {
         let Some(range) = self.arrange.ranges.first().copied() else {
-            self.status_message = "範囲ツールで範囲を選んでください".to_string();
+            self.status_message = "Ctrl+ドラッグで範囲を選んでください".to_string();
             return;
         };
         self.arrange.lane.show = true;

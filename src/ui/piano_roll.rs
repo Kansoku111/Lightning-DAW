@@ -1017,10 +1017,10 @@ pub fn draw_piano_roll(
     );
     lt.spacing_mut().item_spacing.x = 2.0;
     for (icon, choice, name) in [
-        (S1Icon::Pencil, Tool::Arrow, "ペン"),
-        (S1Icon::RangeTool, Tool::Range, "選択"),
-        (S1Icon::Eraser, Tool::Eraser, "消しゴム"),
+        (S1Icon::Pointer, Tool::Arrow, "選択"),
+        (S1Icon::Pencil, Tool::Pen, "ペン"),
         (S1Icon::Knife, Tool::Split, "分割"),
+        (S1Icon::Eraser, Tool::Eraser, "消しゴム"),
         (S1Icon::Monitor, Tool::Listen, "リッスン"),
     ] {
         if s1_icon_button(&mut lt, icon, st.tool == choice, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
@@ -1402,8 +1402,8 @@ pub fn draw_piano_roll(
                 st.right_press = None;
                 st.no_menu = true;
                 st.tool = match st.tool {
-                    Tool::Arrow => Tool::Range,
-                    Tool::Range => Tool::Arrow,
+                    Tool::Arrow => Tool::Pen,
+                    Tool::Pen => Tool::Arrow,
                     t => t,
                 };
             } else if gresp.is_pointer_button_down_on() {
@@ -1414,21 +1414,31 @@ pub fn draw_piano_roll(
             }
         }
     }
-    // Alt gives the pen for a moment
-    // Bend markers are for audio: here that tool is the pen
-    let tool = if modifiers.alt || st.tool == Tool::Bend {
-        Tool::Arrow
-    } else {
-        st.tool
+    // Alt swaps the select and pen tools for a moment
+    // Bend markers are for audio: here that tool is the select tool
+    let tool = match (st.tool, modifiers.alt) {
+        (Tool::Bend, _) => Tool::Arrow,
+        (Tool::Arrow, true) => Tool::Pen,
+        (Tool::Pen, true) => Tool::Arrow,
+        (_, true) => Tool::Arrow,
+        (t, false) => t,
     };
-    let pen = tool == Tool::Arrow;
+    let pen = tool == Tool::Pen;
     // Where the pen would put a note (Domino's placement frame)
     let mut ghost = None;
-    if let Some(h) = gresp.hover_pos().filter(|_| pen && st.drag.is_none()) {
+    if let Some(h) = gresp
+        .hover_pos()
+        .filter(|_| matches!(tool, Tool::Pen | Tool::Arrow) && st.drag.is_none())
+    {
         match hit(notes, h) {
             Some((_, Grab::Body)) => ui.ctx().set_cursor_icon(CursorIcon::Move),
             Some(_) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
-            None => ghost = st.pen.place(beat_at(h.x), pitch_at(h.y), clip_start, grid_snap),
+            None if pen => ghost = st.pen.place(beat_at(h.x), pitch_at(h.y), clip_start, grid_snap),
+            None => {
+                if st.area.is_some_and(|a| a.contains(beat_at(h.x), pitch_at(h.y))) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Move);
+                }
+            }
         }
     }
     // Pen: a press holds a note (a new one on an empty place) until the release
@@ -1482,29 +1492,58 @@ pub fn draw_piano_roll(
             }
         }
     }
-    // Select tool: a press inside the selection holds all of it (Ctrl: copies of it)
-    let in_selection = |st: &EditorState, notes: &Vec<MidiNote>, p: Pos2| {
-        hit(notes, p).is_some_and(|(i, _)| st.selected.contains(&i))
-            || st.area.is_some_and(|a| a.contains(beat_at(p.x), pitch_at(p.y)))
+    // Select tool: a press on a note selects it and holds the selection (Ctrl: copies of it);
+    // inside the selection area it holds all of that. Never puts a note down.
+    let in_area = |st: &EditorState, p: Pos2| {
+        st.area.is_some_and(|a| a.contains(beat_at(p.x), pitch_at(p.y)))
     };
-    if tool == Tool::Range && primary_pressed && st.drag.is_none() && gresp.is_pointer_button_down_on() {
-        if let Some(p) = ptr_pos.filter(|p| !st.selected.is_empty() && in_selection(st, notes, *p)) {
-            let lead = hit(notes, p).map_or(st.selected.items()[0], |(i, _)| i);
-            st.drag = Some(NoteDrag {
+    if tool == Tool::Arrow && primary_pressed && st.drag.is_none() && gresp.is_pointer_button_down_on() {
+        if let Some(p) = ptr_pos {
+            let additive = modifiers.command || modifiers.shift;
+            let mut drag = NoteDrag {
                 grab: Grab::Body,
                 grab_beat: beat_at(p.x),
                 grab_pitch: pitch_at(p.y),
-                orig: st.selected.iter().map(|&j| (j, notes[j])).collect(),
+                orig: Vec::new(),
                 placed: false,
-                lead,
+                lead: 0,
                 origin: p,
                 moved: false,
                 toggle_off: false,
                 ctrl_at_press: modifiers.command,
-                whole: true,
-                copy_of: modifiers.command.then(Vec::new),
-                area: st.area,
-            });
+                whole: false,
+                copy_of: None,
+                area: None,
+            };
+            match hit(notes, p) {
+                Some((i, grab)) => {
+                    let was_selected = st.selected.contains(&i);
+                    if !was_selected {
+                        if !additive {
+                            st.selected.clear();
+                        }
+                        st.selected.insert(i);
+                        st.area = None;
+                    }
+                    drag.grab = grab;
+                    drag.lead = i;
+                    drag.toggle_off = modifiers.command && was_selected;
+                    drag.copy_of = (modifiers.command && was_selected && grab == Grab::Body)
+                        .then(Vec::new);
+                    drag.orig = st.selected.iter().map(|&j| (j, notes[j])).collect();
+                    drag.area = st.area;
+                    st.drag = Some(drag);
+                }
+                None if !st.selected.is_empty() && in_area(st, p) => {
+                    drag.lead = st.selected.items()[0];
+                    drag.orig = st.selected.iter().map(|&j| (j, notes[j])).collect();
+                    drag.whole = true;
+                    drag.copy_of = modifiers.command.then(Vec::new);
+                    drag.area = st.area;
+                    st.drag = Some(drag);
+                }
+                None => {}
+            }
         }
     }
     // Keys and wheel notches while holding: length and velocity
@@ -1537,7 +1576,7 @@ pub fn draw_piano_roll(
         }
         let db = beat_at(p.x) - d.grab_beat;
         let dp = pitch_at(p.y) - d.grab_pitch;
-        if let Some(a) = d.area {
+        if let Some(a) = d.area.filter(|_| d.grab == Grab::Body) {
             st.area = Some(a.moved(grid_snap.map_or(db, |g| (db / g).round() * g), dp));
         }
         for (j, o) in &d.orig {
@@ -1563,7 +1602,7 @@ pub fn draw_piano_roll(
             if !d.moved && !d.placed && !d.whole {
                 if d.toggle_off {
                     st.selected.remove(&d.lead);
-                } else if !modifiers.command {
+                } else if !modifiers.command && !(modifiers.shift && tool == Tool::Arrow) {
                     st.selected.clear();
                     st.selected.insert(d.lead);
                 }
@@ -1601,7 +1640,7 @@ pub fn draw_piano_roll(
         .map(|p| pitch_at(p.y).clamp(0, 127) as u8);
     let sounding = lead.map(|n| n.pitch).or(right).map(|p| (track_id, p));
     st.hold(engine, sounding);
-    if tool == Tool::Range && gresp.secondary_clicked() {
+    if tool == Tool::Arrow && gresp.secondary_clicked() {
         if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| hit(notes, p)) {
             if !st.selected.contains(&i) {
                 st.selected.clear();
@@ -1620,14 +1659,7 @@ pub fn draw_piano_roll(
     // Where the split tool would cut
     let mut split_mark = None;
     match tool {
-        Tool::Range => {
-            if let Some(h) = gresp.hover_pos().filter(|_| st.drag.is_none()) {
-                ui.ctx().set_cursor_icon(if in_selection(st, notes, h) {
-                    CursorIcon::Move
-                } else {
-                    CursorIcon::Crosshair
-                });
-            }
+        Tool::Arrow => {
             if gresp.drag_started() && st.drag.is_none() {
                 if !modifiers.shift {
                     st.selected.clear();
@@ -1649,9 +1681,11 @@ pub fn draw_piano_roll(
                 }
             }
             let at = gresp.interact_pointer_pos();
-            let inside = at.is_some_and(|p| in_selection(st, notes, p));
+            let inside = at.is_some_and(|p| {
+                hit(notes, p).is_some_and(|(i, _)| st.selected.contains(&i)) || in_area(st, p)
+            });
             if gresp.clicked() && !inside {
-                if let Some(p) = at {
+                if let Some(p) = at.filter(|p| hit(notes, *p).is_none()) {
                     // On an onion skin note: to its track (Domino)
                     let other = (hit(notes, p).is_none())
                         .then(|| ghosts.iter().rev().find(|g| note_rect(&g.0).contains(p)))
@@ -1725,7 +1759,7 @@ pub fn draw_piano_roll(
                 }
             }
         }
-        Tool::Arrow | Tool::Bend => {}
+        Tool::Pen | Tool::Bend => {}
     }
     if !st.erasing.is_empty() && !ui.input(|i| i.pointer.primary_down()) {
         let mut gone = std::mem::take(&mut st.erasing);
@@ -1741,7 +1775,7 @@ pub fn draw_piano_roll(
     // Quantize strength (1.0 = fully onto the grid)
     let mut quantize: Option<f64> = None;
     // The menu belongs to the select tool (Domino); one left open by it is closed
-    let with_menu = tool == Tool::Range && !st.no_menu;
+    let with_menu = tool == Tool::Arrow && !st.no_menu;
     if with_menu || gresp.context_menu_opened() {
         gresp.context_menu(|ui| {
             if !with_menu {
@@ -2122,7 +2156,7 @@ pub fn draw_piano_roll(
     }
     st.on_ruler &= primary_down;
     let ruler_beat = |p: Pos2| ((beat_at(p.x) / grid_len).round() * grid_len).max(0.0);
-    if st.on_ruler && tool == Tool::Range {
+    if st.on_ruler && tool == Tool::Arrow {
         // Select tool: a click moves the song cursor, a drag selects a time range
         if let Some(p) = ptr_pos {
             if primary_pressed {
@@ -2299,7 +2333,7 @@ pub fn draw_piano_roll(
     // The selection area (select tool), and a rectangle being dragged
     let area = st
         .area
-        .filter(|_| tool == Tool::Range)
+        .filter(|_| tool == Tool::Arrow)
         .map(|a| {
             Rect::from_min_max(
                 Pos2::new(x_of(a.start), y_of(a.high)),
@@ -3026,6 +3060,31 @@ mod lane_tests {
             }
         }
 
+        /// The middle of the cell for `beat` and `pitch` in the note grid.
+        fn cell(&self, beat: f64, pitch: u8) -> Pos2 {
+            let x = LIST_W + KEYS_W + ((beat - self.st.scroll_beats) as f32) * self.st.px_per_beat;
+            let y = TOOLBAR_H + RULER_H + (127 - pitch as i32) as f32 * self.st.row_h
+                - self.st.scroll_y
+                + self.st.row_h / 2.0;
+            Pos2::new(x, y)
+        }
+
+        fn double_click(&mut self, at: Pos2) {
+            self.click(at);
+            self.click(at);
+        }
+
+        fn right_click(&mut self, at: Pos2) {
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.step(vec![pointer_at(at), press(true)]);
+            self.step(vec![press(false)]);
+        }
+
         /// The top edge of the first lane as drawn now.
         fn lanes_top(&self) -> f32 {
             WIN_H - self.st.lane_heights.iter().sum::<f32>()
@@ -3064,6 +3123,7 @@ mod lane_tests {
     #[test]
     fn a_press_on_the_note_area_next_to_the_border_places_no_note() {
         let mut ed = Editor::new();
+        ed.st.tool = Tool::Pen;
         let count = ed.notes().len();
         // Just above the first lane: the note area's edge, where the border's reach is
         let at = Pos2::new(300.0, ed.lanes_top() - 2.0);
@@ -3119,5 +3179,75 @@ mod lane_tests {
         ed.click(Pos2::new(400.0, top));
         assert!(!ed.st.ctl.focused);
         assert_eq!(ed.st.lane_heights, vec![VEL_H, VEL_H]);
+    }
+
+    #[test]
+    fn the_select_tool_places_no_note_on_a_click_or_a_drag_over_empty_space() {
+        let mut ed = Editor::new();
+        assert_eq!(ed.st.tool, Tool::Arrow);
+        ed.click(ed.cell(2.0, 64));
+        ed.drag(ed.cell(2.0, 66), ed.cell(3.0, 66));
+        assert_eq!(ed.notes(), vec![MidiNote::new(60, 0.0, 1.0, 100)]);
+        // The click on empty space moved the song cursor
+        assert!(ed.actions.iter().any(|a| matches!(a, UiAction::Locate(_))));
+    }
+
+    #[test]
+    fn the_select_tool_selects_with_a_rectangle_dragged_over_empty_space() {
+        let mut ed = Editor::new();
+        ed.drag_in(ed.cell(0.0, 63) - Vec2::new(0.0, 0.0), ed.cell(2.0, 58), 4);
+        assert_eq!(ed.notes().len(), 1);
+        assert!(ed.st.selected.contains(&0));
+        assert!(ed.st.area.is_some());
+        // A click on empty space lets go of it again
+        ed.click(ed.cell(3.0, 70));
+        assert!(!ed.st.selected.contains(&0));
+        assert!(ed.st.area.is_none());
+    }
+
+    #[test]
+    fn the_select_tool_moves_a_note_by_its_body_and_resizes_it_by_its_end() {
+        let mut ed = Editor::new();
+        ed.drag_in(ed.cell(0.5, 60), ed.cell(2.5, 62), 4);
+        let n = ed.notes();
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].pitch, n[0].start, n[0].length), (62, 2.0, 1.0));
+        // The right end, a beat further out
+        let end = ed.cell(3.0, 62) - Vec2::new(2.0, 0.0);
+        ed.drag_in(end, end + Vec2::new(ed.st.px_per_beat, 0.0), 4);
+        let n = ed.notes();
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].pitch, n[0].start, n[0].length), (62, 2.0, 2.0));
+    }
+
+    #[test]
+    fn the_pen_places_a_note_on_a_click_and_deletes_one_on_a_double_click() {
+        let mut ed = Editor::new();
+        ed.st.tool = Tool::Pen;
+        ed.click(ed.cell(2.0, 64));
+        let n = ed.notes();
+        assert_eq!(n.len(), 2);
+        assert_eq!((n[1].pitch, n[1].start), (64, 2.0));
+        // Long enough after the placing click not to be part of a double click with it
+        for _ in 0..60 {
+            ed.step(Vec::new());
+        }
+        ed.double_click(ed.cell(2.2, 64));
+        let n = ed.notes();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].pitch, 60);
+    }
+
+    #[test]
+    fn a_right_double_click_switches_between_select_and_pen() {
+        let mut ed = Editor::new();
+        assert_eq!(ed.st.tool, Tool::Arrow);
+        let at = ed.cell(2.0, 64);
+        ed.right_click(at);
+        ed.right_click(at);
+        assert_eq!(ed.st.tool, Tool::Pen);
+        ed.right_click(at);
+        ed.right_click(at);
+        assert_eq!(ed.st.tool, Tool::Arrow);
     }
 }

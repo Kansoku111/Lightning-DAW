@@ -10,7 +10,7 @@ use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::keys;
 use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::selection::step_target;
-use crate::ui::finder::{FinderKind, Place};
+use crate::ui::finder::FinderKind;
 use crate::ui::{format_bbt, BrowserTab, EditArea, EditCmd, LowerView, UiAction};
 
 impl LightningDawApp {
@@ -164,13 +164,10 @@ impl LightningDawApp {
                 }
             }
             Cmd::Autoscroll => self.arrange.follow = !self.arrange.follow,
-            // The tool of the side the mouse is on: the editor keeps its own
+            // One tool for the whole app
             Cmd::Tool(tool) => {
-                if self.editor_shown() && self.place() == Place::Editor {
-                    self.editor.tool = tool;
-                } else {
-                    self.tool = tool;
-                }
+                self.tool = tool;
+                self.editor.tool = tool;
             }
             Cmd::CreateRanges => self.create_ranges(),
             Cmd::CreateRangesOnTracks => self.create_ranges_on_tracks(),

@@ -261,8 +261,8 @@ pub fn draw_top_bar(
 
         ui.add_space(14.0);
         for (icon, choice, name) in [
-            (S1Icon::Pointer, Tool::Arrow, "矢印ツール"),
-            (S1Icon::RangeTool, Tool::Range, "範囲ツール"),
+            (S1Icon::Pointer, Tool::Arrow, "選択ツール"),
+            (S1Icon::Pencil, Tool::Pen, "ペンツール"),
             (S1Icon::Knife, Tool::Split, "分割ツール"),
             (S1Icon::Eraser, Tool::Eraser, "消しゴムツール"),
             (S1Icon::Bend, Tool::Bend, "ベンドツール"),

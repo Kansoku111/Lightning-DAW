@@ -433,6 +433,8 @@ impl LightningDawApp {
         playhead: f64,
         actions: &mut Vec<UiAction>,
     ) {
+        // One tool for the whole app: the editor draws with it and hands back a change
+        self.editor.tool = self.tool;
         let pattern = self
             .editor
             .clip
@@ -463,6 +465,7 @@ impl LightningDawApp {
                 actions,
             );
         }
+        self.tool = self.editor.tool;
     }
 
     /// The detached editor and console windows. Returns what happened in them.

@@ -727,7 +727,6 @@ pub enum S1Icon {
     Ripple,
     // Mouse tools
     Pointer,
-    RangeTool,
     Knife,
     Eraser,
     Bend,
@@ -889,16 +888,6 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
                 [Pos2::new(c.x - 0.5, c.y + 1.5), Pos2::new(c.x + 2.0, c.y + 6.0)],
                 Stroke::new(2.0_f32, col),
             );
-        }
-        S1Icon::RangeTool => {
-            p.rect_filled(
-                Rect::from_center_size(c, Vec2::new(9.0, 8.0)),
-                CornerRadius::ZERO,
-                col.gamma_multiply(0.4),
-            );
-            for x in [c.x - 5.0, c.x + 5.0] {
-                p.line_segment([Pos2::new(x, c.y - 6.0), Pos2::new(x, c.y + 6.0)], stroke);
-            }
         }
         // A marker with room to be pushed either way
         S1Icon::Bend => {

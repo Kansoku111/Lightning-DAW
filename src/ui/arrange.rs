@@ -57,6 +57,8 @@ pub struct ArrangeState {
     range_drag: Option<RangeDrag>,
     /// Events the eraser has touched, removed when the button is let go
     erasing: Vec<ClipId>,
+    /// The pen is drawing a MIDI clip: track, where it began, where the pointer is
+    pen_clip: Option<(TrackId, f64, f64)>,
     rubber: Option<Rubber>,
     /// Last pointer press landed in the arrangement (keyboard shortcuts go here)
     pub focused: bool,
@@ -481,6 +483,7 @@ impl Default for ArrangeState {
             ranges: Vec::new(),
             range_drag: None,
             erasing: Vec::new(),
+            pen_clip: None,
             rubber: None,
             focused: false,
             snap: true,
@@ -570,6 +573,9 @@ impl ArrangeState {
     /// Esc: undoes a running drag. Returns false when there was none.
     pub fn cancel_drag(&mut self, session: &mut Session) -> bool {
         self.erasing.clear();
+        if self.pen_clip.take().is_some() {
+            return true;
+        }
         if self.layer_drag.take().is_some() {
             self.layer_range = None;
             return true;
@@ -1190,43 +1196,46 @@ pub fn draw_arrange(
         let hovered = resp.hover_pos().and_then(|p| spot(p, session));
         let pressed_at = resp.interact_pointer_pos().and_then(|p| spot(p, session));
         match tool {
-            Tool::Range => {
-                let over = hovered.is_some_and(|(_, t, b, _)| in_range(&st.ranges, t, b));
-                if resp.hovered() {
-                    cursor = Some(if over {
-                        CursorIcon::Grab
-                    } else {
-                        CursorIcon::Crosshair
-                    });
-                }
-                if resp.drag_started_by(egui::PointerButton::Primary) {
-                    let origin = press_origin.unwrap_or_default();
-                    match spot(origin, session) {
-                        Some((ri, t, beat, _))
-                            if !modifiers.shift && in_range(&st.ranges, t, beat) =>
-                        {
-                            drag_range(session, st, cx.pool, ri, t, beat);
-                        }
-                        _ => new_range(st, origin, modifiers.shift),
+            Tool::Pen => {
+                let instrument = |ri: usize| session.tracks[rows[ri]].kind == TrackKind::Instrument;
+                if let Some((ri, _, _, None)) = hovered {
+                    if instrument(ri) {
+                        cursor = Some(CursorIcon::Crosshair);
                     }
                 }
-                if let Some((_, track, beat, event)) = pressed_at {
-                    let inside = in_range(&st.ranges, track, beat);
-                    if resp.double_clicked() {
-                        // On a range: cut at its edges; on an event: cut there
-                        if inside {
-                            actions.push(UiAction::Cmd(Cmd::SplitRange));
-                        } else if let Some(id) = event {
-                            let ids = session.with_group_events(&[id]);
-                            session.split_events_at(&ids, on_grid(beat));
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some((ri, track, beat, event)) = press_origin.and_then(|p| spot(p, session)) {
+                        actions.push(UiAction::SelectTrack(track));
+                        match event {
+                            Some(id) => st.events.only(id),
+                            None if instrument(ri) => {
+                                let at = on_grid(beat).max(0.0);
+                                st.pen_clip = Some((track, at, at));
+                            }
+                            None => {}
                         }
-                    } else if resp.clicked() && !inside {
-                        if !modifiers.shift {
-                            st.ranges.clear();
+                    }
+                }
+                if let (Some(draw), Some(pos)) = (&mut st.pen_clip, resp.interact_pointer_pos()) {
+                    draw.2 = on_grid(beat_at(pos.x)).max(0.0);
+                }
+                if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let Some((track, from, to)) = st.pen_clip.take() {
+                        let (start, end) = (from.min(to), from.max(to));
+                        let length = (end - start).max(snap_unit.min(1.0));
+                        actions.push(UiAction::DrawMidiClip { track_id: track, start, length });
+                    }
+                } else if resp.clicked() {
+                    if let Some((ri, track, beat, event)) = pressed_at {
+                        actions.push(UiAction::SelectTrack(track));
+                        match event {
+                            Some(id) => st.events.only(id),
+                            None if instrument(ri) => actions.push(UiAction::CreateMidiClip {
+                                track_id: track,
+                                beat: (beat / BEATS_PER_BAR).floor() * BEATS_PER_BAR,
+                            }),
+                            None => {}
                         }
-                        st.events.clear();
-                        actions.push(UiAction::ClickTrack(track));
-                        actions.push(UiAction::Locate(on_grid(beat).max(0.0)));
                     }
                 }
             }
@@ -1817,6 +1826,17 @@ pub fn draw_arrange(
             }
         }
     }
+    if let Some((track, a, b)) = st.pen_clip {
+        if let Some(ri) = rows.iter().position(|&ti| session.tracks[ti].id == track) {
+            let (a, b) = (a.min(b), a.max(b).max(a.min(b) + snap_unit.min(1.0)));
+            let r = Rect::from_min_max(
+                Pos2::new(x_of(a), row_top(ri) + 2.0),
+                Pos2::new(x_of(b), row_top(ri) + row_h - 2.0),
+            );
+            lp.rect_filled(r, crate::theme::rad(2), S1Colors::ACCENT().gamma_multiply(0.25));
+            lp.rect_stroke(r, crate::theme::rad(2), Stroke::new(1.5_f32, S1Colors::ACCENT()), StrokeKind::Inside);
+        }
+    }
     if let Some((ri, beat)) = split_mark {
         let y = row_top(ri)..=row_top(ri) + row_h;
         lp.vline(x_of(beat), y, Stroke::new(1.5_f32, Color32::WHITE));
@@ -1866,7 +1886,7 @@ pub fn draw_arrange(
         x_of: &x_of,
         beat_at: &beat_at,
         snap: &snap,
-        editing: arrow,
+        editing: arrow || tool == Tool::Pen,
         parameters: cx.parameters,
     };
     draw_lanes(ui, session, &mut st.lane, &lane_view);

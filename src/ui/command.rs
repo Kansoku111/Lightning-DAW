@@ -249,9 +249,9 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Snap, "スナップ", &["N"]),
     (Cmd::Autoscroll, "オートスクロール", &["F"]),
     (Cmd::ToggleRipple, "リップル編集", &["Ctrl+Alt+R"]),
-    (Cmd::Tool(Tool::Arrow), "矢印ツール", &["Q"]),
-    (Cmd::Tool(Tool::Range), "範囲ツール", &["X"]),
-    (Cmd::Tool(Tool::Split), "分割ツール", &["B"]),
+    (Cmd::Tool(Tool::Arrow), "選択ツール", &["Q"]),
+    (Cmd::Tool(Tool::Pen), "ペンツール", &["B"]),
+    (Cmd::Tool(Tool::Split), "分割ツール", &["X"]),
     (Cmd::Tool(Tool::Eraser), "消しゴムツール", &["E"]),
     (Cmd::Tool(Tool::Bend), "ベンドツール", &["7"]),
     (Cmd::Tool(Tool::Listen), "リッスンツール", &["8"]),
@@ -537,6 +537,19 @@ mod tests {
                 seen.push((chord, name));
             }
             assert_eq!(COMMANDS.iter().filter(|(c, _, _)| c == cmd).count(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn select_pen_and_split_tools_have_their_own_keys() {
+        for (key, tool) in [("Q", Tool::Arrow), ("B", Tool::Pen), ("X", Tool::Split)] {
+            let owners: Vec<Cmd> = COMMANDS
+                .iter()
+                .filter(|(_, _, keys)| keys.contains(&key))
+                .map(|(cmd, _, _)| *cmd)
+                .collect();
+            assert_eq!(owners, vec![Cmd::Tool(tool)], "{key}");
+            assert_eq!(key_of(Cmd::Tool(tool)), key);
         }
     }
 
