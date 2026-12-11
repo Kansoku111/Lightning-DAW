@@ -35,7 +35,16 @@ const KEYS_W: f32 = 46.0;
 /// The track list left of the keys
 const LIST_W: f32 = 96.0;
 const LIST_ROW_H: f32 = 22.0;
+/// Default height of a lane under the notes
 const VEL_H: f32 = 58.0;
+/// Lanes under the notes are never dragged shorter than this (the Vel button and the bars stay whole)
+const MIN_LANE_H: f32 = 28.0;
+/// The note area keeps at least this height when the lanes are dragged taller
+const MIN_GRID_H: f32 = 48.0;
+/// The pixel between the note area and the lanes, and between two lanes
+const LANE_GAP: f32 = 1.0;
+/// A lane border takes presses this far either side of its line
+const BORDER_REACH: f32 = 3.0;
 const EVENTS_W: f32 = 200.0;
 const EVENT_ROW_H: f32 = 18.0;
 /// Note row height: the default and the limits of the vertical zoom
@@ -113,6 +122,10 @@ pub struct EditorState {
     step_events: Vec<Step>,
     /// The lanes under the notes (one or two)
     pub lanes: Vec<LaneView>,
+    /// Height of each lane, in the same order as `lanes`; kept while the panel is smaller
+    lane_heights: Vec<f32>,
+    /// A lane border being dragged
+    lane_drag: Option<LaneDrag>,
     /// How the pen draws in the lanes
     pub shape: Shape,
     ctl: CtlState,
@@ -212,6 +225,24 @@ struct NoteDrag {
     area: Option<Area>,
 }
 
+/// A line between the note area and the lanes, or between the first two lanes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Border {
+    /// The note area and the first lane
+    Top,
+    /// The first lane and the second
+    Between,
+}
+
+/// A lane border being dragged: where the pointer pressed and the heights drawn then.
+struct LaneDrag {
+    border: Border,
+    press_y: f32,
+    start: Vec<f32>,
+    /// The heights follow the pointer once it has moved (a click changes nothing)
+    moved: bool,
+}
+
 impl Default for EditorState {
     fn default() -> Self {
         Self {
@@ -244,6 +275,8 @@ impl Default for EditorState {
             step: None,
             step_events: Vec::new(),
             lanes: vec![LaneView::Velocity],
+            lane_heights: vec![VEL_H],
+            lane_drag: None,
             shape: Shape::Free,
             ctl: CtlState::default(),
             events_shown: false,
@@ -538,6 +571,12 @@ impl EditorState {
         self.work = None;
         self.drag = None;
         self.rubber = None;
+        self.lane_drag = None;
+    }
+
+    /// One height for each lane: a lane added without one gets the default height.
+    fn sync_lane_heights(&mut self) {
+        self.lane_heights.resize(self.lanes.len(), VEL_H);
     }
 }
 
@@ -734,8 +773,9 @@ fn step_button(ui: &mut Ui, forward: bool) -> egui::Response {
     resp
 }
 
-/// Picks what lane `k` shows; a second lane can be opened or closed.
-fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, k: usize) {
+/// Picks what lane `k` shows; a second lane can be opened or closed. `heights` are the
+/// lanes' heights, in the same order.
+fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, heights: &mut Vec<f32>, k: usize) {
     let pick = |ui: &mut Ui, lanes: &mut Vec<LaneView>, view: LaneView, text: String| {
         if ui.selectable_label(lanes[k] == view, text).clicked() {
             // Shown in the other lane already: they change places
@@ -768,16 +808,122 @@ fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, k: usize) {
                 LaneView::Velocity
             };
             lanes.push(next);
+            heights.resize(lanes.len(), VEL_H);
             ui.close_menu();
         }
     } else if ui.button("この段を閉じる").clicked() {
         lanes.remove(k);
+        if k < heights.len() {
+            heights.remove(k);
+        }
         ui.close_menu();
     }
 }
 
 fn is_black(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// The height the lanes may take in a panel `avail` high: what is left once the note
+/// area has `MIN_GRID_H` and the pixel above the lanes.
+fn lane_room(avail: f32) -> f32 {
+    (avail - MIN_GRID_H - LANE_GAP).max(0.0)
+}
+
+/// `v` within `lo..=hi`. Never panics: a `hi` below `lo` gives `lo`.
+fn clamp_span(v: f32, lo: f32, hi: f32) -> f32 {
+    v.max(lo).min(hi.max(lo))
+}
+
+/// The heights the lanes are drawn with in a panel `avail` high. The stored heights are
+/// not changed here: while they fit they are drawn as they are; when they do not, each
+/// lane gives up the same share of what it has above the minimum.
+fn fit_lanes(heights: &[f32], avail: f32) -> Vec<f32> {
+    let heights: Vec<f32> = heights.iter().map(|h| h.max(MIN_LANE_H)).collect();
+    let room = lane_room(avail);
+    let want: f32 = heights.iter().sum();
+    if heights.is_empty() || want <= room {
+        return heights;
+    }
+    // The minimum gives way only where the panel cannot hold every lane at it
+    let n = heights.len() as f32;
+    let floor = MIN_LANE_H.min(room / n);
+    let spare: f32 = heights.iter().map(|h| h - floor).sum();
+    let share = if spare > 0.0 {
+        ((room - floor * n) / spare).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    heights.iter().map(|h| floor + (h - floor) * share).collect()
+}
+
+/// The (top, bottom) edge of each lane when the lanes are stacked up from `bottom`; the
+/// first lane is the top one.
+fn stack_lanes(bottom: f32, heights: &[f32]) -> Vec<(f32, f32)> {
+    let mut edges = Vec::with_capacity(heights.len());
+    let mut y = bottom;
+    for h in heights.iter().rev() {
+        edges.push((y - h, y));
+        y -= h;
+    }
+    edges.reverse();
+    edges
+}
+
+/// The range the first lane may take while the top border moves: from the minimum (or
+/// its own height, if that is less) up to what the note area leaves beside the other lanes.
+fn top_range(start: &[f32], avail: f32) -> (f32, f32) {
+    let first = start.first().copied().unwrap_or(MIN_LANE_H);
+    let rest: f32 = start.iter().skip(1).sum();
+    let lo = MIN_LANE_H.min(first);
+    (lo, (lane_room(avail) - rest).max(lo))
+}
+
+/// The heights after dragging `border` by `dy` pixels (positive is down) from `start`.
+/// Dragging the top border up makes the first lane taller; dragging the border between
+/// the first two lanes trades height between them and keeps their total.
+fn drag_lanes(border: Border, start: &[f32], dy: f32, avail: f32) -> Vec<f32> {
+    let mut out = start.to_vec();
+    match border {
+        Border::Top => {
+            if let Some(first) = out.first_mut() {
+                let (lo, hi) = top_range(start, avail);
+                *first = clamp_span(start[0] - dy, lo, hi);
+            }
+        }
+        Border::Between => {
+            if start.len() >= 2 {
+                let total = start[0] + start[1];
+                // Both lanes keep the minimum, unless the two together cannot hold it
+                let lo = MIN_LANE_H.min(total / 2.0);
+                let first = clamp_span(start[0] + dy, lo, total - lo);
+                out[0] = first;
+                out[1] = total - first;
+            }
+        }
+    }
+    out
+}
+
+/// The heights after a double click on `border`: the lanes it separates go back to the
+/// default height.
+fn reset_lanes(border: Border, start: &[f32], avail: f32) -> Vec<f32> {
+    let mut out = start.to_vec();
+    match border {
+        Border::Top => {
+            if let Some(first) = out.first_mut() {
+                let (lo, hi) = top_range(start, avail);
+                *first = clamp_span(VEL_H, lo, hi);
+            }
+        }
+        Border::Between => {
+            if out.len() >= 2 {
+                out[0] = VEL_H;
+                out[1] = VEL_H;
+            }
+        }
+    }
+    out
 }
 
 pub fn draw_piano_roll(
@@ -790,9 +936,11 @@ pub fn draw_piano_roll(
 ) {
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
-    let (pressed, ptr_pos, modifiers) = ui.input(|i| {
+    let (pressed, primary_pressed, primary_down, ptr_pos, modifiers) = ui.input(|i| {
         (
             i.pointer.any_pressed(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
             i.pointer.interact_pos(),
             i.modifiers,
         )
@@ -1036,32 +1184,62 @@ pub fn draw_piano_roll(
         Pos2::new(side + KEYS_W, body_top),
         Pos2::new(full.right(), body_top + RULER_H),
     );
-    // The lanes under the notes: velocity, controllers, pitch bend
-    let lanes_top = full.bottom() - VEL_H * st.lanes.len() as f32;
+    // The lanes under the notes: velocity, controllers, pitch bend. A border held here
+    // moves them before they are laid out, so they follow the pointer without a lag.
+    let avail = (full.bottom() - ruler.bottom()).max(0.0);
+    st.sync_lane_heights();
+    if primary_pressed || !primary_down {
+        st.lane_drag = None;
+    }
+    if let (Some(drag), Some(p)) = (st.lane_drag.as_mut(), ptr_pos) {
+        drag.moved |= p.y != drag.press_y;
+        if drag.moved {
+            st.lane_heights = drag_lanes(drag.border, &drag.start, p.y - drag.press_y, avail);
+        }
+    }
+    let drawn = fit_lanes(&st.lane_heights, avail);
+    let bands = stack_lanes(full.bottom(), &drawn);
+    let lanes_top = bands.first().map_or(full.bottom(), |b| b.0);
     let lane_rects: Vec<(LaneView, Rect)> = st
         .lanes
         .iter()
+        .zip(&bands)
         .enumerate()
-        .map(|(k, v)| {
-            let top = lanes_top + k as f32 * VEL_H;
-            let r = Rect::from_min_max(
-                Pos2::new(side + KEYS_W, top + if k > 0 { 1.0 } else { 0.0 }),
-                Pos2::new(full.right(), top + VEL_H),
-            );
+        .map(|(k, (v, &(top, bottom)))| {
+            // Every lane below the first starts one pixel lower: the gap between them
+            let top = if k > 0 { (top + LANE_GAP).min(bottom) } else { top };
+            let r = Rect::from_min_max(Pos2::new(side + KEYS_W, top), Pos2::new(full.right(), bottom));
             (*v, r)
         })
         .collect();
+    // The borders that drag: above the first lane and between the first two. `gap` is the
+    // top of the pixel between the two areas it separates.
+    let zone_at = |y: f32| {
+        Rect::from_min_max(
+            Pos2::new(side, y - BORDER_REACH),
+            Pos2::new(full.right(), y + BORDER_REACH),
+        )
+    };
+    let mut borders: Vec<(Border, Rect, f32)> = Vec::new();
+    if !bands.is_empty() {
+        borders.push((Border::Top, zone_at(lanes_top), lanes_top - LANE_GAP));
+    }
+    if let Some(&(y, _)) = bands.get(1) {
+        borders.push((Border::Between, zone_at(y), y));
+    }
     let vel = lane_rects.iter().find(|(v, _)| *v == LaneView::Velocity).map(|(_, r)| *r);
     let vel_shown = vel.is_some();
     let vel = vel.unwrap_or(Rect::NOTHING);
-    if pressed {
+    // A press on a border is not a press in the lanes
+    let on_border = pressed && ptr_pos.is_some_and(|p| borders.iter().any(|(_, z, _)| z.contains(p)));
+    if pressed && !on_border {
         st.ctl.focused = ptr_pos.is_some_and(|p| {
             lane_rects.iter().any(|(v, r)| matches!(v, LaneView::Control(_)) && r.contains(p))
         });
     }
     let grid = Rect::from_min_max(
         Pos2::new(side + KEYS_W, ruler.bottom()),
-        Pos2::new(full.right(), lanes_top - 1.0),
+        Pos2::new(full.right(), (lanes_top - LANE_GAP).max(ruler.bottom())),
     );
     let keys = Rect::from_min_max(
         Pos2::new(side, grid.top()),
@@ -1203,16 +1381,9 @@ pub fn draw_piano_roll(
 
     // ---------- Note grid ----------
     let gresp = ui.interact(grid, Id::new("pr_grid"), Sense::click_and_drag());
-    let (primary_pressed, primary_down, secondary_pressed, secondary_down, now) =
-        ui.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.secondary_pressed(),
-                i.pointer.secondary_down(),
-                i.time,
-            )
-        });
+    let (secondary_pressed, secondary_down, now) = ui.input(|i| {
+        (i.pointer.secondary_pressed(), i.pointer.secondary_down(), i.time)
+    });
     // Right button: cancels a held note, and a double click switches pen <-> select
     // (Domino). The press may land on a menu that the first click opened.
     let mut right_double = false;
@@ -1917,6 +2088,32 @@ pub fn draw_piano_roll(
         }
     }
 
+    // ---------- Lane borders: drag to resize, double click for the default ----------
+    // Registered after the note area and the lanes, so a press on a border is the border's
+    let mut border_lines: Vec<(f32, bool)> = Vec::new();
+    for &(border, zone, gap) in &borders {
+        let resp = ui.interact(zone, Id::new(("pr_lane_border", border)), Sense::click_and_drag());
+        if resp.double_clicked() {
+            st.lane_heights = reset_lanes(border, &drawn, avail);
+            st.lane_drag = None;
+        } else if primary_pressed && resp.is_pointer_button_down_on() && st.lane_drag.is_none() {
+            if let Some(p) = ptr_pos {
+                st.lane_drag = Some(LaneDrag {
+                    border,
+                    press_y: p.y,
+                    start: drawn.clone(),
+                    moved: false,
+                });
+            }
+        }
+        let held = st.lane_drag.as_ref().is_some_and(|d| d.border == border);
+        let hot = held || (resp.hovered() && !primary_down);
+        if hot {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        border_lines.push((gap, hot));
+    }
+
     // ---------- Ruler (locate) ----------
     let rresp = ui.interact(ruler, Id::new("pr_ruler"), Sense::click_and_drag());
     // Only the left button, pressed on the ruler itself
@@ -2203,16 +2400,34 @@ pub fn draw_piano_roll(
     );
     // What each lane shows, picked at its left
     for (k, (view, r)) in lane_rects.iter().enumerate() {
-        let head = Rect::from_min_max(Pos2::new(side, r.top()), Pos2::new(keys.right(), r.bottom()));
+        let head = Rect::from_min_max(Pos2::new(side, r.top()), Pos2::new(keys.right(), r.bottom()))
+            .shrink(3.0);
+        // A lane too short for its button has nothing to pick
+        if !head.is_positive() {
+            continue;
+        }
         let mut hu = ui.new_child(
             UiBuilder::new()
-                .max_rect(head.shrink(3.0))
+                .max_rect(head)
                 .layout(Layout::top_down(Align::Center)),
         );
         egui::menu::menu_custom_button(
             &mut hu,
             egui::Button::new(RichText::new(view.short()).size(10.0)).min_size(Vec2::new(38.0, 16.0)),
-            |ui| lane_menu(ui, &mut st.lanes, k),
+            |ui| lane_menu(ui, &mut st.lanes, &mut st.lane_heights, k),
+        );
+    }
+    // The borders: a pixel line in the gap, two pixels in the accent color while hovered or dragged
+    for &(gap, hot) in &border_lines {
+        let (top, bottom, color) = if hot {
+            (gap - 1.0, gap + 1.0, S1Colors::ACCENT())
+        } else {
+            (gap, gap + LANE_GAP, S1Colors::BORDER_SUBTLE())
+        };
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(side, top), Pos2::new(full.right(), bottom)),
+            CornerRadius::ZERO,
+            color,
         );
     }
 
@@ -2569,4 +2784,340 @@ fn event_list(
         }
     }
     picked
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    /// A panel 300 px high: its note area starts at the bottom minus this
+    const AVAIL: f32 = 300.0;
+    const BOTTOM: f32 = 500.0;
+
+    /// The note area's height for `heights`, as the drawing lays it out
+    fn grid_height(avail: f32, heights: &[f32]) -> f32 {
+        let lanes_top = stack_lanes(BOTTOM, heights).first().map_or(BOTTOM, |e| e.0);
+        (lanes_top - LANE_GAP) - (BOTTOM - avail)
+    }
+
+    /// The top edge of lane `k` as drawn: the line above it
+    fn border_y(heights: &[f32], k: usize) -> f32 {
+        stack_lanes(BOTTOM, heights)[k].0
+    }
+
+    #[test]
+    fn lanes_stack_up_from_the_bottom() {
+        assert_eq!(stack_lanes(BOTTOM, &[58.0, 58.0]), vec![(384.0, 442.0), (442.0, 500.0)]);
+        assert!(stack_lanes(BOTTOM, &[]).is_empty());
+    }
+
+    #[test]
+    fn stored_heights_are_drawn_as_they_are_when_the_panel_fits() {
+        assert_eq!(fit_lanes(&[58.0], 200.0), vec![58.0]);
+        assert_eq!(fit_lanes(&[58.0, 90.0], AVAIL), vec![58.0, 90.0]);
+        assert_eq!(fit_lanes(&[], AVAIL), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn short_panel_shares_the_room_but_keeps_the_note_area() {
+        let heights = [58.0, 58.0];
+        let drawn = fit_lanes(&heights, 100.0);
+        let sum: f32 = drawn.iter().sum();
+        assert!((sum - lane_room(100.0)).abs() < 1e-3);
+        assert!(drawn.iter().all(|h| *h >= 25.0));
+        assert!(grid_height(100.0, &drawn) >= MIN_GRID_H - 1e-3);
+        // The stored heights are not touched by drawing
+        assert_eq!(heights, [58.0, 58.0]);
+    }
+
+    #[test]
+    fn top_border_drag_on_one_lane_follows_the_pointer() {
+        // Up 20 px: the lane grows 20 px and the border moves up with the pointer
+        let up = drag_lanes(Border::Top, &[58.0], -20.0, AVAIL);
+        assert_eq!(up, vec![78.0]);
+        assert_eq!(border_y(&up, 0), border_y(&[58.0], 0) - 20.0);
+        // Down 30 px: the lane shrinks, and stops at the minimum
+        assert_eq!(drag_lanes(Border::Top, &[58.0], 30.0, AVAIL), vec![28.0]);
+        assert_eq!(drag_lanes(Border::Top, &[58.0], 0.0, AVAIL), vec![58.0]);
+    }
+
+    #[test]
+    fn top_border_drag_stops_where_the_note_area_keeps_its_minimum() {
+        let grown = drag_lanes(Border::Top, &[58.0], -1000.0, AVAIL);
+        assert_eq!(grown, vec![251.0]);
+        assert_eq!(grid_height(AVAIL, &grown), MIN_GRID_H);
+    }
+
+    #[test]
+    fn top_border_of_two_lanes_takes_only_from_the_note_area() {
+        assert_eq!(drag_lanes(Border::Top, &[58.0, 58.0], -10.0, AVAIL), vec![68.0, 58.0]);
+        // The second lane is kept: the first can only grow into what it leaves
+        let grown = drag_lanes(Border::Top, &[58.0, 58.0], -1000.0, AVAIL);
+        assert_eq!(grown, vec![193.0, 58.0]);
+        assert_eq!(grid_height(AVAIL, &grown), MIN_GRID_H);
+        assert_eq!(drag_lanes(Border::Top, &[58.0, 58.0], 1000.0, AVAIL), vec![MIN_LANE_H, 58.0]);
+    }
+
+    #[test]
+    fn border_between_two_lanes_moves_one_to_one_and_keeps_the_total() {
+        let start = [58.0, 58.0];
+        let moved = drag_lanes(Border::Between, &start, 10.0, AVAIL);
+        assert_eq!(moved, vec![68.0, 48.0]);
+        // The border between the lanes moved 10 px; the top border did not move
+        assert_eq!(border_y(&moved, 1), border_y(&start, 1) + 10.0);
+        assert_eq!(border_y(&moved, 0), border_y(&start, 0));
+    }
+
+    #[test]
+    fn border_between_two_lanes_clamps_both_lanes_to_the_minimum() {
+        let start = [58.0, 58.0];
+        assert_eq!(drag_lanes(Border::Between, &start, 1000.0, AVAIL), vec![88.0, MIN_LANE_H]);
+        assert_eq!(drag_lanes(Border::Between, &start, -1000.0, AVAIL), vec![MIN_LANE_H, 88.0]);
+        let total: f32 = drag_lanes(Border::Between, &start, 7.0, AVAIL).iter().sum();
+        assert_eq!(total, 116.0);
+    }
+
+    #[test]
+    fn double_click_goes_back_to_the_default_heights() {
+        assert_eq!(reset_lanes(Border::Between, &[100.0, 30.0], AVAIL), vec![VEL_H, VEL_H]);
+        assert_eq!(reset_lanes(Border::Top, &[200.0], AVAIL), vec![VEL_H]);
+        // The first lane's reset stays within what the second lane leaves
+        assert_eq!(reset_lanes(Border::Top, &[150.0, 58.0], AVAIL), vec![58.0, 58.0]);
+        assert_eq!(reset_lanes(Border::Top, &[150.0, 240.0], AVAIL)[1], 240.0);
+    }
+
+    #[test]
+    fn tiny_panels_never_invert_the_lanes() {
+        for avail in [0.0_f32, 0.5, 5.0, 20.0, 60.0] {
+            for heights in [vec![58.0], vec![58.0, 58.0]] {
+                let drawn = fit_lanes(&heights, avail);
+                assert!(drawn.iter().all(|h| h.is_finite() && *h >= 0.0));
+                assert!(drawn.iter().sum::<f32>() <= lane_room(avail) + 1e-3);
+                for (top, bottom) in stack_lanes(BOTTOM, &drawn) {
+                    assert!(top <= bottom);
+                }
+                for border in [Border::Top, Border::Between] {
+                    for dy in [-500.0_f32, -3.0, 0.0, 3.0, 500.0] {
+                        let moved = drag_lanes(border, &drawn, dy, avail);
+                        assert_eq!(moved.len(), drawn.len());
+                        assert!(moved.iter().all(|h| h.is_finite() && *h >= 0.0));
+                        let reset = reset_lanes(border, &moved, avail);
+                        assert!(reset.iter().all(|h| h.is_finite() && *h >= 0.0));
+                    }
+                }
+            }
+        }
+        assert_eq!(clamp_span(5.0, 10.0, 2.0), 10.0);
+        assert!(fit_lanes(&[58.0, 58.0], -10.0).iter().all(|h| *h == 0.0));
+    }
+
+    #[test]
+    fn lane_heights_follow_the_number_of_lanes() {
+        let mut st = EditorState::default();
+        assert_eq!(st.lane_heights, vec![VEL_H]);
+        st.lanes.push(LaneView::Control(Lane::Bend));
+        st.sync_lane_heights();
+        assert_eq!(st.lane_heights, vec![VEL_H, VEL_H]);
+        st.lanes.truncate(1);
+        st.sync_lane_heights();
+        assert_eq!(st.lane_heights, vec![VEL_H]);
+    }
+
+    // ---- The editor driven through egui frames: the borders against the lanes ----
+
+    use crate::model::session::Track;
+    use egui::{Event, Frame, Modifiers, PointerButton};
+
+    const WIN_W: f32 = 800.0;
+    const WIN_H: f32 = 600.0;
+
+    /// One frame of the editor with `events`; returns the UI actions it asked for.
+    fn frame(
+        ctx: &egui::Context,
+        session: &mut Session,
+        st: &mut EditorState,
+        engine: &AudioEngine,
+        time: &mut f64,
+        events: Vec<Event>,
+    ) -> Vec<UiAction> {
+        *time += 1.0 / 60.0;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, WIN_H))),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                draw_piano_roll(ui, session, st, engine, 0.0, &mut actions);
+            });
+        });
+        actions
+    }
+
+    /// A song with one instrument track holding a part of one note, shown in the editor.
+    struct Editor {
+        ctx: egui::Context,
+        session: Session,
+        st: EditorState,
+        engine: AudioEngine,
+        time: f64,
+        actions: Vec<UiAction>,
+    }
+
+    impl Editor {
+        fn new() -> Self {
+            let mut session = Session::new_song();
+            let mut track = Track::new(1, "Lead", TrackKind::Instrument);
+            let mut part = Clip::new(
+                1,
+                "Part",
+                ClipContent::Midi { notes: vec![MidiNote::new(60, 0.0, 1.0, 100)] },
+            );
+            part.length = 4.0;
+            track.clips.push(part);
+            session.tracks.push(track);
+            let engine = AudioEngine::new(&session);
+            let st = EditorState { track: Some(1), ..EditorState::default() };
+            let mut editor = Editor {
+                ctx: egui::Context::default(),
+                session,
+                st,
+                engine,
+                time: 0.0,
+                actions: Vec::new(),
+            };
+            // The first frames only learn where the widgets are
+            for _ in 0..3 {
+                editor.step(Vec::new());
+            }
+            editor
+        }
+
+        fn step(&mut self, events: Vec<Event>) {
+            let actions = frame(&self.ctx, &mut self.session, &mut self.st, &self.engine, &mut self.time, events);
+            self.actions.extend(actions);
+        }
+
+        /// Presses at `from`, moves in `steps` frames to `to`, and releases there.
+        fn drag_in(&mut self, from: Pos2, to: Pos2, steps: usize) {
+            self.step(vec![pointer_at(from), button(from, true)]);
+            for k in 1..=steps {
+                let t = k as f32 / steps as f32;
+                self.step(vec![pointer_at(from + (to - from) * t)]);
+            }
+            self.step(vec![pointer_at(to), button(to, false)]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.drag_in(from, to, 1);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.step(vec![pointer_at(at), button(at, true)]);
+            self.step(vec![button(at, false)]);
+        }
+
+        fn notes(&self) -> Vec<MidiNote> {
+            match &self.session.tracks[0].clips[0].content {
+                ClipContent::Midi { notes } => notes.clone(),
+                _ => Vec::new(),
+            }
+        }
+
+        /// The top edge of the first lane as drawn now.
+        fn lanes_top(&self) -> f32 {
+            WIN_H - self.st.lane_heights.iter().sum::<f32>()
+        }
+    }
+
+    fn pointer_at(p: Pos2) -> Event {
+        Event::PointerMoved(p)
+    }
+
+    fn button(p: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dragging_the_top_border_resizes_the_lane_and_changes_no_notes() {
+        let mut ed = Editor::new();
+        let notes = ed.notes();
+        let saved = serde_json::to_string(&ed.session).unwrap();
+        let top = ed.lanes_top();
+        assert_eq!(top, WIN_H - VEL_H);
+        ed.drag(Pos2::new(400.0, top), Pos2::new(400.0, top - 20.0));
+        assert_eq!(ed.st.lane_heights, vec![VEL_H + 20.0]);
+        assert_eq!(ed.lanes_top(), top - 20.0);
+        assert!(ed.st.lane_drag.is_none());
+        assert_eq!(ed.notes(), notes);
+        assert_eq!(serde_json::to_string(&ed.session).unwrap(), saved);
+        assert!(ed.actions.is_empty());
+    }
+
+    #[test]
+    fn a_press_on_the_note_area_next_to_the_border_places_no_note() {
+        let mut ed = Editor::new();
+        let count = ed.notes().len();
+        // Just above the first lane: the note area's edge, where the border's reach is
+        let at = Pos2::new(300.0, ed.lanes_top() - 2.0);
+        ed.drag(at, Pos2::new(300.0, at.y + 10.0));
+        assert_eq!(ed.notes().len(), count);
+        assert_eq!(ed.st.lane_heights, vec![VEL_H - 10.0]);
+    }
+
+    #[test]
+    fn a_velocity_drag_that_crosses_the_border_leaves_the_border_alone() {
+        let mut ed = Editor::new();
+        let top = ed.lanes_top();
+        let start = Pos2::new(144.0, top + 30.0);
+        let end = Pos2::new(144.0, top - 40.0);
+        // In steps, so the pointer rests inside the border's reach on the way up
+        ed.drag_in(start, end, 12);
+        assert_eq!(ed.st.lane_heights, vec![VEL_H]);
+        assert_eq!(ed.notes()[0].velocity, 127);
+    }
+
+    #[test]
+    fn the_border_between_two_lanes_trades_height_and_double_click_restores_it() {
+        let mut ed = Editor::new();
+        ed.st.lanes.push(LaneView::Control(Lane::Bend));
+        ed.step(Vec::new());
+        ed.step(Vec::new());
+        assert_eq!(ed.st.lane_heights, vec![VEL_H, VEL_H]);
+        let lanes_top = ed.lanes_top();
+        let between = lanes_top + VEL_H;
+        ed.drag(Pos2::new(400.0, between), Pos2::new(400.0, between + 10.0));
+        assert_eq!(ed.st.lane_heights, vec![VEL_H + 10.0, VEL_H - 10.0]);
+        assert_eq!(ed.lanes_top(), lanes_top);
+        // Two clicks on the border go back to the default heights
+        let between = ed.lanes_top() + VEL_H + 10.0;
+        ed.click(Pos2::new(400.0, between));
+        ed.click(Pos2::new(400.0, between));
+        assert_eq!(ed.st.lane_heights, vec![VEL_H, VEL_H]);
+        assert!(ed.actions.is_empty());
+    }
+
+    #[test]
+    fn a_press_on_the_top_border_does_not_focus_the_lane_below_it() {
+        let mut ed = Editor::new();
+        ed.st.lanes = vec![LaneView::Control(Lane::Bend), LaneView::Velocity];
+        ed.step(Vec::new());
+        ed.step(Vec::new());
+        let top = ed.lanes_top();
+        // Control: a press inside the bend lane focuses it
+        ed.click(Pos2::new(400.0, top + 20.0));
+        assert!(ed.st.ctl.focused);
+        // On the border, the focus stays where it was
+        ed.st.ctl.focused = false;
+        ed.click(Pos2::new(400.0, top));
+        assert!(!ed.st.ctl.focused);
+        assert_eq!(ed.st.lane_heights, vec![VEL_H, VEL_H]);
+    }
 }
