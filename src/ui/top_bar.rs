@@ -218,10 +218,15 @@ pub fn draw_top_bar(
                     actions.push(UiAction::ToggleLyrics);
                     ui.close_menu();
                 }
-                if ui.button(check(crate::theme::retro(), "レトロ表示")).clicked() {
-                    actions.push(UiAction::ToggleRetroSkin);
-                    ui.close_menu();
-                }
+                ui.menu_button("スキン", |ui| {
+                    let now = crate::theme::current_skin();
+                    for skin in crate::theme::Skin::ALL {
+                        if ui.button(check(now == skin, skin.label())).clicked() {
+                            actions.push(UiAction::SetSkin(skin));
+                            ui.close_menu();
+                        }
+                    }
+                });
                 ui.separator();
                 let narrow = command::label("Narrow コンソール", Cmd::NarrowConsole);
                 if ui.button(check(*console_narrow, &narrow)).clicked() {

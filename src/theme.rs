@@ -5,7 +5,8 @@ use egui::{
     Margin, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Style, TextStyle, Ui,
     Vec2, Visuals,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The colors of the current skin, read as `S1Colors::ACCENT()`
@@ -99,7 +100,7 @@ const MODERN: Palette = Palette {
 };
 
 /// Retro game: indigo windows with white pixel borders and a gold cursor
-const RETRO: Palette = Palette {
+const INDIGO: Palette = Palette {
     BG_APP: rgb(6, 4, 18),
     BG_DEEP: rgb(14, 12, 38),
     BG_LCD: rgb(0, 0, 0),
@@ -132,19 +133,205 @@ const RETRO: Palette = Palette {
     METER_RED: rgb(248, 56, 0),
 };
 
-static RETRO_SKIN: AtomicBool = AtomicBool::new(false);
+/// Green handheld LCD
+const HANDHELD: Palette = Palette {
+    BG_APP: rgb(12, 36, 12),
+    BG_DEEP: rgb(20, 52, 20),
+    BG_LCD: rgb(8, 26, 8),
+    BG_PANEL: rgb(28, 66, 28),
+    BG_STRIP: rgb(36, 80, 32),
+    BG_STRIP_SELECTED: rgb(62, 112, 30),
+    BG_LANE_SELECTED: rgb(32, 72, 28),
+    BG_SLOT: rgb(16, 44, 16),
+    BG_SLOT_HOVER: rgb(56, 104, 40),
+    BG_HEADER: rgb(22, 58, 22),
+    BG_BUTTON: rgb(48, 98, 48),
+    BG_BUTTON_HOVER: rgb(80, 130, 40),
+    BORDER_SUBTLE: rgb(64, 112, 48),
+    BORDER_DARK: rgb(4, 16, 4),
+    FRAME: rgb(155, 188, 15),
+    TEXT_PRIMARY: rgb(208, 234, 128),
+    TEXT_SECONDARY: rgb(155, 188, 15),
+    TEXT_MUTED: rgb(108, 140, 40),
+    ACCENT: rgb(226, 250, 150),
+    SEND_FILL: rgb(139, 172, 15),
+    SEND_FILL_PRE: rgb(196, 214, 90),
+    MUTE_RED: rgb(232, 120, 60),
+    SOLO_YELLOW: rgb(240, 222, 80),
+    MONITOR: rgb(120, 222, 200),
+    ARM_RED: rgb(240, 84, 60),
+    PLAY_GREEN: rgb(170, 210, 30),
+    INSTRUMENT_VIOLET: rgb(176, 204, 96),
+    METER_GREEN: rgb(139, 172, 15),
+    METER_YELLOW: rgb(222, 240, 100),
+    METER_RED: rgb(240, 90, 60),
+};
 
-/// The retro game skin is on
+/// Neon arcade cabinet on black
+const ARCADE: Palette = Palette {
+    BG_APP: rgb(0, 0, 0),
+    BG_DEEP: rgb(8, 4, 16),
+    BG_LCD: rgb(0, 0, 0),
+    BG_PANEL: rgb(14, 8, 28),
+    BG_STRIP: rgb(20, 12, 40),
+    BG_STRIP_SELECTED: rgb(52, 16, 72),
+    BG_LANE_SELECTED: rgb(30, 10, 48),
+    BG_SLOT: rgb(6, 4, 14),
+    BG_SLOT_HOVER: rgb(50, 24, 80),
+    BG_HEADER: rgb(12, 6, 24),
+    BG_BUTTON: rgb(32, 18, 60),
+    BG_BUTTON_HOVER: rgb(62, 30, 104),
+    BORDER_SUBTLE: rgb(76, 42, 128),
+    BORDER_DARK: rgb(0, 0, 0),
+    FRAME: rgb(0, 236, 255),
+    TEXT_PRIMARY: rgb(255, 255, 255),
+    TEXT_SECONDARY: rgb(120, 230, 255),
+    TEXT_MUTED: rgb(134, 104, 196),
+    ACCENT: rgb(255, 46, 204),
+    SEND_FILL: rgb(0, 240, 160),
+    SEND_FILL_PRE: rgb(255, 140, 0),
+    MUTE_RED: rgb(255, 64, 64),
+    SOLO_YELLOW: rgb(255, 240, 0),
+    MONITOR: rgb(0, 200, 255),
+    ARM_RED: rgb(255, 30, 90),
+    PLAY_GREEN: rgb(60, 255, 120),
+    INSTRUMENT_VIOLET: rgb(200, 100, 255),
+    METER_GREEN: rgb(0, 255, 120),
+    METER_YELLOW: rgb(255, 240, 0),
+    METER_RED: rgb(255, 40, 40),
+};
+
+/// Amber monochrome terminal
+const AMBER: Palette = Palette {
+    BG_APP: rgb(10, 6, 0),
+    BG_DEEP: rgb(18, 10, 0),
+    BG_LCD: rgb(4, 2, 0),
+    BG_PANEL: rgb(26, 15, 2),
+    BG_STRIP: rgb(34, 20, 4),
+    BG_STRIP_SELECTED: rgb(72, 42, 6),
+    BG_LANE_SELECTED: rgb(40, 22, 4),
+    BG_SLOT: rgb(14, 8, 0),
+    BG_SLOT_HOVER: rgb(70, 42, 8),
+    BG_HEADER: rgb(20, 12, 2),
+    BG_BUTTON: rgb(50, 30, 4),
+    BG_BUTTON_HOVER: rgb(92, 56, 10),
+    BORDER_SUBTLE: rgb(104, 62, 12),
+    BORDER_DARK: rgb(0, 0, 0),
+    FRAME: rgb(255, 176, 0),
+    TEXT_PRIMARY: rgb(255, 206, 84),
+    TEXT_SECONDARY: rgb(222, 150, 30),
+    TEXT_MUTED: rgb(150, 96, 20),
+    ACCENT: rgb(255, 238, 176),
+    SEND_FILL: rgb(255, 176, 0),
+    SEND_FILL_PRE: rgb(255, 120, 40),
+    MUTE_RED: rgb(255, 90, 40),
+    SOLO_YELLOW: rgb(255, 230, 120),
+    MONITOR: rgb(255, 200, 90),
+    ARM_RED: rgb(255, 70, 30),
+    PLAY_GREEN: rgb(255, 190, 40),
+    INSTRUMENT_VIOLET: rgb(232, 160, 80),
+    METER_GREEN: rgb(255, 176, 0),
+    METER_YELLOW: rgb(255, 222, 100),
+    METER_RED: rgb(255, 80, 30),
+};
+
+/// 16-color home computer: blue screen, white text, bright primaries
+const BASIC: Palette = Palette {
+    BG_APP: rgb(0, 0, 96),
+    BG_DEEP: rgb(0, 0, 136),
+    BG_LCD: rgb(0, 0, 56),
+    BG_PANEL: rgb(0, 0, 170),
+    BG_STRIP: rgb(16, 16, 190),
+    BG_STRIP_SELECTED: rgb(0, 110, 170),
+    BG_LANE_SELECTED: rgb(20, 20, 186),
+    BG_SLOT: rgb(0, 0, 110),
+    BG_SLOT_HOVER: rgb(40, 40, 220),
+    BG_HEADER: rgb(0, 0, 150),
+    BG_BUTTON: rgb(40, 40, 200),
+    BG_BUTTON_HOVER: rgb(80, 80, 240),
+    BORDER_SUBTLE: rgb(85, 85, 255),
+    BORDER_DARK: rgb(0, 0, 0),
+    FRAME: rgb(255, 255, 255),
+    TEXT_PRIMARY: rgb(255, 255, 255),
+    TEXT_SECONDARY: rgb(85, 255, 255),
+    TEXT_MUTED: rgb(170, 170, 255),
+    ACCENT: rgb(255, 255, 85),
+    SEND_FILL: rgb(85, 255, 85),
+    SEND_FILL_PRE: rgb(255, 85, 255),
+    MUTE_RED: rgb(255, 85, 85),
+    SOLO_YELLOW: rgb(255, 255, 85),
+    MONITOR: rgb(85, 255, 255),
+    ARM_RED: rgb(255, 85, 85),
+    PLAY_GREEN: rgb(85, 255, 85),
+    INSTRUMENT_VIOLET: rgb(255, 85, 255),
+    METER_GREEN: rgb(85, 255, 85),
+    METER_YELLOW: rgb(255, 255, 85),
+    METER_RED: rgb(255, 85, 85),
+};
+
+/// The look of the whole app
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Skin {
+    #[default]
+    Navy,
+    Indigo,
+    Handheld,
+    Arcade,
+    Amber,
+    Basic,
+}
+
+impl Skin {
+    pub const ALL: [Skin; 6] = [
+        Skin::Navy,
+        Skin::Indigo,
+        Skin::Handheld,
+        Skin::Arcade,
+        Skin::Amber,
+        Skin::Basic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Skin::Navy => "ネイビー",
+            Skin::Indigo => "レトロ：紫紺",
+            Skin::Handheld => "レトロ：液晶グリーン",
+            Skin::Arcade => "レトロ：アーケード",
+            Skin::Amber => "レトロ：アンバー",
+            Skin::Basic => "レトロ：ブルースクリーン",
+        }
+    }
+
+    fn colors(self) -> &'static Palette {
+        match self {
+            Skin::Navy => &MODERN,
+            Skin::Indigo => &INDIGO,
+            Skin::Handheld => &HANDHELD,
+            Skin::Arcade => &ARCADE,
+            Skin::Amber => &AMBER,
+            Skin::Basic => &BASIC,
+        }
+    }
+}
+
+static SKIN: AtomicU8 = AtomicU8::new(0);
+
+pub fn current_skin() -> Skin {
+    Skin::ALL[SKIN.load(Ordering::Relaxed) as usize % Skin::ALL.len()]
+}
+
+/// A retro game skin is on
 pub fn retro() -> bool {
-    RETRO_SKIN.load(Ordering::Relaxed)
+    current_skin() != Skin::Navy
+}
+
+/// CRT scanlines over the whole window
+pub fn scanlines() -> bool {
+    matches!(current_skin(), Skin::Arcade | Skin::Amber)
 }
 
 fn palette() -> &'static Palette {
-    if retro() {
-        &RETRO
-    } else {
-        &MODERN
-    }
+    current_skin().colors()
 }
 
 /// A color that differs between the skins
@@ -154,6 +341,11 @@ pub fn skin(modern: Color32, retro_color: Color32) -> Color32 {
     } else {
         modern
     }
+}
+
+/// A line on the dark retro background: 0 = background, 1 = the subtle border
+pub fn retro_line(t: f32) -> Color32 {
+    mix_color(S1Colors::BG_DEEP(), S1Colors::BORDER_SUBTLE(), t)
 }
 
 /// `c` with its alpha replaced
@@ -203,9 +395,10 @@ pub const S1_TRACK_PALETTE: [[u8; 3]; 12] = [
     [186, 164, 120], // Sand
 ];
 
-/// Switches between the modern and the retro skin (fonts included).
-pub fn set_skin(ctx: &egui::Context, retro_on: bool) {
-    RETRO_SKIN.store(retro_on, Ordering::Relaxed);
+/// Switches the skin (fonts included).
+pub fn set_skin(ctx: &egui::Context, skin: Skin) {
+    let index = Skin::ALL.iter().position(|s| *s == skin).unwrap_or(0);
+    SKIN.store(index as u8, Ordering::Relaxed);
     install_fonts(ctx);
     apply_studio_one_theme(ctx);
 }
@@ -307,7 +500,10 @@ pub fn apply_studio_one_theme(ctx: &egui::Context) {
     w.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     w.open.corner_radius = r;
 
-    visuals.selection.bg_fill = skin(rgb(22, 86, 116), rgb(130, 96, 0));
+    visuals.selection.bg_fill = skin(
+        rgb(22, 86, 116),
+        mix_color(S1Colors::BG_PANEL(), S1Colors::ACCENT(), 0.45),
+    );
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     visuals.window_stroke = card_stroke();

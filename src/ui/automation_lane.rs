@@ -219,7 +219,7 @@ fn draw_envelope(
     let color = if track.auto_mode == AutoMode::Off {
         Color32::from_gray(130)
     } else {
-        crate::theme::skin(Color32::from_rgb(110, 222, 248), Color32::from_rgb(255, 214, 0))
+        crate::theme::skin(Color32::from_rgb(110, 222, 248), S1Colors::ACCENT())
     };
     let points = track.envelope(target).map(|e| e.points.as_slice());
     let points = points.unwrap_or_default();

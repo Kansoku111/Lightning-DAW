@@ -1982,15 +1982,15 @@ pub fn draw_piano_roll(
             r,
             CornerRadius::ZERO,
             if is_black(pitch) {
-                crate::theme::skin(Color32::from_rgb(13, 18, 27), Color32::from_rgb(10, 8, 30))
+                crate::theme::skin(Color32::from_rgb(13, 18, 27), crate::theme::mix_color(S1Colors::BG_LCD(), S1Colors::BG_DEEP(), 0.5))
             } else {
-                crate::theme::skin(Color32::from_rgb(19, 26, 38), Color32::from_rgb(22, 20, 58))
+                crate::theme::skin(Color32::from_rgb(19, 26, 38), S1Colors::BG_PANEL())
             },
         );
         if pitch % 12 == 0 {
             gp.line_segment(
                 [r.left_bottom(), r.right_bottom()],
-                Stroke::new(1.0_f32, crate::theme::skin(Color32::from_rgb(46, 62, 84), Color32::from_rgb(44, 40, 104))),
+                Stroke::new(1.0_f32, crate::theme::skin(Color32::from_rgb(46, 62, 84), crate::theme::retro_line(0.55))),
             );
         }
     }
@@ -2006,11 +2006,11 @@ pub fn draw_piano_roll(
         let b = k as f64 * sub;
         let x = x_of(b);
         let col = if (b / BEATS_PER_BAR).fract().abs() < 1e-9 {
-            crate::theme::skin(Color32::from_rgb(58, 78, 102), Color32::from_rgb(96, 90, 190))
+            crate::theme::skin(Color32::from_rgb(58, 78, 102), crate::theme::retro_line(1.0))
         } else if b.fract().abs() < 1e-9 {
-            crate::theme::skin(Color32::from_rgb(38, 52, 70), Color32::from_rgb(58, 54, 130))
+            crate::theme::skin(Color32::from_rgb(38, 52, 70), crate::theme::retro_line(0.6))
         } else {
-            crate::theme::skin(Color32::from_rgb(28, 39, 54), Color32::from_rgb(36, 34, 90))
+            crate::theme::skin(Color32::from_rgb(28, 39, 54), crate::theme::retro_line(0.3))
         };
         gp.line_segment(
             [Pos2::new(x, grid.top()), Pos2::new(x, grid.bottom())],

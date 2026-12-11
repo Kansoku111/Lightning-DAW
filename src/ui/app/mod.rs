@@ -211,7 +211,7 @@ impl LightningDawApp {
         let plugin_cache = PluginCache::load_from_disk();
 
         let prefs = Prefs::load();
-        set_skin(&cc.egui_ctx, prefs.retro_skin);
+        set_skin(&cc.egui_ctx, prefs.skin);
         let mut session = Session::new_song();
         if let Some(audio) = &prefs.audio {
             session.audio_config = audio.clone();
@@ -2119,8 +2119,8 @@ impl LightningDawApp {
                 }
                 UiAction::PasteLyrics(beat) => self.paste_lyrics(beat),
                 UiAction::ToggleLyrics => self.session.show_lyrics = !self.session.show_lyrics,
-                UiAction::ToggleRetroSkin => {
-                    self.prefs.retro_skin = !self.prefs.retro_skin;
+                UiAction::SetSkin(skin) => {
+                    self.prefs.skin = skin;
                     if !self.ui_only {
                         self.prefs.save();
                     }
@@ -2383,8 +2383,21 @@ impl eframe::App for LightningDawApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(33));
-        if crate::theme::retro() != self.prefs.retro_skin {
-            set_skin(ctx, self.prefs.retro_skin);
+        if crate::theme::current_skin() != self.prefs.skin {
+            set_skin(ctx, self.prefs.skin);
+        }
+        if crate::theme::scanlines() {
+            let screen = ctx.screen_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Debug,
+                egui::Id::new("scanlines"),
+            ));
+            let line = Stroke::new(1.0_f32, Color32::from_black_alpha(46));
+            let mut y = screen.top() + 0.5;
+            while y < screen.bottom() {
+                p.hline(screen.x_range(), y, line);
+                y += 3.0;
+            }
         }
 
         self.drain_pending_drops();
@@ -2772,7 +2785,7 @@ impl eframe::App for LightningDawApp {
                 painter.rect(
                     rect,
                     crate::theme::rad(3),
-                    crate::theme::skin(Color32::from_rgba_unmultiplied(16, 52, 70, 240), Color32::from_rgba_unmultiplied(40, 32, 0, 240)),
+                    crate::theme::skin(Color32::from_rgba_unmultiplied(16, 52, 70, 240), crate::theme::alpha(crate::theme::mix_color(S1Colors::BG_APP(), S1Colors::ACCENT(), 0.2), 240)),
                     Stroke::new(1.0_f32, S1Colors::ACCENT()),
                     egui::StrokeKind::Inside,
                 );

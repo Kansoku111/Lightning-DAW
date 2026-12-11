@@ -250,8 +250,8 @@ impl Default for BrowserState {
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
-    /// Switch between the navy and the retro game skin
-    ToggleRetroSkin,
+    /// Change the look of the whole app
+    SetSkin(crate::theme::Skin),
     /// Make this the current track (keeps a multi-selection it belongs to)
     SelectTrack(TrackId),
     /// A click on a track: Ctrl adds / removes it, Shift selects a range

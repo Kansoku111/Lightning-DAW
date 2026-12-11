@@ -1644,7 +1644,7 @@ pub fn draw_arrange(
             if selected {
                 S1Colors::BG_LANE_SELECTED()
             } else {
-                crate::theme::skin(Color32::from_rgb(15, 21, 31), Color32::from_rgb(18, 16, 46))
+                crate::theme::skin(Color32::from_rgb(15, 21, 31), crate::theme::mix_color(S1Colors::BG_DEEP(), S1Colors::BG_PANEL(), 0.4))
             },
         );
     }
@@ -1705,7 +1705,7 @@ pub fn draw_arrange(
             lp.rect_filled(
                 lane.shrink2(Vec2::new(0.0, 0.5)),
                 CornerRadius::ZERO,
-                crate::theme::skin(Color32::from_rgb(12, 17, 26), Color32::from_rgb(10, 8, 30)),
+                crate::theme::skin(Color32::from_rgb(12, 17, 26), crate::theme::mix_color(S1Colors::BG_LCD(), S1Colors::BG_DEEP(), 0.5)),
             );
             for c in &layer.clips {
                 let r = clip_rect(c, top, layer_h, &x_of);
@@ -1800,7 +1800,7 @@ pub fn draw_arrange(
                     continue;
                 };
                 let x = x_of(beat);
-                let ink = crate::theme::skin(Color32::from_rgb(150, 230, 250), Color32::from_rgb(255, 232, 120));
+                let ink = crate::theme::skin(Color32::from_rgb(150, 230, 250), crate::theme::mix_color(S1Colors::ACCENT(), Color32::WHITE, 0.4));
                 lp.vline(x, top..=bottom, Stroke::new(1.0_f32, ink));
                 if (time - m.source).abs() > 1e-4 {
                     let side = if time > m.source { 6.0 } else { -6.0 };
@@ -2464,9 +2464,9 @@ fn paint_grid(p: &Painter, area: Rect, scroll: f64, ppb: f32, view_beats: f64) {
             if (b / BEATS_PER_BAR as i64) % bar_every != 0 {
                 continue;
             }
-            crate::theme::skin(Color32::from_rgb(38, 52, 70), Color32::from_rgb(58, 54, 130))
+            crate::theme::skin(Color32::from_rgb(38, 52, 70), crate::theme::retro_line(0.8))
         } else if ppb >= 9.0 {
-            crate::theme::skin(Color32::from_rgb(25, 35, 49), Color32::from_rgb(34, 32, 86))
+            crate::theme::skin(Color32::from_rgb(25, 35, 49), crate::theme::retro_line(0.4))
         } else {
             continue;
         };
