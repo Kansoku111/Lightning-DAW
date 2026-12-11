@@ -2334,6 +2334,8 @@ pub fn draw_piano_roll(
         let r = note_rect(n);
         if r.intersects(grid) {
             gp.rect_filled(r, crate::theme::rad(1), c.gamma_multiply(0.4));
+            // A full-strength outline keeps them apart from the octave-tinted rows
+            gp.rect_stroke(r, crate::theme::rad(1), Stroke::new(1.0_f32, *c), egui::StrokeKind::Inside);
         }
     }
     // Notes
