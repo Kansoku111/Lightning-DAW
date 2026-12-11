@@ -1210,7 +1210,7 @@ pub fn s1_db_drag(ui: &mut Ui, db: &mut f32, min: f32, max: f32, font_size: f32)
 
 pub const FADER_W: f32 = 22.0;
 pub const FADER_SCALE_W: f32 = 15.0;
-const FADER_CAP_H: f32 = 26.0;
+const FADER_CAP_H: f32 = 20.0;
 
 /// Studio One style channel fader: thin groove, light cap, mixer taper.
 /// Shift = fine, Ctrl+click / double-click = 0 dB, wheel = 0.5 dB steps.
@@ -1294,63 +1294,86 @@ pub fn s1_vertical_fader(
         }
 
         let cap_y = egui::lerp(bottom..=top, fader_db_to_norm(*volume_db));
-        let cap = Rect::from_center_size(Pos2::new(groove_x, cap_y), Vec2::new(15.0, FADER_CAP_H));
         let lit = response.dragged() || response.hovered();
-        if retro() {
-            // Pixel block cap with grip lines
-            let z = CornerRadius::ZERO;
-            painter.rect_filled(cap.translate(Vec2::splat(2.0)), z, Color32::BLACK);
-            let fill = if lit {
-                S1Colors::ACCENT()
-            } else {
-                mix_color(S1Colors::FRAME(), S1Colors::TEXT_PRIMARY(), 0.45)
-            };
-            bevel_box(painter, cap, fill);
-            for dy in [-6.0, -3.0, 3.0, 6.0] {
-                painter.hline(
-                    cap.left() + 3.0..=cap.right() - 3.0,
-                    cap_y + dy,
-                    Stroke::new(1.0_f32, mix_color(fill, Color32::BLACK, 0.35)),
-                );
-            }
-            painter.hline(
-                cap.left() + 1.0..=cap.right() - 1.0,
-                cap_y,
-                Stroke::new(2.0_f32, Color32::BLACK),
-            );
-            return response;
-        }
-        painter.rect_filled(
-            cap.translate(Vec2::new(0.0, 1.5)),
-            rad(3),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-        );
-        let (hi, lo) = if lit {
-            (Color32::from_rgb(160, 236, 252), Color32::from_rgb(72, 198, 232))
-        } else {
-            (Color32::from_rgb(120, 216, 242), Color32::from_rgb(48, 166, 206))
-        };
-        painter.rect_filled(cap, rad(3), lo);
-        painter.rect_filled(
-            Rect::from_min_max(cap.left_top(), Pos2::new(cap.right(), cap_y)),
-            CornerRadius {
-                nw: 3,
-                ne: 3,
-                sw: 0,
-                se: 0,
-            },
-            hi,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(cap.left() + 1.5, cap_y),
-                Pos2::new(cap.right() - 1.5, cap_y),
-            ],
-            Stroke::new(1.5_f32, Color32::from_rgb(8, 40, 56)),
-        );
+        let cap_w = if show_scale { 37.0 } else { FADER_W + 6.0 };
+        let cap = Rect::from_center_size(Pos2::new(groove_x, cap_y), Vec2::new(cap_w, FADER_CAP_H));
+        paint_fader_monitor(painter, cap, *volume_db, lit);
     }
 
     response
+}
+
+/// The level a fader shows on its cap: "0" at unity, one decimal elsewhere.
+pub fn fader_readout(db: f32) -> String {
+    if db <= -59.5 {
+        "-∞".to_string()
+    } else if db.abs() < 0.05 {
+        "0".to_string()
+    } else {
+        format!("{:+.1}", db)
+    }
+}
+
+/// Fader cap drawn as a small monitor whose screen shows the level.
+fn paint_fader_monitor(p: &Painter, cap: Rect, db: f32, lit: bool) {
+    let bezel = if lit {
+        S1Colors::ACCENT()
+    } else {
+        mix_color(S1Colors::FRAME(), S1Colors::TEXT_PRIMARY(), 0.4)
+    };
+    let shadow = Color32::from_black_alpha(if retro() { 255 } else { 110 });
+    if retro() {
+        p.rect_filled(cap.translate(Vec2::splat(2.0)), CornerRadius::ZERO, shadow);
+        bevel_box(p, cap, bezel);
+    } else {
+        p.rect_filled(cap.translate(Vec2::new(0.0, 1.5)), rad(3), shadow);
+        p.rect_filled(cap, rad(3), bezel);
+        p.rect_stroke(
+            cap,
+            rad(3),
+            Stroke::new(1.0_f32, S1Colors::BORDER_DARK()),
+            StrokeKind::Inside,
+        );
+    }
+
+    // The screen, with a faint glow
+    let screen = Rect::from_min_max(cap.min + Vec2::new(3.0, 3.0), cap.max - Vec2::new(3.0, 3.0));
+    let glass = mix_color(S1Colors::BG_LCD(), S1Colors::FRAME(), 0.14);
+    p.rect_filled(screen, rad(1), glass);
+    p.hline(
+        screen.left()..=screen.right(),
+        screen.top() + 0.5,
+        Stroke::new(1.0_f32, S1Colors::BORDER_DARK()),
+    );
+
+    let ink = if lit {
+        S1Colors::ACCENT()
+    } else {
+        mix_color(S1Colors::FRAME(), Color32::WHITE, 0.55)
+    };
+    let text = fader_readout(db);
+    let mut galley = p.layout_no_wrap(text.clone(), FontId::monospace(9.0), ink);
+    if galley.size().x > screen.width() - 2.0 {
+        galley = p.layout_no_wrap(text, FontId::monospace(8.0), ink);
+    }
+    let size = galley.size();
+    p.with_clip_rect(screen).galley(
+        Pos2::new(screen.center().x - size.x * 0.5, screen.center().y - size.y * 0.5),
+        galley,
+        ink,
+    );
+
+    // Where the level sits on the scale
+    let y = cap.center().y;
+    p.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(cap.left() - 4.0, y),
+            Pos2::new(cap.left(), y - 3.0),
+            Pos2::new(cap.left(), y + 3.0),
+        ],
+        bezel,
+        Stroke::NONE,
+    ));
 }
 
 pub const METER_W: f32 = 11.0;
