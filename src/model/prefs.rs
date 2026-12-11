@@ -11,8 +11,18 @@ pub struct Prefs {
     pub favorite_plugins: Vec<String>,
     /// Audio device and MIDI port last applied
     pub audio: Option<AudioConfig>,
-    /// The look of the whole app
+    /// The look of the whole app; a name this build does not know reads as the default
+    #[serde(deserialize_with = "lenient")]
     pub skin: crate::theme::Skin,
+}
+
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 impl Prefs {

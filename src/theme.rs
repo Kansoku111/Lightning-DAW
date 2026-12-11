@@ -99,175 +99,75 @@ const MODERN: Palette = Palette {
     METER_RED: rgb(240, 70, 78),
 };
 
-/// Retro game: indigo windows with white pixel borders and a gold cursor
-const INDIGO: Palette = Palette {
-    BG_APP: rgb(6, 4, 18),
-    BG_DEEP: rgb(14, 12, 38),
-    BG_LCD: rgb(0, 0, 0),
-    BG_PANEL: rgb(22, 20, 62),
-    BG_STRIP: rgb(30, 28, 80),
-    BG_STRIP_SELECTED: rgb(56, 46, 124),
-    BG_LANE_SELECTED: rgb(30, 26, 74),
-    BG_SLOT: rgb(12, 10, 36),
-    BG_SLOT_HOVER: rgb(48, 42, 118),
-    BG_HEADER: rgb(18, 16, 50),
-    BG_BUTTON: rgb(42, 40, 104),
-    BG_BUTTON_HOVER: rgb(70, 64, 156),
-    BORDER_SUBTLE: rgb(72, 68, 150),
-    BORDER_DARK: rgb(0, 0, 0),
-    FRAME: rgb(220, 222, 244),
-    TEXT_PRIMARY: rgb(252, 252, 252),
-    TEXT_SECONDARY: rgb(184, 188, 236),
-    TEXT_MUTED: rgb(124, 122, 188),
-    ACCENT: rgb(255, 214, 0),
-    SEND_FILL: rgb(88, 216, 84),
-    SEND_FILL_PRE: rgb(248, 120, 200),
-    MUTE_RED: rgb(248, 72, 24),
-    SOLO_YELLOW: rgb(255, 214, 0),
-    MONITOR: rgb(60, 188, 252),
-    ARM_RED: rgb(232, 16, 80),
-    PLAY_GREEN: rgb(88, 216, 84),
-    INSTRUMENT_VIOLET: rgb(184, 120, 248),
-    METER_GREEN: rgb(88, 216, 84),
-    METER_YELLOW: rgb(255, 214, 0),
-    METER_RED: rgb(248, 56, 0),
-};
+const fn blend(x: u8, y: u8, t: u16) -> u8 {
+    ((x as u16 * (100 - t) + y as u16 * t) / 100) as u8
+}
 
-/// Green handheld LCD
-const HANDHELD: Palette = Palette {
-    BG_APP: rgb(12, 36, 12),
-    BG_DEEP: rgb(20, 52, 20),
-    BG_LCD: rgb(8, 26, 8),
-    BG_PANEL: rgb(28, 66, 28),
-    BG_STRIP: rgb(36, 80, 32),
-    BG_STRIP_SELECTED: rgb(62, 112, 30),
-    BG_LANE_SELECTED: rgb(32, 72, 28),
-    BG_SLOT: rgb(16, 44, 16),
-    BG_SLOT_HOVER: rgb(56, 104, 40),
-    BG_HEADER: rgb(22, 58, 22),
-    BG_BUTTON: rgb(48, 98, 48),
-    BG_BUTTON_HOVER: rgb(80, 130, 40),
-    BORDER_SUBTLE: rgb(64, 112, 48),
-    BORDER_DARK: rgb(4, 16, 4),
-    FRAME: rgb(155, 188, 15),
-    TEXT_PRIMARY: rgb(208, 234, 128),
-    TEXT_SECONDARY: rgb(155, 188, 15),
-    TEXT_MUTED: rgb(108, 140, 40),
-    ACCENT: rgb(226, 250, 150),
-    SEND_FILL: rgb(139, 172, 15),
-    SEND_FILL_PRE: rgb(196, 214, 90),
-    MUTE_RED: rgb(232, 120, 60),
-    SOLO_YELLOW: rgb(240, 222, 80),
-    MONITOR: rgb(120, 222, 200),
-    ARM_RED: rgb(240, 84, 60),
-    PLAY_GREEN: rgb(170, 210, 30),
-    INSTRUMENT_VIOLET: rgb(176, 204, 96),
-    METER_GREEN: rgb(139, 172, 15),
-    METER_YELLOW: rgb(222, 240, 100),
-    METER_RED: rgb(240, 90, 60),
-};
+/// Blend of two colors, `t` in percent toward `b`
+const fn lerp(a: [u8; 3], b: [u8; 3], t: u16) -> Color32 {
+    Color32::from_rgb(blend(a[0], b[0], t), blend(a[1], b[1], t), blend(a[2], b[2], t))
+}
 
-/// Neon arcade cabinet on black
-const ARCADE: Palette = Palette {
-    BG_APP: rgb(0, 0, 0),
-    BG_DEEP: rgb(8, 4, 16),
-    BG_LCD: rgb(0, 0, 0),
-    BG_PANEL: rgb(14, 8, 28),
-    BG_STRIP: rgb(20, 12, 40),
-    BG_STRIP_SELECTED: rgb(52, 16, 72),
-    BG_LANE_SELECTED: rgb(30, 10, 48),
-    BG_SLOT: rgb(6, 4, 14),
-    BG_SLOT_HOVER: rgb(50, 24, 80),
-    BG_HEADER: rgb(12, 6, 24),
-    BG_BUTTON: rgb(32, 18, 60),
-    BG_BUTTON_HOVER: rgb(62, 30, 104),
-    BORDER_SUBTLE: rgb(76, 42, 128),
-    BORDER_DARK: rgb(0, 0, 0),
-    FRAME: rgb(0, 236, 255),
-    TEXT_PRIMARY: rgb(255, 255, 255),
-    TEXT_SECONDARY: rgb(120, 230, 255),
-    TEXT_MUTED: rgb(134, 104, 196),
-    ACCENT: rgb(255, 46, 204),
-    SEND_FILL: rgb(0, 240, 160),
-    SEND_FILL_PRE: rgb(255, 140, 0),
-    MUTE_RED: rgb(255, 64, 64),
-    SOLO_YELLOW: rgb(255, 240, 0),
-    MONITOR: rgb(0, 200, 255),
-    ARM_RED: rgb(255, 30, 90),
-    PLAY_GREEN: rgb(60, 255, 120),
-    INSTRUMENT_VIOLET: rgb(200, 100, 255),
-    METER_GREEN: rgb(0, 255, 120),
-    METER_YELLOW: rgb(255, 240, 0),
-    METER_RED: rgb(255, 40, 40),
-};
+/// A calm retro skin: near-neutral panels, frames in one hue, buttons in another and
+/// the selection cursor in a third, so the screen is never one color throughout.
+const fn retro_palette(
+    bg: [u8; 3],
+    frame: [u8; 3],
+    button: [u8; 3],
+    text: [u8; 3],
+    accent: [u8; 3],
+) -> Palette {
+    const K: [u8; 3] = [0, 0, 0];
+    const SOFT: u16 = 15;
+    Palette {
+        BG_APP: lerp(bg, K, 40),
+        BG_DEEP: lerp(bg, K, 22),
+        BG_LCD: lerp(bg, K, 55),
+        BG_PANEL: lerp(bg, K, 0),
+        BG_STRIP: lerp(bg, frame, 6),
+        BG_STRIP_SELECTED: lerp(bg, accent, 14),
+        BG_LANE_SELECTED: lerp(bg, accent, 6),
+        BG_SLOT: lerp(bg, K, 30),
+        BG_SLOT_HOVER: lerp(bg, button, 40),
+        BG_HEADER: lerp(bg, button, 18),
+        BG_BUTTON: lerp(bg, button, 55),
+        BG_BUTTON_HOVER: lerp(bg, button, 85),
+        BORDER_SUBTLE: lerp(bg, frame, 40),
+        BORDER_DARK: lerp(bg, K, 70),
+        FRAME: lerp(frame, K, 0),
+        TEXT_PRIMARY: lerp(text, K, 0),
+        TEXT_SECONDARY: lerp(text, bg, 30),
+        TEXT_MUTED: lerp(text, bg, 55),
+        ACCENT: lerp(accent, K, 0),
+        SEND_FILL: lerp([112, 178, 132], bg, SOFT),
+        SEND_FILL_PRE: lerp([184, 140, 200], bg, SOFT),
+        MUTE_RED: lerp([206, 100, 92], bg, SOFT),
+        SOLO_YELLOW: lerp([220, 196, 104], bg, SOFT),
+        MONITOR: lerp([110, 176, 204], bg, SOFT),
+        ARM_RED: lerp([210, 88, 88], bg, SOFT),
+        PLAY_GREEN: lerp([120, 190, 124], bg, SOFT),
+        INSTRUMENT_VIOLET: lerp([168, 140, 210], bg, SOFT),
+        METER_GREEN: lerp([112, 186, 128], bg, SOFT),
+        METER_YELLOW: lerp([220, 196, 104], bg, SOFT),
+        METER_RED: lerp([212, 92, 84], bg, SOFT),
+    }
+}
 
-/// Amber monochrome terminal
-const AMBER: Palette = Palette {
-    BG_APP: rgb(10, 6, 0),
-    BG_DEEP: rgb(18, 10, 0),
-    BG_LCD: rgb(4, 2, 0),
-    BG_PANEL: rgb(26, 15, 2),
-    BG_STRIP: rgb(34, 20, 4),
-    BG_STRIP_SELECTED: rgb(72, 42, 6),
-    BG_LANE_SELECTED: rgb(40, 22, 4),
-    BG_SLOT: rgb(14, 8, 0),
-    BG_SLOT_HOVER: rgb(70, 42, 8),
-    BG_HEADER: rgb(20, 12, 2),
-    BG_BUTTON: rgb(50, 30, 4),
-    BG_BUTTON_HOVER: rgb(92, 56, 10),
-    BORDER_SUBTLE: rgb(104, 62, 12),
-    BORDER_DARK: rgb(0, 0, 0),
-    FRAME: rgb(255, 176, 0),
-    TEXT_PRIMARY: rgb(255, 206, 84),
-    TEXT_SECONDARY: rgb(222, 150, 30),
-    TEXT_MUTED: rgb(150, 96, 20),
-    ACCENT: rgb(255, 238, 176),
-    SEND_FILL: rgb(255, 176, 0),
-    SEND_FILL_PRE: rgb(255, 120, 40),
-    MUTE_RED: rgb(255, 90, 40),
-    SOLO_YELLOW: rgb(255, 230, 120),
-    MONITOR: rgb(255, 200, 90),
-    ARM_RED: rgb(255, 70, 30),
-    PLAY_GREEN: rgb(255, 190, 40),
-    INSTRUMENT_VIOLET: rgb(232, 160, 80),
-    METER_GREEN: rgb(255, 176, 0),
-    METER_YELLOW: rgb(255, 222, 100),
-    METER_RED: rgb(255, 80, 30),
-};
-
-/// 16-color home computer: blue screen, white text, bright primaries
-const BASIC: Palette = Palette {
-    BG_APP: rgb(0, 0, 96),
-    BG_DEEP: rgb(0, 0, 136),
-    BG_LCD: rgb(0, 0, 56),
-    BG_PANEL: rgb(0, 0, 170),
-    BG_STRIP: rgb(16, 16, 190),
-    BG_STRIP_SELECTED: rgb(0, 110, 170),
-    BG_LANE_SELECTED: rgb(20, 20, 186),
-    BG_SLOT: rgb(0, 0, 110),
-    BG_SLOT_HOVER: rgb(40, 40, 220),
-    BG_HEADER: rgb(0, 0, 150),
-    BG_BUTTON: rgb(40, 40, 200),
-    BG_BUTTON_HOVER: rgb(80, 80, 240),
-    BORDER_SUBTLE: rgb(85, 85, 255),
-    BORDER_DARK: rgb(0, 0, 0),
-    FRAME: rgb(255, 255, 255),
-    TEXT_PRIMARY: rgb(255, 255, 255),
-    TEXT_SECONDARY: rgb(85, 255, 255),
-    TEXT_MUTED: rgb(170, 170, 255),
-    ACCENT: rgb(255, 255, 85),
-    SEND_FILL: rgb(85, 255, 85),
-    SEND_FILL_PRE: rgb(255, 85, 255),
-    MUTE_RED: rgb(255, 85, 85),
-    SOLO_YELLOW: rgb(255, 255, 85),
-    MONITOR: rgb(85, 255, 255),
-    ARM_RED: rgb(255, 85, 85),
-    PLAY_GREEN: rgb(85, 255, 85),
-    INSTRUMENT_VIOLET: rgb(255, 85, 255),
-    METER_GREEN: rgb(85, 255, 85),
-    METER_YELLOW: rgb(255, 255, 85),
-    METER_RED: rgb(255, 85, 85),
-};
+/// Lavender frames, teal buttons, gold cursor
+const INDIGO: Palette =
+    retro_palette([36, 36, 42], [124, 116, 168], [64, 104, 116], [222, 220, 230], [222, 188, 104]);
+/// Moss frames, brick buttons, cream cursor
+const MOSS: Palette =
+    retro_palette([37, 37, 35], [112, 134, 92], [128, 82, 66], [214, 216, 200], [226, 206, 130]);
+/// Dusty teal frames, plum buttons, rose cursor
+const NIGHT: Palette =
+    retro_palette([32, 33, 37], [78, 128, 134], [102, 68, 110], [214, 222, 226], [214, 132, 168]);
+/// Tan frames, slate-blue buttons, orange cursor
+const SEPIA: Palette =
+    retro_palette([40, 38, 35], [140, 116, 84], [72, 90, 118], [230, 218, 198], [226, 160, 92]);
+/// Steel-blue frames, rust buttons, mint cursor
+const SLATE: Palette =
+    retro_palette([35, 37, 43], [104, 120, 160], [128, 84, 62], [222, 226, 234], [130, 206, 170]);
 
 /// The look of the whole app
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,30 +175,34 @@ pub enum Skin {
     #[default]
     Navy,
     Indigo,
-    Handheld,
-    Arcade,
-    Amber,
-    Basic,
+    #[serde(alias = "Handheld")]
+    Moss,
+    #[serde(alias = "Arcade")]
+    Night,
+    #[serde(alias = "Amber")]
+    Sepia,
+    #[serde(alias = "Basic")]
+    Slate,
 }
 
 impl Skin {
     pub const ALL: [Skin; 6] = [
         Skin::Navy,
         Skin::Indigo,
-        Skin::Handheld,
-        Skin::Arcade,
-        Skin::Amber,
-        Skin::Basic,
+        Skin::Moss,
+        Skin::Night,
+        Skin::Sepia,
+        Skin::Slate,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Skin::Navy => "ネイビー",
             Skin::Indigo => "レトロ：紫紺",
-            Skin::Handheld => "レトロ：液晶グリーン",
-            Skin::Arcade => "レトロ：アーケード",
-            Skin::Amber => "レトロ：アンバー",
-            Skin::Basic => "レトロ：ブルースクリーン",
+            Skin::Moss => "レトロ：苔",
+            Skin::Night => "レトロ：夜光",
+            Skin::Sepia => "レトロ：セピア",
+            Skin::Slate => "レトロ：スレート",
         }
     }
 
@@ -306,10 +210,10 @@ impl Skin {
         match self {
             Skin::Navy => &MODERN,
             Skin::Indigo => &INDIGO,
-            Skin::Handheld => &HANDHELD,
-            Skin::Arcade => &ARCADE,
-            Skin::Amber => &AMBER,
-            Skin::Basic => &BASIC,
+            Skin::Moss => &MOSS,
+            Skin::Night => &NIGHT,
+            Skin::Sepia => &SEPIA,
+            Skin::Slate => &SLATE,
         }
     }
 }
@@ -323,11 +227,6 @@ pub fn current_skin() -> Skin {
 /// A retro game skin is on
 pub fn retro() -> bool {
     current_skin() != Skin::Navy
-}
-
-/// CRT scanlines over the whole window
-pub fn scanlines() -> bool {
-    matches!(current_skin(), Skin::Arcade | Skin::Amber)
 }
 
 fn palette() -> &'static Palette {
@@ -591,7 +490,7 @@ fn retro_frame(p: &Painter, rect: Rect, lit: bool) {
         return;
     }
     let line = if lit { S1Colors::ACCENT() } else { S1Colors::FRAME() };
-    p.rect_stroke(rect, z, Stroke::new(1.0_f32, Color32::BLACK), StrokeKind::Inside);
+    p.rect_stroke(rect, z, Stroke::new(1.0_f32, S1Colors::BORDER_DARK()), StrokeKind::Inside);
     p.rect_stroke(rect.shrink(1.0), z, Stroke::new(2.0_f32, line), StrokeKind::Inside);
     if lit {
         // Cursor notches in the corners
@@ -647,13 +546,13 @@ fn paint_button(p: &Painter, rect: Rect, bg: Color32, line: Color32) {
 /// Raised pixel block: black outline, light top-left edge, dark bottom-right edge.
 fn bevel_box(p: &Painter, rect: Rect, fill: Color32) {
     let z = CornerRadius::ZERO;
-    p.rect_filled(rect, z, Color32::BLACK);
+    p.rect_filled(rect, z, S1Colors::BORDER_DARK());
     let inner = rect.shrink(1.0);
     p.rect_filled(inner, z, mix_color(fill, Color32::BLACK, 0.45));
     p.rect_filled(
         Rect::from_min_max(inner.min, inner.max - Vec2::splat(1.0)),
         z,
-        mix_color(fill, Color32::WHITE, 0.35),
+        mix_color(fill, Color32::WHITE, 0.18),
     );
     p.rect_filled(
         Rect::from_min_max(inner.min + Vec2::splat(1.0), inner.max - Vec2::splat(1.0)),
@@ -1401,7 +1300,11 @@ pub fn s1_vertical_fader(
             // Pixel block cap with grip lines
             let z = CornerRadius::ZERO;
             painter.rect_filled(cap.translate(Vec2::splat(2.0)), z, Color32::BLACK);
-            let fill = if lit { S1Colors::ACCENT() } else { rgb(196, 198, 220) };
+            let fill = if lit {
+                S1Colors::ACCENT()
+            } else {
+                mix_color(S1Colors::FRAME(), S1Colors::TEXT_PRIMARY(), 0.45)
+            };
             bevel_box(painter, cap, fill);
             for dy in [-6.0, -3.0, 3.0, 6.0] {
                 painter.hline(

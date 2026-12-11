@@ -2386,19 +2386,6 @@ impl eframe::App for LightningDawApp {
         if crate::theme::current_skin() != self.prefs.skin {
             set_skin(ctx, self.prefs.skin);
         }
-        if crate::theme::scanlines() {
-            let screen = ctx.screen_rect();
-            let p = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Debug,
-                egui::Id::new("scanlines"),
-            ));
-            let line = Stroke::new(1.0_f32, Color32::from_black_alpha(46));
-            let mut y = screen.top() + 0.5;
-            while y < screen.bottom() {
-                p.hline(screen.x_range(), y, line);
-                y += 3.0;
-            }
-        }
 
         self.drain_pending_drops();
         if self.instantiate_pending {
