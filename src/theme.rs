@@ -1320,9 +1320,22 @@ pub fn s1_db_drag(ui: &mut Ui, db: &mut f32, min: f32, max: f32, font_size: f32)
     .inner
 }
 
+/// Fader column without a scale (narrow strips): groove, cap overhanging by 3 px a side.
 pub const FADER_W: f32 = 22.0;
+/// Left gutter of the scaled fader: dB numbers (right-aligned) and tick marks.
 pub const FADER_SCALE_W: f32 = 15.0;
+/// Cap column of the scaled fader, wide enough for "+10.0" on the cap screen.
+const FADER_CAP_COL_W: f32 = 32.0;
 const FADER_CAP_H: f32 = 20.0;
+
+/// Width `s1_vertical_fader` takes up.
+pub fn fader_total_w(show_scale: bool) -> f32 {
+    if show_scale {
+        FADER_SCALE_W + FADER_CAP_COL_W
+    } else {
+        FADER_W
+    }
+}
 
 /// Studio One style channel fader: thin groove, light cap, mixer taper.
 /// Shift = fine, Ctrl+click / double-click = 0 dB, wheel = 0.5 dB steps.
@@ -1332,10 +1345,16 @@ pub fn s1_vertical_fader(
     height: f32,
     show_scale: bool,
 ) -> Response {
-    let total_w = FADER_W + if show_scale { FADER_SCALE_W } else { 0.0 };
+    // Scaled: [numbers + ticks | groove and cap]; the cap never reaches into the gutter, so the
+    // numbers stay readable. Unscaled: just the groove column.
+    let total_w = fader_total_w(show_scale);
     let (full_rect, mut response) =
         ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click_and_drag());
-    let fader_rect = Rect::from_min_size(full_rect.min, Vec2::new(FADER_W, height));
+    let gutter_w = if show_scale { FADER_SCALE_W } else { 0.0 };
+    let fader_rect = Rect::from_min_max(
+        Pos2::new(full_rect.left() + gutter_w, full_rect.top()),
+        full_rect.right_bottom(),
+    );
     let travel = (height - FADER_CAP_H).max(1.0);
 
     let ctrl = ui.input(|i| i.modifiers.command);
@@ -1387,27 +1406,31 @@ pub fn s1_vertical_fader(
             } else {
                 S1Colors::TEXT_MUTED()
             };
-            painter.line_segment(
-                [
-                    Pos2::new(groove_x - 9.0, y),
-                    Pos2::new(groove_x - 4.0, y),
-                ],
-                Stroke::new(1.0_f32, col),
-            );
             if show_scale {
+                // Tick on the gutter's inner edge, number right-aligned before it
+                let tick_x = full_rect.left() + gutter_w;
+                painter.line_segment(
+                    [Pos2::new(tick_x - 3.0, y), Pos2::new(tick_x, y)],
+                    Stroke::new(1.0_f32, col),
+                );
                 painter.text(
-                    Pos2::new(fader_rect.right() + 1.0, y),
-                    Align2::LEFT_CENTER,
+                    Pos2::new(tick_x - 5.0, y),
+                    Align2::RIGHT_CENTER,
                     label,
                     FontId::proportional(8.0),
                     col,
+                );
+            } else {
+                painter.line_segment(
+                    [Pos2::new(groove_x - 9.0, y), Pos2::new(groove_x - 4.0, y)],
+                    Stroke::new(1.0_f32, col),
                 );
             }
         }
 
         let cap_y = egui::lerp(bottom..=top, fader_db_to_norm(*volume_db));
         let lit = response.dragged() || response.hovered();
-        let cap_w = if show_scale { 37.0 } else { FADER_W + 6.0 };
+        let cap_w = if show_scale { FADER_CAP_COL_W } else { FADER_W + 6.0 };
         let cap = Rect::from_center_size(Pos2::new(groove_x, cap_y), Vec2::new(cap_w, FADER_CAP_H));
         paint_fader_monitor(painter, cap, *volume_db, lit);
     }
@@ -1474,18 +1497,6 @@ fn paint_fader_monitor(p: &Painter, cap: Rect, db: f32, lit: bool) {
         galley,
         ink,
     );
-
-    // Where the level sits on the scale
-    let y = cap.center().y;
-    p.add(Shape::convex_polygon(
-        vec![
-            Pos2::new(cap.left() - 4.0, y),
-            Pos2::new(cap.left(), y - 3.0),
-            Pos2::new(cap.left(), y + 3.0),
-        ],
-        bezel,
-        Stroke::NONE,
-    ));
 }
 
 pub const METER_W: f32 = 11.0;

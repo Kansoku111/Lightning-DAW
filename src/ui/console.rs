@@ -8,7 +8,7 @@ use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
     s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, s1_frame, mix_color, tame, text_on, S1Colors,
-    S1Icon, CARD_GAP, CARD_R, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
+    S1Icon, CARD_GAP, CARD_R, fader_total_w, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
     add_track_menu, group_menu, insert_rack, instrument_slot, plugin_pick_menu,
@@ -606,7 +606,7 @@ fn draw_channel_strip(
     // Fader + meter, centered in the strip
     let show_scale = !narrow;
     let meter_w = if is_master { METER_W_WIDE } else { METER_W };
-    let group_w = FADER_W + if show_scale { FADER_SCALE_W } else { 0.0 } + 3.0 + meter_w;
+    let group_w = fader_total_w(show_scale) + 3.0 + meter_w;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(((w - group_w) * 0.5).max(0.0).floor());
