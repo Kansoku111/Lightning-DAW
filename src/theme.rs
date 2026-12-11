@@ -174,14 +174,10 @@ const SLATE: Palette =
 pub enum Skin {
     Navy,
     Indigo,
-    #[serde(alias = "Handheld")]
     Moss,
     #[default]
-    #[serde(alias = "Arcade")]
     Night,
-    #[serde(alias = "Amber")]
     Sepia,
-    #[serde(alias = "Basic")]
     Slate,
 }
 
@@ -218,7 +214,8 @@ impl Skin {
     }
 }
 
-static SKIN: AtomicU8 = AtomicU8::new(3);
+/// Index into `Skin::ALL`, which lists the skins in declaration order
+static SKIN: AtomicU8 = AtomicU8::new(Skin::Night as u8);
 
 pub fn current_skin() -> Skin {
     Skin::ALL[SKIN.load(Ordering::Relaxed) as usize % Skin::ALL.len()]
@@ -296,8 +293,7 @@ pub const S1_TRACK_PALETTE: [[u8; 3]; 12] = [
 
 /// Switches the skin (fonts included).
 pub fn set_skin(ctx: &egui::Context, skin: Skin) {
-    let index = Skin::ALL.iter().position(|s| *s == skin).unwrap_or(0);
-    SKIN.store(index as u8, Ordering::Relaxed);
+    SKIN.store(skin as u8, Ordering::Relaxed);
     install_fonts(ctx);
     apply_studio_one_theme(ctx);
 }
