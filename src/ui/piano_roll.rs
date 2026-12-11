@@ -33,7 +33,7 @@ const TOOLBAR_H: f32 = 26.0;
 const RULER_H: f32 = 18.0;
 const KEYS_W: f32 = 46.0;
 /// The track list left of the keys
-const LIST_W: f32 = 96.0;
+const LIST_W: f32 = 112.0;
 const LIST_ROW_H: f32 = 22.0;
 /// Default height of a lane under the notes
 const VEL_H: f32 = 58.0;
@@ -2608,7 +2608,7 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
                 Vec2::new(15.0, LIST_ROW_H - 8.0),
             )
         };
-        let (m, s) = (button(2.0), button(1.0));
+        let (o, m, s) = (button(3.0), button(2.0), button(1.0));
         let name_room = Rect::from_min_max(row.min + Vec2::new(10.0, 0.0), Pos2::new(m.left() - 2.0, row.bottom()));
         ui.painter_at(name_room.intersect(rect)).text(
             Pos2::new(name_room.left(), row.center().y),
@@ -2617,6 +2617,32 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
             FontId::proportional(10.5),
             if current { pal.text } else { pal.text_dim },
         );
+        // O: this track on / off the onion skin (the one being edited is always shown)
+        {
+            let b = ui.interact(o.intersect(rect), Id::new(("pr_list", id, "o")), Sense::click());
+            let on = layered && !current;
+            p.rect_filled(o, crate::theme::rad(2), if on { c } else { pal.button });
+            p.text(
+                o.center(),
+                Align2::CENTER_CENTER,
+                "O",
+                FontId::proportional(9.0),
+                if on {
+                    Color32::BLACK
+                } else if current {
+                    pal.text_dim.gamma_multiply(0.35)
+                } else {
+                    pal.text_dim
+                },
+            );
+            if b.clicked() && !current {
+                if layered {
+                    onion.retain(|x| *x != id);
+                } else {
+                    onion.push(id);
+                }
+            }
+        }
         for (r, on, label, col, key) in [
             (m, t.mute, "M", S1Colors::MUTE_RED(), "m"),
             (s, t.solo, "S", S1Colors::SOLO_YELLOW(), "s"),
@@ -3172,12 +3198,14 @@ mod lane_tests {
         engine: &AudioEngine,
         time: &mut f64,
         events: Vec<Event>,
+        modifiers: Modifiers,
     ) -> Vec<UiAction> {
         *time += 1.0 / 60.0;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, WIN_H))),
             time: Some(*time),
             events,
+            modifiers,
             ..Default::default()
         };
         let mut actions = Vec::new();
@@ -3197,6 +3225,8 @@ mod lane_tests {
         engine: AudioEngine,
         time: f64,
         actions: Vec<UiAction>,
+        /// Keys held during the coming frames
+        mods: Modifiers,
     }
 
     impl Editor {
@@ -3220,6 +3250,7 @@ mod lane_tests {
                 engine,
                 time: 0.0,
                 actions: Vec::new(),
+                mods: Modifiers::NONE,
             };
             // The first frames only learn where the widgets are
             for _ in 0..3 {
@@ -3229,7 +3260,7 @@ mod lane_tests {
         }
 
         fn step(&mut self, events: Vec<Event>) {
-            let actions = frame(&self.ctx, &mut self.session, &mut self.st, &self.engine, &mut self.time, events);
+            let actions = frame(&self.ctx, &mut self.session, &mut self.st, &self.engine, &mut self.time, events, self.mods);
             self.actions.extend(actions);
         }
 
@@ -3312,6 +3343,111 @@ mod lane_tests {
     }
 
     const BUTTON_1_8: usize = 2;
+
+    /// A second instrument track (id 2) with one note, pitch 72 at beat 0.
+    fn add_second_track(ed: &mut Editor) {
+        let mut track = Track::new(2, "Bass", TrackKind::Instrument);
+        let mut part = Clip::new(
+            2,
+            "Part",
+            ClipContent::Midi { notes: vec![MidiNote::new(72, 0.0, 1.0, 100)] },
+        );
+        part.length = 4.0;
+        track.clips.push(part);
+        ed.session.tracks.push(track);
+        for _ in 0..3 {
+            ed.step(Vec::new());
+        }
+    }
+
+    /// The onion button of track list row `k` (the left one of the three on the right).
+    fn onion_button(k: usize) -> Pos2 {
+        let right = LIST_W - 1.0;
+        Pos2::new(right - 18.0 * 3.0 + 7.5, TOOLBAR_H + k as f32 * LIST_ROW_H + LIST_ROW_H / 2.0)
+    }
+
+    fn row_name(k: usize) -> Pos2 {
+        Pos2::new(14.0, TOOLBAR_H + k as f32 * LIST_ROW_H + LIST_ROW_H / 2.0)
+    }
+
+    #[test]
+    fn the_onion_button_puts_the_track_on_and_off_the_onion_skin() {
+        let mut ed = Editor::new();
+        add_second_track(&mut ed);
+        assert!(ed.session.onion.is_empty());
+        ed.click(onion_button(1));
+        assert_eq!(ed.session.onion, vec![2]);
+        ed.click(onion_button(1));
+        assert!(ed.session.onion.is_empty());
+    }
+
+    #[test]
+    fn the_onion_button_does_not_switch_the_track() {
+        let mut ed = Editor::new();
+        add_second_track(&mut ed);
+        ed.click(onion_button(1));
+        ed.step(Vec::new());
+        assert_eq!(ed.session.onion, vec![2]);
+        assert_eq!(ed.st.track, Some(1));
+        assert!(ed.st.switch_to.is_none());
+        assert!(!ed.actions.iter().any(|a| matches!(a, UiAction::SelectTrack(_))));
+        // The row itself still switches
+        ed.click(row_name(1));
+        ed.step(Vec::new());
+        assert_eq!(ed.st.track, Some(2));
+        assert!(ed.actions.iter().any(|a| matches!(a, UiAction::SelectTrack(2))));
+    }
+
+    #[test]
+    fn the_onion_button_of_the_edited_track_does_nothing() {
+        let mut ed = Editor::new();
+        add_second_track(&mut ed);
+        ed.click(onion_button(0));
+        assert!(ed.session.onion.is_empty());
+        assert_eq!(ed.st.track, Some(1));
+        assert!(ed.st.switch_to.is_none());
+    }
+
+    #[test]
+    fn ctrl_and_shift_click_on_a_row_still_set_the_onion_skin() {
+        let mut ed = Editor::new();
+        add_second_track(&mut ed);
+        let at = row_name(1);
+        for (modifiers, expect) in [
+            (Modifiers::COMMAND, vec![2]),
+            (Modifiers::COMMAND, vec![]),
+            (Modifiers::SHIFT, vec![2]),
+        ] {
+            ed.mods = modifiers;
+            ed.click(at);
+            assert_eq!(ed.session.onion, expect);
+            assert_eq!(ed.st.track, Some(1));
+        }
+    }
+
+    #[test]
+    fn onion_skin_notes_are_not_selected_or_edited_by_clicks_and_drags() {
+        let mut ed = Editor::new();
+        add_second_track(&mut ed);
+        ed.session.onion = vec![2];
+        ed.step(Vec::new());
+        let own = ed.notes();
+        let ghost = ed.cell(0.5, 72);
+        // Click: nothing of this track is selected, no note changes
+        ed.click(ghost);
+        ed.step(Vec::new());
+        assert!(ed.st.selected.items().is_empty());
+        assert_eq!(ed.notes(), own);
+        // Drag across it: the ghost is not moved either
+        ed.drag_in(ghost, ghost + Vec2::new(40.0, -20.0), 4);
+        let moved = match &ed.session.tracks[1].clips[0].content {
+            ClipContent::Midi { notes } => notes.clone(),
+            _ => Vec::new(),
+        };
+        assert_eq!(moved, vec![MidiNote::new(72, 0.0, 1.0, 100)]);
+        assert_eq!(ed.notes(), own);
+        assert!(ed.st.selected.items().is_empty());
+    }
 
     #[test]
     fn the_grid_button_sets_the_grid_and_the_pen_length_and_the_pen_places_that_long_a_note() {
@@ -3433,8 +3569,8 @@ mod lane_tests {
     fn a_velocity_drag_that_crosses_the_border_leaves_the_border_alone() {
         let mut ed = Editor::new();
         let top = ed.lanes_top();
-        let start = Pos2::new(144.0, top + 30.0);
-        let end = Pos2::new(144.0, top - 40.0);
+        let start = Pos2::new(LIST_W + KEYS_W, top + 30.0);
+        let end = Pos2::new(LIST_W + KEYS_W, top - 40.0);
         // In steps, so the pointer rests inside the border's reach on the way up
         ed.drag_in(start, end, 12);
         assert_eq!(ed.st.lane_heights, vec![VEL_H]);
