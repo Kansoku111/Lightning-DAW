@@ -179,11 +179,11 @@ pub fn track_color_swatches(ui: &mut Ui, color: &mut [u8; 3]) -> bool {
         for swatch in crate::theme::S1_TRACK_PALETTE {
             let c = egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
             let (r, resp) = ui.allocate_exact_size(egui::Vec2::new(18.0, 18.0), egui::Sense::click());
-            ui.painter().rect_filled(r, egui::CornerRadius::same(2), c);
+            ui.painter().rect_filled(r, crate::theme::rad(2), c);
             if *color == swatch {
                 ui.painter().rect_stroke(
                     r,
-                    egui::CornerRadius::same(2),
+                    crate::theme::rad(2),
                     egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
                     egui::StrokeKind::Inside,
                 );
@@ -250,6 +250,8 @@ impl Default for BrowserState {
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
+    /// Switch between the navy and the retro game skin
+    ToggleRetroSkin,
     /// Make this the current track (keeps a multi-selection it belongs to)
     SelectTrack(TrackId),
     /// A click on a track: Ctrl adds / removes it, Shift selects a range
@@ -415,7 +417,7 @@ pub fn plugin_pick_menu(
 ) -> Option<PluginDescriptor> {
     ui.set_min_width(210.0);
     if !plugins.iter().any(|p| kind.accepts(p)) {
-        ui.label(RichText::new("プラグインなし").color(S1Colors::TEXT_MUTED));
+        ui.label(RichText::new("プラグインなし").color(S1Colors::TEXT_MUTED()));
         return None;
     }
     let id = egui::Id::new("plugin_pick_query");
@@ -451,7 +453,7 @@ pub fn rack_header(ui: &mut Ui, title: &str, add_menu: impl FnOnce(&mut Ui)) {
         ui.label(
             RichText::new(title)
                 .size(9.5)
-                .color(S1Colors::TEXT_SECONDARY),
+                .color(S1Colors::TEXT_SECONDARY()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             flat_widgets(ui);
@@ -564,7 +566,7 @@ pub fn insert_rack(
             ins.enabled,
             !ins.deactivated,
             open_editor_ids.contains(&ins.id),
-            S1Colors::ACCENT,
+            S1Colors::ACCENT(),
         );
         let insert_id = ins.id;
         if slot.power_clicked {
@@ -610,7 +612,7 @@ pub fn insert_rack(
     // The slot leaves a faded gap and follows the pointer up and down
     let home = rects[from];
     ui.painter()
-        .rect_filled(home, 2.0, S1Colors::BG_PANEL.gamma_multiply(0.7));
+        .rect_filled(home, 2.0, S1Colors::BG_PANEL().gamma_multiply(0.7));
     let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
     let top = rects[0].top();
     let bottom = rects[rects.len() - 1].bottom() - home.height();
@@ -626,13 +628,13 @@ pub fn insert_rack(
             g if g == rects.len() => rects[g - 1].bottom(),
             g => (rects[g - 1].bottom() + rects[g].top()) * 0.5,
         };
-        layer.hline(home.x_range(), y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT));
+        layer.hline(home.x_range(), y, egui::Stroke::new(2.0_f32, S1Colors::ACCENT()));
     }
     layer.rect(
         ghost,
         2.0,
-        S1Colors::BG_SLOT_HOVER,
-        egui::Stroke::new(1.0_f32, S1Colors::ACCENT),
+        S1Colors::BG_SLOT_HOVER(),
+        egui::Stroke::new(1.0_f32, S1Colors::ACCENT()),
         egui::StrokeKind::Inside,
     );
     layer.text(
@@ -640,7 +642,7 @@ pub fn insert_rack(
         egui::Align2::LEFT_CENTER,
         &inserts[from].plugin.name,
         egui::FontId::proportional(10.0),
-        S1Colors::TEXT_PRIMARY,
+        S1Colors::TEXT_PRIMARY(),
     );
 }
 
@@ -657,8 +659,8 @@ pub fn instrument_slot(
     let Some(ins) = instrument else {
         egui::menu::menu_custom_button(
             ui,
-            egui::Button::new(RichText::new("+").size(12.0).color(S1Colors::TEXT_MUTED))
-                .fill(S1Colors::BG_SLOT)
+            egui::Button::new(RichText::new("+").size(12.0).color(S1Colors::TEXT_MUTED()))
+                .fill(S1Colors::BG_SLOT())
                 .min_size(egui::Vec2::new(ui.available_width(), 18.0)),
             |ui| {
                 if let Some(plugin) = plugin_pick_menu(ui, plugins, PickKind::Instruments) {
@@ -675,7 +677,7 @@ pub fn instrument_slot(
         ins.enabled,
         !ins.deactivated,
         editor_open,
-        S1Colors::INSTRUMENT_VIOLET,
+        S1Colors::INSTRUMENT_VIOLET(),
     );
     // Like Studio One's instrument rack, the power button activates / deactivates.
     // (A bypass from older songs is cleared first.)

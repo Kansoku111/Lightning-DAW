@@ -718,8 +718,8 @@ fn run_op(
 /// Back / Next of the step input: a triangle pointing that way.
 fn step_button(ui: &mut Ui, forward: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
-    let bg = if resp.hovered() { S1Colors::BG_SLOT } else { S1Colors::BG_BUTTON };
-    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    let bg = if resp.hovered() { S1Colors::BG_SLOT() } else { S1Colors::BG_BUTTON() };
+    ui.painter().rect_filled(rect, crate::theme::rad(4), bg);
     let c = rect.center();
     let d = if forward { 1.0 } else { -1.0 };
     ui.painter().add(egui::Shape::convex_polygon(
@@ -728,7 +728,7 @@ fn step_button(ui: &mut Ui, forward: bool) -> egui::Response {
             Pos2::new(c.x - 3.0 * d, c.y - 4.5),
             Pos2::new(c.x - 3.0 * d, c.y + 4.5),
         ],
-        S1Colors::TEXT_PRIMARY,
+        S1Colors::TEXT_PRIMARY(),
         Stroke::NONE,
     ));
     resp
@@ -803,9 +803,9 @@ pub fn draw_piano_roll(
 
 
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP);
+    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP());
     let toolbar = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_H));
-    painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER());
 
     let Some(ti) = st
         .track
@@ -875,7 +875,7 @@ pub fn draw_piano_roll(
         (S1Icon::Knife, Tool::Split, "分割"),
         (S1Icon::Monitor, Tool::Listen, "リッスン"),
     ] {
-        if s1_icon_button(&mut lt, icon, st.tool == choice, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+        if s1_icon_button(&mut lt, icon, st.tool == choice, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
             .on_hover_text(command::label(name, Cmd::Tool(choice)))
             .clicked()
         {
@@ -883,7 +883,7 @@ pub fn draw_piano_roll(
         }
     }
     lt.add_space(6.0);
-    if s1_icon_button(&mut lt, S1Icon::List, st.events_shown, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+    if s1_icon_button(&mut lt, S1Icon::List, st.events_shown, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
         .on_hover_text(command::label("イベントリスト", Cmd::EventList))
         .clicked()
     {
@@ -894,10 +894,10 @@ pub fn draw_piano_roll(
     let shape_popup = Id::new("pr_shape");
     lt.painter().rect_filled(
         shape_rect,
-        CornerRadius::same(4),
-        if shape_resp.hovered() { S1Colors::BG_SLOT } else { S1Colors::BG_BUTTON },
+        crate::theme::rad(4),
+        if shape_resp.hovered() { S1Colors::BG_SLOT() } else { S1Colors::BG_BUTTON() },
     );
-    paint_shape(lt.painter(), shape_rect, st.shape, S1Colors::TEXT_PRIMARY);
+    paint_shape(lt.painter(), shape_rect, st.shape, S1Colors::TEXT_PRIMARY());
     if shape_resp.clicked() {
         lt.memory_mut(|m| m.toggle_popup(shape_popup));
     }
@@ -917,7 +917,7 @@ pub fn draw_piano_roll(
     );
     shape_resp.on_hover_text("描く形");
     // Step input, and its Back / Next while it is on
-    if s1_icon_button(&mut lt, S1Icon::Keyboard, st.step.is_some(), S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+    if s1_icon_button(&mut lt, S1Icon::Keyboard, st.step.is_some(), S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
         .on_hover_text("ステップ入力")
         .clicked()
     {
@@ -939,7 +939,7 @@ pub fn draw_piano_roll(
     }
     lt.add_space(8.0);
     let (swatch, _) = lt.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
-    lt.painter().rect_filled(swatch, CornerRadius::same(2), color);
+    lt.painter().rect_filled(swatch, crate::theme::rad(2), color);
     lt.add_space(4.0);
     lt.label(
         RichText::new(match clip_name {
@@ -947,7 +947,7 @@ pub fn draw_piano_roll(
             None => track_name,
         })
             .size(11.5)
-            .color(S1Colors::TEXT_PRIMARY),
+            .color(S1Colors::TEXT_PRIMARY()),
     );
     let mut tb = ui.new_child(
         UiBuilder::new()
@@ -968,7 +968,7 @@ pub fn draw_piano_roll(
             &mut tb,
             label,
             (session.quantize.grid() - g).abs() < 1e-9,
-            S1Colors::ACCENT,
+            S1Colors::ACCENT(),
             Vec2::new(34.0, 18.0),
         )
         .clicked()
@@ -977,7 +977,7 @@ pub fn draw_piano_roll(
         }
     }
     tb.add_space(6.0);
-    if s1_icon_button(&mut tb, S1Icon::Magnet, st.snap, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+    if s1_icon_button(&mut tb, S1Icon::Magnet, st.snap, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
         .on_hover_text(command::label("スナップ", Cmd::Snap))
         .clicked()
     {
@@ -1982,15 +1982,15 @@ pub fn draw_piano_roll(
             r,
             CornerRadius::ZERO,
             if is_black(pitch) {
-                Color32::from_rgb(13, 18, 27)
+                crate::theme::skin(Color32::from_rgb(13, 18, 27), Color32::from_rgb(10, 8, 30))
             } else {
-                Color32::from_rgb(19, 26, 38)
+                crate::theme::skin(Color32::from_rgb(19, 26, 38), Color32::from_rgb(22, 20, 58))
             },
         );
         if pitch % 12 == 0 {
             gp.line_segment(
                 [r.left_bottom(), r.right_bottom()],
-                Stroke::new(1.0_f32, Color32::from_rgb(46, 62, 84)),
+                Stroke::new(1.0_f32, crate::theme::skin(Color32::from_rgb(46, 62, 84), Color32::from_rgb(44, 40, 104))),
             );
         }
     }
@@ -2006,11 +2006,11 @@ pub fn draw_piano_roll(
         let b = k as f64 * sub;
         let x = x_of(b);
         let col = if (b / BEATS_PER_BAR).fract().abs() < 1e-9 {
-            Color32::from_rgb(58, 78, 102)
+            crate::theme::skin(Color32::from_rgb(58, 78, 102), Color32::from_rgb(96, 90, 190))
         } else if b.fract().abs() < 1e-9 {
-            Color32::from_rgb(38, 52, 70)
+            crate::theme::skin(Color32::from_rgb(38, 52, 70), Color32::from_rgb(58, 54, 130))
         } else {
-            Color32::from_rgb(28, 39, 54)
+            crate::theme::skin(Color32::from_rgb(28, 39, 54), Color32::from_rgb(36, 34, 90))
         };
         gp.line_segment(
             [Pos2::new(x, grid.top()), Pos2::new(x, grid.bottom())],
@@ -2042,7 +2042,7 @@ pub fn draw_piano_roll(
     for (n, c, _) in &ghosts {
         let r = note_rect(n);
         if r.intersects(grid) {
-            gp.rect_filled(r, CornerRadius::same(1), c.gamma_multiply(0.28));
+            gp.rect_filled(r, crate::theme::rad(1), c.gamma_multiply(0.28));
         }
     }
     // Notes
@@ -2057,18 +2057,18 @@ pub fn draw_piano_roll(
                 && !parts.iter().any(|p| p.id == id && p.contains(n.start))
         });
         let vel_t = n.velocity as f32 / 127.0;
-        let mut fill = mix_color(mix_color(color, S1Colors::BG_DEEP, 0.55), color, vel_t);
+        let mut fill = mix_color(mix_color(color, S1Colors::BG_DEEP(), 0.55), color, vel_t);
         if !inside {
-            fill = mix_color(fill, S1Colors::BG_DEEP, 0.6);
+            fill = mix_color(fill, S1Colors::BG_DEEP(), 0.6);
         }
         let selected = st.selected.contains(&i);
         if selected {
             fill = mix_color(fill, Color32::WHITE, 0.35);
         }
-        gp.rect_filled(r, CornerRadius::same(1), fill);
+        gp.rect_filled(r, crate::theme::rad(1), fill);
         gp.rect_stroke(
             r,
-            CornerRadius::same(1),
+            crate::theme::rad(1),
             if selected {
                 Stroke::new(1.0_f32, Color32::WHITE)
             } else {
@@ -2079,7 +2079,7 @@ pub fn draw_piano_roll(
         if st.erasing.contains(&i) {
             gp.rect_filled(
                 r,
-                CornerRadius::same(1),
+                crate::theme::rad(1),
                 Color32::from_rgba_unmultiplied(20, 20, 24, 190),
             );
         }
@@ -2091,7 +2091,7 @@ pub fn draw_piano_roll(
     if let Some(n) = ghost {
         gp.rect_stroke(
             note_rect(&n),
-            CornerRadius::same(1),
+            crate::theme::rad(1),
             Stroke::new(1.0_f32, color.gamma_multiply(0.7)),
             StrokeKind::Inside,
         );
@@ -2114,7 +2114,7 @@ pub fn draw_piano_roll(
         let col = if tool == Tool::Eraser {
             Color32::from_rgb(230, 90, 80)
         } else {
-            S1Colors::ACCENT
+            S1Colors::ACCENT()
         };
         gp.rect_filled(band, CornerRadius::ZERO, col.gamma_multiply(0.12));
         gp.rect_stroke(band, CornerRadius::ZERO, Stroke::new(1.0_f32, col), StrokeKind::Inside);
@@ -2132,14 +2132,14 @@ pub fn draw_piano_roll(
                 Rect::from_min_size(r.min, Vec2::new(keys.width() * 0.62, row_h)),
                 CornerRadius::ZERO,
                 if down {
-                    S1Colors::ACCENT
+                    S1Colors::ACCENT()
                 } else {
                     Color32::from_rgb(18, 24, 34)
                 },
             );
         } else {
             if down {
-                kp.rect_filled(r, CornerRadius::ZERO, S1Colors::ACCENT);
+                kp.rect_filled(r, CornerRadius::ZERO, S1Colors::ACCENT());
             }
             if matches!(pitch % 12, 0 | 5) {
                 kp.line_segment(
@@ -2161,7 +2161,7 @@ pub fn draw_piano_roll(
 
     // Velocity lane
     let vp = ui.painter_at(vel);
-    vp.rect_filled(vel, CornerRadius::ZERO, S1Colors::BG_LCD);
+    vp.rect_filled(vel, CornerRadius::ZERO, S1Colors::BG_LCD());
     for (i, n) in notes.iter().enumerate().filter(|_| vel_shown) {
         let x = x_of(clip_start + n.start);
         if x < vel.left() - 4.0 || x > vel.right() + 4.0 {
@@ -2199,7 +2199,7 @@ pub fn draw_piano_roll(
             Pos2::new(keys.right(), full.bottom()),
         ),
         CornerRadius::ZERO,
-        S1Colors::BG_HEADER,
+        S1Colors::BG_HEADER(),
     );
     // What each lane shows, picked at its left
     for (k, (view, r)) in lane_rects.iter().enumerate() {
@@ -2218,7 +2218,7 @@ pub fn draw_piano_roll(
 
     // Ruler
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    rp.rect_filled(ruler, CornerRadius::ZERO, S1Colors::BG_HEADER());
     for p in &parts {
         let bar = Rect::from_min_max(
             Pos2::new(x_of(p.start), ruler.bottom() - 3.0),
@@ -2234,7 +2234,7 @@ pub fn draw_piano_roll(
             Pos2::new(keys.right(), ruler.bottom()),
         ),
         CornerRadius::ZERO,
-        S1Colors::BG_HEADER,
+        S1Colors::BG_HEADER(),
     );
 
     // Where step input puts the next note
@@ -2243,7 +2243,7 @@ pub fn draw_piano_roll(
         if x >= grid.left() && x <= grid.right() {
             painter.line_segment(
                 [Pos2::new(x, ruler.top()), Pos2::new(x, grid.bottom())],
-                Stroke::new(2.0_f32, S1Colors::ACCENT.gamma_multiply(0.8)),
+                Stroke::new(2.0_f32, S1Colors::ACCENT().gamma_multiply(0.8)),
             );
         }
     }
@@ -2291,7 +2291,7 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
     let p = ui.painter_at(rect);
     let modifiers = ui.input(|i| i.modifiers);
     let mut onion = session.onion.clone();
-    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER());
     let rows = order.len() as f32 * LIST_ROW_H;
     if ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| rect.contains(h)) {
         st.list_scroll -= ui.input(|i| i.smooth_scroll_delta.y);
@@ -2310,9 +2310,9 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
         let current = st.track == Some(id);
         let resp = ui.interact(row.intersect(rect), Id::new(("pr_list", id)), Sense::click());
         if current {
-            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_STRIP_SELECTED);
+            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_STRIP_SELECTED());
         } else if resp.hovered() {
-            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_SLOT);
+            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_SLOT());
         }
         let c = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
         p.rect_filled(
@@ -2338,20 +2338,20 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
             Align2::LEFT_CENTER,
             &t.name,
             FontId::proportional(10.5),
-            if current { S1Colors::TEXT_PRIMARY } else { S1Colors::TEXT_SECONDARY },
+            if current { S1Colors::TEXT_PRIMARY() } else { S1Colors::TEXT_SECONDARY() },
         );
         for (r, on, label, col, key) in [
-            (m, t.mute, "M", S1Colors::MUTE_RED, "m"),
-            (s, t.solo, "S", S1Colors::SOLO_YELLOW, "s"),
+            (m, t.mute, "M", S1Colors::MUTE_RED(), "m"),
+            (s, t.solo, "S", S1Colors::SOLO_YELLOW(), "s"),
         ] {
             let b = ui.interact(r.intersect(rect), Id::new(("pr_list", id, key)), Sense::click());
-            p.rect_filled(r, CornerRadius::same(2), if on { col } else { S1Colors::BG_BUTTON });
+            p.rect_filled(r, crate::theme::rad(2), if on { col } else { S1Colors::BG_BUTTON() });
             p.text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(9.0),
-                if on { Color32::BLACK } else { S1Colors::TEXT_SECONDARY },
+                if on { Color32::BLACK } else { S1Colors::TEXT_SECONDARY() },
             );
             if b.clicked() {
                 if key == "m" {
@@ -2392,7 +2392,7 @@ fn event_list(
     color: Color32,
 ) -> Option<usize> {
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_PANEL);
+    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_PANEL());
     let mut order: Vec<usize> = (0..notes.len()).collect();
     order.sort_by(|&a, &b| {
         notes[a].start.total_cmp(&notes[b].start).then(notes[a].pitch.cmp(&notes[b].pitch))
@@ -2458,7 +2458,7 @@ fn event_list(
                     if c == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
                     text,
                     FontId::monospace(10.5),
-                    if selected { S1Colors::TEXT_PRIMARY } else { S1Colors::TEXT_SECONDARY },
+                    if selected { S1Colors::TEXT_PRIMARY() } else { S1Colors::TEXT_SECONDARY() },
                 );
             }
             let resp = ui.interact(r.intersect(rows), Id::new(("pr_event", i, c)), Sense::click());
@@ -2538,7 +2538,7 @@ fn event_list(
     // The last row: a note name adds a note at the song cursor
     p.line_segment(
         [Pos2::new(rect.left(), add_row.top()), Pos2::new(rect.right(), add_row.top())],
-        Stroke::new(1.0_f32, S1Colors::BG_HEADER),
+        Stroke::new(1.0_f32, S1Colors::BG_HEADER()),
     );
     let at = playhead.max(0.0);
     p.text(
@@ -2546,7 +2546,7 @@ fn event_list(
         Align2::LEFT_CENTER,
         bbt_text(at),
         FontId::monospace(10.5),
-        S1Colors::TEXT_MUTED,
+        S1Colors::TEXT_MUTED(),
     );
     let r = Rect::from_min_max(
         Pos2::new(rect.left() + edges[1] - 3.0, add_row.top() + 2.0),

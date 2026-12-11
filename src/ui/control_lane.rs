@@ -301,10 +301,10 @@ pub fn control_lane(
 
     // ---- Painting ----
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_LCD);
+    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_LCD());
     if lane == Lane::Bend {
         let y = value_y(lane, rect, 0.0);
-        p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, S1Colors::BG_HEADER));
+        p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, S1Colors::BG_HEADER()));
     }
     let mut order: Vec<usize> = (0..ctls.len()).filter(|&i| ctls[i].lane == lane).collect();
     order.sort_by(|&a, &b| ctls[a].beat.total_cmp(&ctls[b].beat));
@@ -327,7 +327,7 @@ pub fn control_lane(
         p.circle_filled(Pos2::new(x, y), if selected { 3.0 } else { 2.2 }, col);
     }
     if let Some(r) = rubber {
-        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, S1Colors::TEXT_SECONDARY), StrokeKind::Inside);
+        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, S1Colors::TEXT_SECONDARY()), StrokeKind::Inside);
     }
     // The value under the pointer while drawing or moving
     let busy = st.gesture.as_ref().is_some_and(|g| g.lane == lane && matches!(g.kind, Kind::Draw | Kind::Move));
@@ -341,7 +341,7 @@ pub fn control_lane(
             Align2::LEFT_TOP,
             shown(lane, value),
             FontId::monospace(9.5),
-            S1Colors::TEXT_MUTED,
+            S1Colors::TEXT_MUTED(),
         );
     }
 

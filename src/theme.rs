@@ -1,51 +1,186 @@
 // The fader curve is also the height of volume automation
 use crate::model::automation::{fader_db_to_norm, fader_norm_to_db};
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Response, Sense, Shape,
-    Stroke, StrokeKind, Style, TextStyle, Ui, Vec2, Visuals,
+    Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak,
+    Margin, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Style, TextStyle, Ui,
+    Vec2, Visuals,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-/// Navy and cyan palette
+/// The colors of the current skin, read as `S1Colors::ACCENT()`
 pub struct S1Colors;
 
-impl S1Colors {
+macro_rules! palette {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+        /// One skin's colors
+        #[allow(non_snake_case)]
+        pub struct Palette { $($(#[$doc])* pub $name: Color32,)* }
+
+        #[allow(non_snake_case)]
+        impl S1Colors {
+            $($(#[$doc])* #[inline] pub fn $name() -> Color32 { palette().$name })*
+        }
+    };
+}
+
+palette! {
     /// Behind the panels: the gaps between the cards
-    pub const BG_APP: Color32 = Color32::from_rgb(9, 12, 18);
-    pub const BG_DEEP: Color32 = Color32::from_rgb(13, 18, 27);
-    pub const BG_LCD: Color32 = Color32::from_rgb(7, 10, 16);
-    pub const BG_PANEL: Color32 = Color32::from_rgb(16, 22, 33);
-    pub const BG_STRIP: Color32 = Color32::from_rgb(19, 27, 40);
-    pub const BG_STRIP_SELECTED: Color32 = Color32::from_rgb(22, 42, 58);
+    BG_APP,
+    BG_DEEP,
+    BG_LCD,
+    BG_PANEL,
+    BG_STRIP,
+    BG_STRIP_SELECTED,
     /// Arrange lane behind a selected track
-    pub const BG_LANE_SELECTED: Color32 = Color32::from_rgb(17, 31, 45);
-    pub const BG_SLOT: Color32 = Color32::from_rgb(25, 34, 49);
-    pub const BG_SLOT_HOVER: Color32 = Color32::from_rgb(35, 48, 68);
-    pub const BG_HEADER: Color32 = Color32::from_rgb(14, 20, 30);
-    pub const BG_BUTTON: Color32 = Color32::from_rgb(20, 29, 43);
-    pub const BG_BUTTON_HOVER: Color32 = Color32::from_rgb(34, 47, 66);
-
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(40, 55, 76);
-    pub const BORDER_DARK: Color32 = Color32::from_rgb(5, 7, 11);
+    BG_LANE_SELECTED,
+    BG_SLOT,
+    BG_SLOT_HOVER,
+    BG_HEADER,
+    BG_BUTTON,
+    BG_BUTTON_HOVER,
+    BORDER_SUBTLE,
+    BORDER_DARK,
     /// Outline of every card, rack and button
-    pub const FRAME: Color32 = Color32::from_rgb(56, 80, 108);
+    FRAME,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    TEXT_MUTED,
+    ACCENT,
+    SEND_FILL,
+    SEND_FILL_PRE,
+    MUTE_RED,
+    SOLO_YELLOW,
+    MONITOR,
+    ARM_RED,
+    PLAY_GREEN,
+    INSTRUMENT_VIOLET,
+    METER_GREEN,
+    METER_YELLOW,
+    METER_RED,
+}
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(224, 234, 244);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(150, 170, 192);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 118, 140);
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
 
-    pub const ACCENT: Color32 = Color32::from_rgb(70, 206, 240);
-    pub const SEND_FILL: Color32 = Color32::from_rgb(60, 176, 214);
-    pub const SEND_FILL_PRE: Color32 = Color32::from_rgb(166, 128, 236);
-    pub const MUTE_RED: Color32 = Color32::from_rgb(232, 84, 92);
-    pub const SOLO_YELLOW: Color32 = Color32::from_rgb(238, 210, 70);
-    pub const MONITOR: Color32 = Color32::from_rgb(70, 206, 240);
-    pub const ARM_RED: Color32 = Color32::from_rgb(240, 70, 78);
-    pub const PLAY_GREEN: Color32 = Color32::from_rgb(90, 214, 120);
-    pub const INSTRUMENT_VIOLET: Color32 = Color32::from_rgb(172, 124, 240);
+/// Navy and cyan
+const MODERN: Palette = Palette {
+    BG_APP: rgb(9, 12, 18),
+    BG_DEEP: rgb(13, 18, 27),
+    BG_LCD: rgb(7, 10, 16),
+    BG_PANEL: rgb(16, 22, 33),
+    BG_STRIP: rgb(19, 27, 40),
+    BG_STRIP_SELECTED: rgb(22, 42, 58),
+    BG_LANE_SELECTED: rgb(17, 31, 45),
+    BG_SLOT: rgb(25, 34, 49),
+    BG_SLOT_HOVER: rgb(35, 48, 68),
+    BG_HEADER: rgb(14, 20, 30),
+    BG_BUTTON: rgb(20, 29, 43),
+    BG_BUTTON_HOVER: rgb(34, 47, 66),
+    BORDER_SUBTLE: rgb(40, 55, 76),
+    BORDER_DARK: rgb(5, 7, 11),
+    FRAME: rgb(56, 80, 108),
+    TEXT_PRIMARY: rgb(224, 234, 244),
+    TEXT_SECONDARY: rgb(150, 170, 192),
+    TEXT_MUTED: rgb(100, 118, 140),
+    ACCENT: rgb(70, 206, 240),
+    SEND_FILL: rgb(60, 176, 214),
+    SEND_FILL_PRE: rgb(166, 128, 236),
+    MUTE_RED: rgb(232, 84, 92),
+    SOLO_YELLOW: rgb(238, 210, 70),
+    MONITOR: rgb(70, 206, 240),
+    ARM_RED: rgb(240, 70, 78),
+    PLAY_GREEN: rgb(90, 214, 120),
+    INSTRUMENT_VIOLET: rgb(172, 124, 240),
+    METER_GREEN: rgb(64, 200, 170),
+    METER_YELLOW: rgb(236, 204, 64),
+    METER_RED: rgb(240, 70, 78),
+};
 
-    pub const METER_GREEN: Color32 = Color32::from_rgb(64, 200, 170);
-    pub const METER_YELLOW: Color32 = Color32::from_rgb(236, 204, 64);
-    pub const METER_RED: Color32 = Color32::from_rgb(240, 70, 78);
+/// Retro game: indigo windows with white pixel borders and a gold cursor
+const RETRO: Palette = Palette {
+    BG_APP: rgb(6, 4, 18),
+    BG_DEEP: rgb(14, 12, 38),
+    BG_LCD: rgb(0, 0, 0),
+    BG_PANEL: rgb(22, 20, 62),
+    BG_STRIP: rgb(30, 28, 80),
+    BG_STRIP_SELECTED: rgb(56, 46, 124),
+    BG_LANE_SELECTED: rgb(30, 26, 74),
+    BG_SLOT: rgb(12, 10, 36),
+    BG_SLOT_HOVER: rgb(48, 42, 118),
+    BG_HEADER: rgb(18, 16, 50),
+    BG_BUTTON: rgb(42, 40, 104),
+    BG_BUTTON_HOVER: rgb(70, 64, 156),
+    BORDER_SUBTLE: rgb(72, 68, 150),
+    BORDER_DARK: rgb(0, 0, 0),
+    FRAME: rgb(220, 222, 244),
+    TEXT_PRIMARY: rgb(252, 252, 252),
+    TEXT_SECONDARY: rgb(184, 188, 236),
+    TEXT_MUTED: rgb(124, 122, 188),
+    ACCENT: rgb(255, 214, 0),
+    SEND_FILL: rgb(88, 216, 84),
+    SEND_FILL_PRE: rgb(248, 120, 200),
+    MUTE_RED: rgb(248, 72, 24),
+    SOLO_YELLOW: rgb(255, 214, 0),
+    MONITOR: rgb(60, 188, 252),
+    ARM_RED: rgb(232, 16, 80),
+    PLAY_GREEN: rgb(88, 216, 84),
+    INSTRUMENT_VIOLET: rgb(184, 120, 248),
+    METER_GREEN: rgb(88, 216, 84),
+    METER_YELLOW: rgb(255, 214, 0),
+    METER_RED: rgb(248, 56, 0),
+};
+
+static RETRO_SKIN: AtomicBool = AtomicBool::new(false);
+
+/// The retro game skin is on
+pub fn retro() -> bool {
+    RETRO_SKIN.load(Ordering::Relaxed)
+}
+
+fn palette() -> &'static Palette {
+    if retro() {
+        &RETRO
+    } else {
+        &MODERN
+    }
+}
+
+/// A color that differs between the skins
+pub fn skin(modern: Color32, retro_color: Color32) -> Color32 {
+    if retro() {
+        retro_color
+    } else {
+        modern
+    }
+}
+
+/// `c` with its alpha replaced
+pub fn alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Corner radius; the retro skin is all square pixels
+pub fn rad(n: u8) -> CornerRadius {
+    if retro() {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(n)
+    }
+}
+
+/// Outline of a card drawn by a Frame
+pub fn card_stroke() -> Stroke {
+    Stroke::new(if retro() { 2.0_f32 } else { 1.0 }, S1Colors::FRAME())
+}
+
+/// Outline of a small field inside a card
+pub fn field_stroke() -> Stroke {
+    Stroke::new(
+        1.0_f32,
+        if retro() { S1Colors::BORDER_SUBTLE() } else { S1Colors::FRAME() },
+    )
 }
 
 /// Corner radius of the panels (cards) and the gap between them
@@ -68,6 +203,55 @@ pub const S1_TRACK_PALETTE: [[u8; 3]; 12] = [
     [186, 164, 120], // Sand
 ];
 
+/// Switches between the modern and the retro skin (fonts included).
+pub fn set_skin(ctx: &egui::Context, retro_on: bool) {
+    RETRO_SKIN.store(retro_on, Ordering::Relaxed);
+    install_fonts(ctx);
+    apply_studio_one_theme(ctx);
+}
+
+/// Japanese system font, plus the pixel font for the retro skin.
+fn install_fonts(ctx: &egui::Context) {
+    static JP: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let jp = JP.get_or_init(|| {
+        #[cfg(windows)]
+        let candidates = [
+            r"C:\Windows\Fonts\YuGothM.ttc",
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\msgothic.ttc",
+        ];
+        #[cfg(not(windows))]
+        let candidates: [&str; 0] = [];
+        candidates.iter().find_map(|p| std::fs::read(p).ok())
+    });
+
+    let mut fonts = FontDefinitions::default();
+    let mut fallbacks = Vec::new();
+    if let Some(bytes) = jp {
+        fonts
+            .font_data
+            .insert("jp_font".to_owned(), Arc::new(FontData::from_owned(bytes.clone())));
+        fallbacks.push("jp_font".to_owned());
+    }
+    if retro() {
+        let dot = FontData::from_static(include_bytes!("../assets/fonts/DotGothic16-Regular.ttf"))
+            .tweak(FontTweak {
+                scale: 1.08,
+                ..Default::default()
+            });
+        fonts.font_data.insert("dot".to_owned(), Arc::new(dot));
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(fam) = fonts.families.get_mut(&family) {
+            if retro() {
+                fam.insert(0, "dot".to_owned());
+            }
+            fam.extend(fallbacks.iter().cloned());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub fn apply_studio_one_theme(ctx: &egui::Context) {
     // Always dark: without this egui follows the OS theme and mixes in light widgets.
     ctx.set_theme(egui::Theme::Dark);
@@ -76,53 +260,70 @@ pub fn apply_studio_one_theme(ctx: &egui::Context) {
 
     let mut style = Style::default();
     let mut visuals = Visuals::dark();
+    let retro = retro();
 
-    visuals.window_fill = S1Colors::BG_PANEL;
+    visuals.window_fill = S1Colors::BG_PANEL();
     // Also the clear color: what shows between the cards
-    visuals.panel_fill = S1Colors::BG_APP;
-    visuals.faint_bg_color = S1Colors::BG_DEEP;
-    visuals.extreme_bg_color = S1Colors::BG_LCD;
-    visuals.code_bg_color = S1Colors::BG_LCD;
+    visuals.panel_fill = S1Colors::BG_APP();
+    visuals.faint_bg_color = S1Colors::BG_DEEP();
+    visuals.extreme_bg_color = S1Colors::BG_LCD();
+    visuals.code_bg_color = S1Colors::BG_LCD();
 
-    let r = CornerRadius::same(4);
+    let r = rad(4);
+    let active_fg = if retro { text_on(S1Colors::ACCENT()) } else { Color32::WHITE };
     let w = &mut visuals.widgets;
-    w.noninteractive.bg_fill = S1Colors::BG_PANEL;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE);
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY);
+    w.noninteractive.bg_fill = S1Colors::BG_PANEL();
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE());
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY());
     w.noninteractive.corner_radius = r;
 
-    w.inactive.bg_fill = S1Colors::BG_SLOT;
-    w.inactive.weak_bg_fill = S1Colors::BG_SLOT;
+    w.inactive.bg_fill = S1Colors::BG_SLOT();
+    w.inactive.weak_bg_fill = S1Colors::BG_SLOT();
     w.inactive.bg_stroke = Stroke::NONE;
-    w.inactive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, S1Colors::TEXT_PRIMARY());
     w.inactive.corner_radius = r;
 
-    w.hovered.bg_fill = S1Colors::BG_SLOT_HOVER;
-    w.hovered.weak_bg_fill = S1Colors::BG_SLOT_HOVER;
-    w.hovered.bg_stroke = Stroke::NONE;
+    w.hovered.bg_fill = S1Colors::BG_SLOT_HOVER();
+    w.hovered.weak_bg_fill = S1Colors::BG_SLOT_HOVER();
+    w.hovered.bg_stroke = if retro {
+        Stroke::new(1.0_f32, S1Colors::ACCENT())
+    } else {
+        Stroke::NONE
+    };
     w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
 
-    w.active.bg_fill = S1Colors::ACCENT;
-    w.active.weak_bg_fill = S1Colors::ACCENT;
+    w.active.bg_fill = S1Colors::ACCENT();
+    w.active.weak_bg_fill = S1Colors::ACCENT();
     w.active.bg_stroke = Stroke::NONE;
-    w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    w.active.fg_stroke = Stroke::new(1.0_f32, active_fg);
     w.active.corner_radius = r;
     w.active.expansion = 0.0;
 
-    w.open.bg_fill = S1Colors::BG_SLOT_HOVER;
-    w.open.weak_bg_fill = S1Colors::BG_SLOT_HOVER;
+    w.open.bg_fill = S1Colors::BG_SLOT_HOVER();
+    w.open.weak_bg_fill = S1Colors::BG_SLOT_HOVER();
     w.open.bg_stroke = Stroke::NONE;
     w.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     w.open.corner_radius = r;
 
-    visuals.selection.bg_fill = Color32::from_rgb(22, 86, 116);
+    visuals.selection.bg_fill = skin(rgb(22, 86, 116), rgb(130, 96, 0));
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
-    visuals.window_stroke = Stroke::new(1.0_f32, S1Colors::FRAME);
-    visuals.window_corner_radius = CornerRadius::same(CARD_R);
-    visuals.menu_corner_radius = CornerRadius::same(5);
+    visuals.window_stroke = card_stroke();
+    visuals.window_corner_radius = rad(CARD_R);
+    visuals.menu_corner_radius = rad(5);
+    if retro {
+        // Hard drop shadows, no blur
+        let hard = egui::Shadow {
+            offset: [4, 4],
+            blur: 0,
+            spread: 0,
+            color: Color32::BLACK,
+        };
+        visuals.window_shadow = hard;
+        visuals.popup_shadow = hard;
+    }
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(5.0, 4.0);
@@ -170,38 +371,99 @@ pub fn flat_widgets(ui: &mut Ui) {
 
 /// Card outline. A lit card (the selected one) glows in the accent color.
 pub fn s1_frame(p: &Painter, rect: Rect, r: CornerRadius, lit: bool) {
-    if lit {
+    if retro() {
+        retro_frame(p, rect, lit);
+    } else if lit {
         p.rect_stroke(
             rect,
             r,
-            Stroke::new(5.0_f32, S1Colors::ACCENT.gamma_multiply(0.16)),
+            Stroke::new(5.0_f32, S1Colors::ACCENT().gamma_multiply(0.16)),
             StrokeKind::Inside,
         );
-        p.rect_stroke(rect, r, Stroke::new(1.5_f32, S1Colors::ACCENT), StrokeKind::Inside);
+        p.rect_stroke(rect, r, Stroke::new(1.5_f32, S1Colors::ACCENT()), StrokeKind::Inside);
     } else {
-        p.rect_stroke(rect, r, Stroke::new(1.0_f32, S1Colors::FRAME), StrokeKind::Inside);
+        p.rect_stroke(rect, r, Stroke::new(1.0_f32, S1Colors::FRAME()), StrokeKind::Inside);
+    }
+}
+
+/// Pixel window border: black rim around a light 2px line. Small fields get a thin rim.
+fn retro_frame(p: &Painter, rect: Rect, lit: bool) {
+    let z = CornerRadius::ZERO;
+    if rect.height() < 24.0 {
+        let line = if lit { S1Colors::ACCENT() } else { S1Colors::BORDER_SUBTLE() };
+        p.rect_stroke(rect, z, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+        return;
+    }
+    let line = if lit { S1Colors::ACCENT() } else { S1Colors::FRAME() };
+    p.rect_stroke(rect, z, Stroke::new(1.0_f32, Color32::BLACK), StrokeKind::Inside);
+    p.rect_stroke(rect.shrink(1.0), z, Stroke::new(2.0_f32, line), StrokeKind::Inside);
+    if lit {
+        // Cursor notches in the corners
+        for (c, dx, dy) in [
+            (rect.left_top(), 1.0, 1.0),
+            (rect.right_top(), -1.0, 1.0),
+            (rect.left_bottom(), 1.0, -1.0),
+            (rect.right_bottom(), -1.0, -1.0),
+        ] {
+            p.rect_filled(
+                Rect::from_two_pos(c, c + Vec2::new(6.0 * dx, 6.0 * dy)),
+                z,
+                S1Colors::ACCENT(),
+            );
+        }
     }
 }
 
 /// Fill, outline and glyph color of a pill button
 fn button_colors(active: bool, active_color: Color32, hovered: bool) -> (Color32, Color32, Color32) {
+    if retro() {
+        return if active {
+            (active_color, Color32::BLACK, text_on(active_color))
+        } else if hovered {
+            (S1Colors::BG_BUTTON_HOVER(), Color32::BLACK, Color32::WHITE)
+        } else {
+            (S1Colors::BG_BUTTON(), Color32::BLACK, S1Colors::TEXT_SECONDARY())
+        };
+    }
     if active {
         (
-            mix_color(S1Colors::BG_BUTTON, active_color, 0.32),
+            mix_color(S1Colors::BG_BUTTON(), active_color, 0.32),
             active_color,
             mix_color(active_color, Color32::WHITE, 0.45),
         )
     } else if hovered {
-        (S1Colors::BG_BUTTON_HOVER, S1Colors::TEXT_SECONDARY, Color32::WHITE)
+        (S1Colors::BG_BUTTON_HOVER(), S1Colors::TEXT_SECONDARY(), Color32::WHITE)
     } else {
-        (S1Colors::BG_BUTTON, S1Colors::FRAME, S1Colors::TEXT_SECONDARY)
+        (S1Colors::BG_BUTTON(), S1Colors::FRAME(), S1Colors::TEXT_SECONDARY())
     }
 }
 
 fn paint_button(p: &Painter, rect: Rect, bg: Color32, line: Color32) {
+    if retro() {
+        bevel_box(p, rect, bg);
+        return;
+    }
     let r = CornerRadius::same((rect.height() * 0.5).min(9.0) as u8);
     p.rect_filled(rect, r, bg);
     p.rect_stroke(rect, r, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+}
+
+/// Raised pixel block: black outline, light top-left edge, dark bottom-right edge.
+fn bevel_box(p: &Painter, rect: Rect, fill: Color32) {
+    let z = CornerRadius::ZERO;
+    p.rect_filled(rect, z, Color32::BLACK);
+    let inner = rect.shrink(1.0);
+    p.rect_filled(inner, z, mix_color(fill, Color32::BLACK, 0.45));
+    p.rect_filled(
+        Rect::from_min_max(inner.min, inner.max - Vec2::splat(1.0)),
+        z,
+        mix_color(fill, Color32::WHITE, 0.35),
+    );
+    p.rect_filled(
+        Rect::from_min_max(inner.min + Vec2::splat(1.0), inner.max - Vec2::splat(1.0)),
+        z,
+        fill,
+    );
 }
 
 /// Studio One style compact toggle button (M, S, ...)
@@ -348,7 +610,7 @@ fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
         }
         S1Icon::Keyboard => {
             let body = Rect::from_center_size(c, Vec2::new(12.0, 9.0));
-            p.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            p.rect_stroke(body, rad(1), stroke, StrokeKind::Inside);
             for dx in [-2.0, 2.0] {
                 p.line_segment(
                     [Pos2::new(c.x + dx, body.top()), Pos2::new(c.x + dx, body.bottom())],
@@ -560,9 +822,9 @@ pub fn s1_tab_button(ui: &mut Ui, label: &str, active: bool, size: Vec2) -> Resp
         let fg = if active {
             Color32::WHITE
         } else if resp.hovered() {
-            S1Colors::TEXT_PRIMARY
+            S1Colors::TEXT_PRIMARY()
         } else {
-            S1Colors::TEXT_SECONDARY
+            S1Colors::TEXT_SECONDARY()
         };
         painter.text(
             rect.center(),
@@ -575,7 +837,7 @@ pub fn s1_tab_button(ui: &mut Ui, label: &str, active: bool, size: Vec2) -> Resp
             painter.rect_filled(
                 Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.right_bottom()),
                 CornerRadius::ZERO,
-                S1Colors::ACCENT,
+                S1Colors::ACCENT(),
             );
         }
     }
@@ -592,9 +854,9 @@ fn paint_power_dot(p: &Painter, c: Pos2, on: bool, accent: Color32, hovered: boo
             Stroke::new(
                 1.2_f32,
                 if hovered {
-                    S1Colors::TEXT_PRIMARY
+                    S1Colors::TEXT_PRIMARY()
                 } else {
-                    S1Colors::TEXT_MUTED
+                    S1Colors::TEXT_MUTED()
                 },
             ),
         );
@@ -634,11 +896,11 @@ pub fn s1_insert_slot(
             let hovered = presp.hovered() || bresp.hovered();
             p.rect_filled(
                 rect,
-                CornerRadius::same(2),
+                rad(2),
                 if hovered {
-                    S1Colors::BG_SLOT_HOVER
+                    S1Colors::BG_SLOT_HOVER()
                 } else {
-                    S1Colors::BG_SLOT
+                    S1Colors::BG_SLOT()
                 },
             );
             if editor_open {
@@ -655,11 +917,11 @@ pub fn s1_insert_slot(
                 name,
                 FontId::proportional(10.0),
                 if !active {
-                    S1Colors::TEXT_MUTED.gamma_multiply(0.55)
+                    S1Colors::TEXT_MUTED().gamma_multiply(0.55)
                 } else if enabled {
-                    S1Colors::TEXT_PRIMARY
+                    S1Colors::TEXT_PRIMARY()
                 } else {
-                    S1Colors::TEXT_MUTED
+                    S1Colors::TEXT_MUTED()
                 },
             );
         }
@@ -712,20 +974,20 @@ pub fn s1_send_bar(
             let active = bresp.hovered() || bresp.dragged();
             p.rect_filled(
                 rect,
-                CornerRadius::same(2),
+                rad(2),
                 if active || presp.hovered() {
-                    S1Colors::BG_SLOT_HOVER
+                    S1Colors::BG_SLOT_HOVER()
                 } else {
-                    S1Colors::BG_SLOT
+                    S1Colors::BG_SLOT()
                 },
             );
             let norm = ((*level_db + 60.0) / 66.0).clamp(0.0, 1.0);
             let fill = if !enabled {
                 Color32::from_rgb(60, 72, 88)
             } else if pre_fader {
-                S1Colors::SEND_FILL_PRE
+                S1Colors::SEND_FILL_PRE()
             } else {
-                S1Colors::SEND_FILL
+                S1Colors::SEND_FILL()
             };
             p.rect_filled(
                 Rect::from_min_max(
@@ -735,7 +997,7 @@ pub fn s1_send_bar(
                 CornerRadius::ZERO,
                 fill,
             );
-            paint_power_dot(&p, pr.center(), enabled, S1Colors::ACCENT, presp.hovered());
+            paint_power_dot(&p, pr.center(), enabled, S1Colors::ACCENT(), presp.hovered());
             let text = if bresp.dragged() {
                 format!("{:+.1}", *level_db)
             } else {
@@ -747,9 +1009,9 @@ pub fn s1_send_bar(
                 text,
                 FontId::proportional(10.0),
                 if enabled {
-                    S1Colors::TEXT_PRIMARY
+                    S1Colors::TEXT_PRIMARY()
                 } else {
-                    S1Colors::TEXT_MUTED
+                    S1Colors::TEXT_MUTED()
                 },
             );
         }
@@ -800,8 +1062,8 @@ pub fn s1_pan_bar(ui: &mut Ui, pan: &mut f32, size: Vec2) -> Response {
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_LCD);
-        s1_frame(painter, rect, CornerRadius::same(2), false);
+        painter.rect_filled(rect, rad(2), S1Colors::BG_LCD());
+        s1_frame(painter, rect, rad(2), false);
         let cx = rect.center().x;
         let x = cx + (*pan) * (rect.width() * 0.5 - 2.0);
         painter.rect_filled(
@@ -810,7 +1072,7 @@ pub fn s1_pan_bar(ui: &mut Ui, pan: &mut f32, size: Vec2) -> Response {
                 Pos2::new(cx.max(x), rect.bottom() - 2.0),
             ),
             CornerRadius::ZERO,
-            S1Colors::ACCENT,
+            S1Colors::ACCENT(),
         );
         painter.line_segment(
             [Pos2::new(x, rect.top() + 1.0), Pos2::new(x, rect.bottom() - 1.0)],
@@ -899,8 +1161,8 @@ pub fn s1_vertical_fader(
                 Pos2::new(groove_x - 1.5, top - 2.0),
                 Pos2::new(groove_x + 1.5, bottom + 2.0),
             ),
-            CornerRadius::same(1),
-            S1Colors::BG_LCD,
+            rad(1),
+            S1Colors::BG_LCD(),
         );
 
         let ticks: &[(f32, &str)] = &[
@@ -914,9 +1176,9 @@ pub fn s1_vertical_fader(
             let y = egui::lerp(bottom..=top, fader_db_to_norm(db));
             let unity = db == 0.0;
             let col = if unity {
-                S1Colors::TEXT_SECONDARY
+                S1Colors::TEXT_SECONDARY()
             } else {
-                S1Colors::TEXT_MUTED
+                S1Colors::TEXT_MUTED()
             };
             painter.line_segment(
                 [
@@ -938,18 +1200,38 @@ pub fn s1_vertical_fader(
 
         let cap_y = egui::lerp(bottom..=top, fader_db_to_norm(*volume_db));
         let cap = Rect::from_center_size(Pos2::new(groove_x, cap_y), Vec2::new(15.0, FADER_CAP_H));
+        let lit = response.dragged() || response.hovered();
+        if retro() {
+            // Pixel block cap with grip lines
+            let z = CornerRadius::ZERO;
+            painter.rect_filled(cap.translate(Vec2::splat(2.0)), z, Color32::BLACK);
+            let fill = if lit { S1Colors::ACCENT() } else { rgb(196, 198, 220) };
+            bevel_box(painter, cap, fill);
+            for dy in [-6.0, -3.0, 3.0, 6.0] {
+                painter.hline(
+                    cap.left() + 3.0..=cap.right() - 3.0,
+                    cap_y + dy,
+                    Stroke::new(1.0_f32, mix_color(fill, Color32::BLACK, 0.35)),
+                );
+            }
+            painter.hline(
+                cap.left() + 1.0..=cap.right() - 1.0,
+                cap_y,
+                Stroke::new(2.0_f32, Color32::BLACK),
+            );
+            return response;
+        }
         painter.rect_filled(
             cap.translate(Vec2::new(0.0, 1.5)),
-            CornerRadius::same(3),
+            rad(3),
             Color32::from_rgba_unmultiplied(0, 0, 0, 90),
         );
-        let lit = response.dragged() || response.hovered();
         let (hi, lo) = if lit {
             (Color32::from_rgb(160, 236, 252), Color32::from_rgb(72, 198, 232))
         } else {
             (Color32::from_rgb(120, 216, 242), Color32::from_rgb(48, 166, 206))
         };
-        painter.rect_filled(cap, CornerRadius::same(3), lo);
+        painter.rect_filled(cap, rad(3), lo);
         painter.rect_filled(
             Rect::from_min_max(cap.left_top(), Pos2::new(cap.right(), cap_y)),
             CornerRadius {
@@ -1012,7 +1294,7 @@ pub fn s1_stereo_meter_with_hold(
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + bar_w, meter_bottom)),
             CornerRadius::ZERO,
-            S1Colors::BG_LCD,
+            S1Colors::BG_LCD(),
         );
         if hold >= 0.98 {
             painter.rect_filled(
@@ -1021,15 +1303,15 @@ pub fn s1_stereo_meter_with_hold(
                     Pos2::new(x + bar_w, rect.top() + clip_h),
                 ),
                 CornerRadius::ZERO,
-                S1Colors::METER_RED,
+                S1Colors::METER_RED(),
             );
         }
 
         let norm = to_norm(peak);
         let zones = [
-            (0.0, 0.80, S1Colors::METER_GREEN),
-            (0.80, 0.95, S1Colors::METER_YELLOW),
-            (0.95, 1.0, S1Colors::METER_RED),
+            (0.0, 0.80, S1Colors::METER_GREEN()),
+            (0.80, 0.95, S1Colors::METER_YELLOW()),
+            (0.95, 1.0, S1Colors::METER_RED()),
         ];
         for (lo, hi, col) in zones {
             if norm > lo {
@@ -1044,6 +1326,14 @@ pub fn s1_stereo_meter_with_hold(
             }
         }
 
+        if retro() {
+            // LED segments
+            let mut y = meter_bottom - 3.0;
+            while y > meter_top {
+                painter.hline(x..=x + bar_w, y, Stroke::new(1.0_f32, S1Colors::BG_LCD()));
+                y -= 3.0;
+            }
+        }
         let hold_norm = to_norm(hold);
         if hold_norm > 0.02 {
             let hy = meter_bottom - meter_h * hold_norm;
@@ -1052,7 +1342,7 @@ pub fn s1_stereo_meter_with_hold(
                 Stroke::new(
                     1.0_f32,
                     if hold >= 0.98 {
-                        S1Colors::METER_RED
+                        S1Colors::METER_RED()
                     } else {
                         Color32::from_rgb(220, 236, 248)
                     },
@@ -1070,8 +1360,8 @@ pub fn s1_field(ui: &mut Ui, text: &str, color: Color32, size: Vec2) -> Response
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        p.rect_filled(rect, CornerRadius::same(3), S1Colors::BG_LCD);
-        s1_frame(&p, rect, CornerRadius::same(3), false);
+        p.rect_filled(rect, rad(3), S1Colors::BG_LCD());
+        s1_frame(&p, rect, rad(3), false);
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -1087,8 +1377,8 @@ pub fn s1_field(ui: &mut Ui, text: &str, color: Color32, size: Vec2) -> Response
 pub fn s1_highlight(p: &Painter, rect: Rect) {
     p.rect_stroke(
         rect,
-        CornerRadius::same(2),
-        Stroke::new(1.0_f32, S1Colors::ACCENT),
+        rad(2),
+        Stroke::new(1.0_f32, S1Colors::ACCENT()),
         StrokeKind::Inside,
     );
 }

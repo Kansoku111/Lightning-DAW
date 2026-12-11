@@ -142,12 +142,12 @@ pub fn draw_pattern_editor(
     };
 
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP);
+    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP());
     let toolbar = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_H));
-    painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER);
+    painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER());
     painter.rect_filled(
         Rect::from_min_size(toolbar.min + Vec2::new(8.0, 7.0), Vec2::new(12.0, 12.0)),
-        CornerRadius::same(2),
+        crate::theme::rad(2),
         color,
     );
     painter.text(
@@ -155,7 +155,7 @@ pub fn draw_pattern_editor(
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(11.5),
-        S1Colors::TEXT_PRIMARY,
+        S1Colors::TEXT_PRIMARY(),
     );
 
     // ---------- Settings ----------
@@ -425,7 +425,7 @@ pub fn draw_pattern_editor(
                 Align2::CENTER_CENTER,
                 (step + 1).to_string(),
                 FontId::proportional(9.5),
-                S1Colors::TEXT_MUTED,
+                S1Colors::TEXT_MUTED(),
             );
         }
         for (i, &pitch) in rows.iter().enumerate() {
@@ -438,7 +438,7 @@ pub fn draw_pattern_editor(
             if st.grid.row == Some(pitch) {
                 shade += 8;
             }
-            gp.rect_filled(cell, CornerRadius::same(2), Color32::from_gray(shade));
+            gp.rect_filled(cell, crate::theme::rad(2), Color32::from_gray(shade));
         }
         if playing == Some(step) {
             let height = (rows.len() as f32 * ROW_H - scroll.y).min(grid.height());
@@ -466,11 +466,11 @@ pub fn draw_pattern_editor(
         } else {
             color
         };
-        gp.rect_filled(cell, CornerRadius::same(2), fill);
+        gp.rect_filled(cell, crate::theme::rad(2), fill);
         if accented {
             gp.rect_stroke(
                 cell,
-                CornerRadius::same(2),
+                crate::theme::rad(2),
                 Stroke::new(1.0_f32, Color32::WHITE),
                 StrokeKind::Inside,
             );
@@ -485,15 +485,15 @@ pub fn draw_pattern_editor(
         let picked = st.grid.row == Some(pitch);
         np.rect_filled(
             r.shrink2(Vec2::new(1.0, 1.0)),
-            CornerRadius::same(2),
-            if picked { S1Colors::BG_HEADER } else { S1Colors::BG_DEEP },
+            crate::theme::rad(2),
+            if picked { S1Colors::BG_HEADER() } else { S1Colors::BG_DEEP() },
         );
         np.text(
             Pos2::new(r.left() + 6.0, r.center().y),
             Align2::LEFT_CENTER,
             row_name(&p, pitch),
             FontId::proportional(10.5),
-            if picked { S1Colors::TEXT_PRIMARY } else { S1Colors::TEXT_SECONDARY },
+            if picked { S1Colors::TEXT_PRIMARY() } else { S1Colors::TEXT_SECONDARY() },
         );
     }
 

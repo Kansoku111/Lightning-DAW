@@ -3,7 +3,7 @@ use crate::model::prefs::Prefs;
 use crate::model::session::{Session, TrackId};
 use crate::theme::{s1_tab_button, S1Colors};
 use crate::ui::{BrowserSort, BrowserState, BrowserTab, UiAction};
-use egui::{Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2};
+use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -55,9 +55,9 @@ pub fn draw_browser(
                 (BrowserSort::Type, "Type"),
             ] {
                 let text = RichText::new(label).size(10.5).color(if state.sort == sort {
-                    S1Colors::ACCENT
+                    S1Colors::ACCENT()
                 } else {
-                    S1Colors::TEXT_MUTED
+                    S1Colors::TEXT_MUTED()
                 });
                 if ui
                     .add(egui::Label::new(text).sense(Sense::click()))
@@ -178,7 +178,7 @@ pub fn draw_browser(
                 egui::CollapsingHeader::new(
                     RichText::new(name)
                         .size(11.0)
-                        .color(S1Colors::TEXT_PRIMARY),
+                        .color(S1Colors::TEXT_PRIMARY()),
                 )
                 .id_salt(("browser_group", state.tab, state.sort, name))
                 .show(ui, |ui| {
@@ -258,26 +258,26 @@ fn plugin_row(
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         if row_hovered || resp.dragged() {
-            p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
+            p.rect_filled(rect, crate::theme::rad(2), S1Colors::BG_SLOT_HOVER());
         }
         let accent = if plugin.category == PluginCategory::Instrument {
-            S1Colors::INSTRUMENT_VIOLET
+            S1Colors::INSTRUMENT_VIOLET()
         } else {
-            S1Colors::ACCENT
+            S1Colors::ACCENT()
         };
         p.rect_filled(
             Rect::from_center_size(Pos2::new(rect.left() + 9.0, rect.center().y), Vec2::splat(9.0)),
-            CornerRadius::same(2),
+            crate::theme::rad(2),
             accent,
         );
 
         if favorite || row_hovered {
             let color = if favorite {
-                S1Colors::SOLO_YELLOW
+                S1Colors::SOLO_YELLOW()
             } else if star.hovered() {
-                S1Colors::TEXT_PRIMARY
+                S1Colors::TEXT_PRIMARY()
             } else {
-                S1Colors::TEXT_MUTED
+                S1Colors::TEXT_MUTED()
             };
             paint_star(&p, star_rect.center(), 5.0, favorite, color);
         }
@@ -289,7 +289,7 @@ fn plugin_row(
                 Align2::RIGHT_CENTER,
                 &plugin.vendor,
                 FontId::proportional(9.5),
-                S1Colors::TEXT_MUTED,
+                S1Colors::TEXT_MUTED(),
             );
             vendor.left().max(rect.left() + rect.width() * 0.55) - 6.0
         } else {
@@ -305,7 +305,7 @@ fn plugin_row(
             Align2::LEFT_CENTER,
             &plugin.name,
             FontId::proportional(11.0),
-            S1Colors::TEXT_PRIMARY,
+            S1Colors::TEXT_PRIMARY(),
         );
     }
 
@@ -344,12 +344,12 @@ fn name_row(ui: &mut Ui, name: &str, note: &str) -> egui::Response {
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         if resp.hovered() || resp.dragged() {
-            p.rect_filled(rect, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
+            p.rect_filled(rect, crate::theme::rad(2), S1Colors::BG_SLOT_HOVER());
         }
         p.rect_filled(
             Rect::from_center_size(Pos2::new(rect.left() + 9.0, rect.center().y), Vec2::splat(7.0)),
-            CornerRadius::same(4),
-            S1Colors::ACCENT,
+            crate::theme::rad(4),
+            S1Colors::ACCENT(),
         );
         let mut right = rect.right();
         if !note.is_empty() {
@@ -358,7 +358,7 @@ fn name_row(ui: &mut Ui, name: &str, note: &str) -> egui::Response {
                 Align2::RIGHT_CENTER,
                 note,
                 FontId::proportional(9.5),
-                S1Colors::TEXT_MUTED,
+                S1Colors::TEXT_MUTED(),
             );
             right = drawn.left() - 6.0;
         }
@@ -368,7 +368,7 @@ fn name_row(ui: &mut Ui, name: &str, note: &str) -> egui::Response {
                 Align2::LEFT_CENTER,
                 name,
                 FontId::proportional(11.0),
-                S1Colors::TEXT_PRIMARY,
+                S1Colors::TEXT_PRIMARY(),
             );
     }
     resp

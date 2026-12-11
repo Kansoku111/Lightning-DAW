@@ -11,6 +11,8 @@ pub struct Prefs {
     pub favorite_plugins: Vec<String>,
     /// Audio device and MIDI port last applied
     pub audio: Option<AudioConfig>,
+    /// Retro game skin instead of the navy one
+    pub retro_skin: bool,
 }
 
 impl Prefs {

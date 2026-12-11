@@ -474,7 +474,7 @@ impl LightningDawApp {
         actions: &mut Vec<UiAction>,
     ) -> Activity {
         let mut activity = Activity::default();
-        let frame = Frame::new().fill(S1Colors::BG_DEEP);
+        let frame = Frame::new().fill(S1Colors::BG_DEEP());
         let visible = !self.floating_hidden;
         self.editor_pointer = None;
         self.console_pointer = None;

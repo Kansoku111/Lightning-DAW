@@ -1626,9 +1626,9 @@ pub fn draw_arrange(
     // ---------- Paint ----------
     // Two cards: the track list and the timeline
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_APP);
+    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_APP());
     let timeline = Rect::from_min_max(Pos2::new(ruler.left(), full.top()), full.max);
-    painter.rect_filled(timeline, CornerRadius::same(CARD_R), S1Colors::BG_DEEP);
+    painter.rect_filled(timeline, crate::theme::rad(CARD_R), S1Colors::BG_DEEP());
 
     // Lanes background + grid
     let lp = ui.painter_at(lanes);
@@ -1642,9 +1642,9 @@ pub fn draw_arrange(
             r.shrink2(Vec2::new(0.0, 0.5)),
             CornerRadius::ZERO,
             if selected {
-                S1Colors::BG_LANE_SELECTED
+                S1Colors::BG_LANE_SELECTED()
             } else {
-                Color32::from_rgb(15, 21, 31)
+                crate::theme::skin(Color32::from_rgb(15, 21, 31), Color32::from_rgb(18, 16, 46))
             },
         );
     }
@@ -1657,7 +1657,7 @@ pub fn draw_arrange(
         lp.rect_filled(
             lr,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(70, 206, 240, 6),
+            crate::theme::alpha(S1Colors::ACCENT(), 6),
         );
     }
 
@@ -1692,7 +1692,7 @@ pub fn draw_arrange(
     // Layers: the takes, those now on the track outlined
     for (ri, &ti) in rows.iter().enumerate() {
         let t = &session.tracks[ti];
-        let col = mix_color(track_color(t.color), S1Colors::BG_DEEP, 0.45);
+        let col = mix_color(track_color(t.color), S1Colors::BG_DEEP(), 0.45);
         for (k, layer) in t.layers.iter().enumerate().take(shown[ri]) {
             let top = row_top(ri) + row_h + k as f32 * layer_h;
             if top > lanes.bottom() || top + layer_h < lanes.top() {
@@ -1705,7 +1705,7 @@ pub fn draw_arrange(
             lp.rect_filled(
                 lane.shrink2(Vec2::new(0.0, 0.5)),
                 CornerRadius::ZERO,
-                Color32::from_rgb(12, 17, 26),
+                crate::theme::skin(Color32::from_rgb(12, 17, 26), Color32::from_rgb(10, 8, 30)),
             );
             for c in &layer.clips {
                 let r = clip_rect(c, top, layer_h, &x_of);
@@ -1720,8 +1720,8 @@ pub fn draw_arrange(
                 if same_material(&there, &here) {
                     lp.rect_stroke(
                         clip_rect(c, top, layer_h, &x_of),
-                        CornerRadius::same(2),
-                        Stroke::new(1.5_f32, S1Colors::ACCENT),
+                        crate::theme::rad(2),
+                        Stroke::new(1.5_f32, S1Colors::ACCENT()),
                         StrokeKind::Inside,
                     );
                 }
@@ -1751,12 +1751,12 @@ pub fn draw_arrange(
         lp.rect_filled(
             band,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(70, 206, 240, 30),
+            crate::theme::alpha(S1Colors::ACCENT(), 30),
         );
         lp.rect_stroke(
             band,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, S1Colors::ACCENT),
+            Stroke::new(1.0_f32, S1Colors::ACCENT()),
             StrokeKind::Inside,
         );
     }
@@ -1777,7 +1777,7 @@ pub fn draw_arrange(
             if st.erasing.contains(&c.id) {
                 lp.rect_filled(
                     clip_rect(c, row_top(ri), row_h, &x_of),
-                    CornerRadius::same(2),
+                    crate::theme::rad(2),
                     Color32::from_rgba_unmultiplied(20, 20, 24, 170),
                 );
             }
@@ -1800,7 +1800,7 @@ pub fn draw_arrange(
                     continue;
                 };
                 let x = x_of(beat);
-                let ink = Color32::from_rgb(150, 230, 250);
+                let ink = crate::theme::skin(Color32::from_rgb(150, 230, 250), Color32::from_rgb(255, 232, 120));
                 lp.vline(x, top..=bottom, Stroke::new(1.0_f32, ink));
                 if (time - m.source).abs() > 1e-4 {
                     let side = if time > m.source { 6.0 } else { -6.0 };
@@ -1836,13 +1836,13 @@ pub fn draw_arrange(
             );
             lp.rect_filled(
                 r,
-                CornerRadius::same(2),
+                crate::theme::rad(2),
                 Color32::from_rgba_unmultiplied(226, 52, 52, 60),
             );
             lp.rect_stroke(
                 r,
-                CornerRadius::same(2),
-                Stroke::new(1.0_f32, S1Colors::ARM_RED),
+                crate::theme::rad(2),
+                Stroke::new(1.0_f32, S1Colors::ARM_RED()),
                 StrokeKind::Inside,
             );
         }
@@ -1886,8 +1886,8 @@ pub fn draw_arrange(
             };
             painter.rect_stroke(
                 r.shrink(1.0),
-                CornerRadius::same(2),
-                Stroke::new(1.5_f32, S1Colors::ACCENT),
+                crate::theme::rad(2),
+                Stroke::new(1.5_f32, S1Colors::ACCENT()),
                 StrokeKind::Inside,
             );
         }
@@ -1895,20 +1895,20 @@ pub fn draw_arrange(
     if cx.file_hover {
         painter.rect_stroke(
             lanes.shrink(1.0),
-            CornerRadius::same(2),
-            Stroke::new(2.0_f32, S1Colors::ACCENT),
+            crate::theme::rad(2),
+            Stroke::new(2.0_f32, S1Colors::ACCENT()),
             StrokeKind::Inside,
         );
     }
 
     // Ruler
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, top_corners(), S1Colors::BG_HEADER);
+    rp.rect_filled(ruler, top_corners(), S1Colors::BG_HEADER());
     let band = Rect::from_min_max(
         ruler.min,
         Pos2::new(ruler.right(), ruler.top() + LOOP_BAND_H),
     );
-    rp.rect_filled(band, top_corners(), S1Colors::BG_LCD);
+    rp.rect_filled(band, top_corners(), S1Colors::BG_LCD());
     let lr = Rect::from_x_y_ranges(
         x_of(session.loop_start)..=x_of(session.loop_end),
         band.y_range(),
@@ -1918,23 +1918,23 @@ pub fn draw_arrange(
     if session.loop_enabled {
         rp.rect_filled(
             lr.shrink2(Vec2::new(0.0, 1.0)),
-            CornerRadius::same(1),
+            crate::theme::rad(1),
             if punch {
-                S1Colors::ARM_RED
+                S1Colors::ARM_RED()
             } else {
-                S1Colors::ACCENT
+                S1Colors::ACCENT()
             },
         );
     } else {
         rp.rect_stroke(
             lr.shrink2(Vec2::new(0.0, 1.5)),
-            CornerRadius::same(1),
+            crate::theme::rad(1),
             Stroke::new(
                 1.0_f32,
                 if punch {
-                    S1Colors::ARM_RED
+                    S1Colors::ARM_RED()
                 } else {
-                    S1Colors::TEXT_MUTED
+                    S1Colors::TEXT_MUTED()
                 },
             ),
             StrokeKind::Inside,
@@ -1943,7 +1943,7 @@ pub fn draw_arrange(
     paint_ruler_numbers(&rp, ruler, LOOP_BAND_H, scroll, ppb, view_beats);
     rp.line_segment(
         [ruler.left_bottom(), ruler.right_bottom()],
-        Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
+        Stroke::new(1.0_f32, S1Colors::BORDER_DARK()),
     );
 
     if marker_h > 0.0 {
@@ -1983,11 +1983,11 @@ pub fn draw_arrange(
             Stroke::NONE,
         ));
     }
-    s1_frame(&painter, timeline, CornerRadius::same(CARD_R), false);
+    s1_frame(&painter, timeline, crate::theme::rad(CARD_R), false);
 
     // Track headers
     let hp = ui.painter_at(heads);
-    hp.rect_filled(heads, bottom_corners(), S1Colors::BG_PANEL);
+    hp.rect_filled(heads, bottom_corners(), S1Colors::BG_PANEL());
     for (ri, &ti) in rows.iter().enumerate() {
         let y0 = row_top(ri);
         let r = Rect::from_min_size(Pos2::new(heads.left(), y0), Vec2::new(TRACK_HEAD_W, row_h));
@@ -2004,14 +2004,14 @@ pub fn draw_arrange(
             hp.rect_filled(
                 lane.shrink2(Vec2::new(0.0, 0.5)),
                 CornerRadius::ZERO,
-                S1Colors::BG_DEEP,
+                S1Colors::BG_DEEP(),
             );
             hp.text(
                 Pos2::new(lane.left() + 28.0, lane.center().y),
                 Align2::LEFT_CENTER,
                 &layer.name,
                 FontId::proportional(10.5),
-                S1Colors::TEXT_SECONDARY,
+                S1Colors::TEXT_SECONDARY(),
             );
         }
         let badge = session.group_badge(session.tracks[ti].id);
@@ -2043,15 +2043,15 @@ pub fn draw_arrange(
     draw_choosers(ui, session, &mut st.lane, &lane_view, actions);
 
     // Corner above the track list: add track
-    painter.rect_filled(corner, top_corners(), S1Colors::BG_HEADER);
-    s1_frame(&painter, corner.union(heads), CornerRadius::same(CARD_R), false);
+    painter.rect_filled(corner, top_corners(), S1Colors::BG_HEADER());
+    s1_frame(&painter, corner.union(heads), crate::theme::rad(CARD_R), false);
     if lyric_h > 0.0 {
         painter.text(
             Pos2::new(corner.right() - 8.0, corner.bottom() - lyric_h / 2.0),
             Align2::RIGHT_CENTER,
             "歌詞",
             FontId::proportional(10.0),
-            S1Colors::TEXT_MUTED,
+            S1Colors::TEXT_MUTED(),
         );
     }
     // The buttons stay level with the ruler; the lanes under it label themselves
@@ -2093,24 +2093,24 @@ pub fn draw_arrange(
         let c = list.rect.center() + Vec2::new(0.0, dy);
         cui.painter().line_segment(
             [c - Vec2::new(5.0, 0.0), c + Vec2::new(5.0, 0.0)],
-            Stroke::new(1.5_f32, S1Colors::TEXT_SECONDARY),
+            Stroke::new(1.5_f32, S1Colors::TEXT_SECONDARY()),
         );
     }
     cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+        if s1_icon_button(ui, S1Icon::Magnet, st.snap, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("スナップ", Cmd::Snap))
             .clicked()
         {
             st.snap = !st.snap;
         }
-        if s1_icon_button(ui, S1Icon::Follow, st.follow, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+        if s1_icon_button(ui, S1Icon::Follow, st.follow, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("オートスクロール", Cmd::Autoscroll))
             .clicked()
         {
             st.follow = !st.follow;
         }
         let ripple = session.ripple_edit;
-        if s1_icon_button(ui, S1Icon::Ripple, ripple, S1Colors::ACCENT, Vec2::new(22.0, 18.0))
+        if s1_icon_button(ui, S1Icon::Ripple, ripple, S1Colors::ACCENT(), Vec2::new(22.0, 18.0))
             .on_hover_text(command::label("リップル編集", Cmd::ToggleRipple))
             .clicked()
         {
@@ -2132,17 +2132,17 @@ pub fn draw_arrange(
                 (((p.x - sbar.left()) / tw) as f64 * total_beats - view_beats / 2.0).max(0.0);
         }
     }
-    painter.rect_filled(sbar, bottom_corners(), S1Colors::BG_HEADER);
+    painter.rect_filled(sbar, bottom_corners(), S1Colors::BG_HEADER());
     painter.rect_filled(
         Rect::from_min_size(
             Pos2::new(thumb_x, sbar.top() + 2.0),
             Vec2::new(thumb_w, sbar.height() - 4.0),
         ),
-        CornerRadius::same(3),
+        crate::theme::rad(3),
         if sresp.hovered() || sresp.dragged() {
-            S1Colors::BG_BUTTON_HOVER
+            S1Colors::BG_BUTTON_HOVER()
         } else {
-            S1Colors::BG_BUTTON
+            S1Colors::BG_BUTTON()
         },
     );
 
@@ -2178,7 +2178,7 @@ fn marker_lane(
     actions: &mut Vec<UiAction>,
 ) {
     let p = ui.painter_at(lane);
-    p.rect_filled(lane, CornerRadius::ZERO, S1Colors::BG_LCD);
+    p.rect_filled(lane, CornerRadius::ZERO, S1Colors::BG_LCD());
     let mut flags: Vec<(MarkerRef, f64, String)> = session
         .markers
         .iter()
@@ -2252,10 +2252,10 @@ fn marker_lane(
         let selected = matches!(what, MarkerRef::Marker(m) if st.selected_marker == Some(m));
         let fill = match what {
             MarkerRef::Marker(_) if selected => Color32::WHITE,
-            MarkerRef::Marker(_) => S1Colors::TEXT_SECONDARY,
-            _ => S1Colors::SOLO_YELLOW,
+            MarkerRef::Marker(_) => S1Colors::TEXT_SECONDARY(),
+            _ => S1Colors::SOLO_YELLOW(),
         };
-        p.rect_filled(r, CornerRadius::same(2), fill);
+        p.rect_filled(r, crate::theme::rad(2), fill);
         p.galley(
             Pos2::new(r.left() + 4.0, r.center().y - text.size().y / 2.0),
             text,
@@ -2278,10 +2278,10 @@ fn lyric_lane(
     actions: &mut Vec<UiAction>,
 ) {
     let p = ui.painter_at(lane);
-    p.rect_filled(lane, CornerRadius::ZERO, S1Colors::BG_DEEP);
+    p.rect_filled(lane, CornerRadius::ZERO, S1Colors::BG_DEEP());
     p.line_segment(
         [lane.left_bottom(), lane.right_bottom()],
-        Stroke::new(1.0_f32, S1Colors::BORDER_DARK),
+        Stroke::new(1.0_f32, S1Colors::BORDER_DARK()),
     );
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let back = ui.interact(lane, Id::new("lyric_lane"), Sense::click());
@@ -2313,7 +2313,7 @@ fn lyric_lane(
         let text = p.layout_no_wrap(
             lyric.text.clone(),
             FontId::proportional(10.5),
-            S1Colors::TEXT_PRIMARY,
+            S1Colors::TEXT_PRIMARY(),
         );
         // Up to the next lyric
         let room = lyrics
@@ -2354,17 +2354,17 @@ fn lyric_lane(
             }
         });
         let fill = if st.selected_lyric == Some(lyric.id) {
-            S1Colors::ACCENT
+            S1Colors::ACCENT()
         } else if singing == Some(lyric.id) {
             Color32::from_gray(110)
         } else {
             Color32::from_gray(62)
         };
-        p.rect_filled(r, CornerRadius::same(2), fill);
+        p.rect_filled(r, crate::theme::rad(2), fill);
         p.with_clip_rect(visible).galley(
             Pos2::new(r.left() + 4.0, r.center().y - text.size().y / 2.0),
             text,
-            S1Colors::TEXT_PRIMARY,
+            S1Colors::TEXT_PRIMARY(),
         );
     }
     if let Some(id) = remove {
@@ -2423,7 +2423,7 @@ fn play_start_flag(
             Pos2::new(x + 9.0, r.center().y + 1.0),
             Pos2::new(x, r.bottom()),
         ],
-        S1Colors::PLAY_GREEN,
+        S1Colors::PLAY_GREEN(),
         Stroke::NONE,
     ));
 }
@@ -2464,9 +2464,9 @@ fn paint_grid(p: &Painter, area: Rect, scroll: f64, ppb: f32, view_beats: f64) {
             if (b / BEATS_PER_BAR as i64) % bar_every != 0 {
                 continue;
             }
-            Color32::from_rgb(38, 52, 70)
+            crate::theme::skin(Color32::from_rgb(38, 52, 70), Color32::from_rgb(58, 54, 130))
         } else if ppb >= 9.0 {
-            Color32::from_rgb(25, 35, 49)
+            crate::theme::skin(Color32::from_rgb(25, 35, 49), Color32::from_rgb(34, 32, 86))
         } else {
             continue;
         };
@@ -2505,14 +2505,14 @@ pub(crate) fn paint_ruler_numbers(
                     Pos2::new(x, ruler.top() + top_inset),
                     Pos2::new(x, ruler.bottom()),
                 ],
-                Stroke::new(1.0_f32, S1Colors::TEXT_MUTED),
+                Stroke::new(1.0_f32, S1Colors::TEXT_MUTED()),
             );
             p.text(
                 Pos2::new(x + 3.0, ruler.top() + top_inset + 1.0),
                 Align2::LEFT_TOP,
                 format!("{}", bar + 1),
                 FontId::proportional(10.0),
-                S1Colors::TEXT_SECONDARY,
+                S1Colors::TEXT_SECONDARY(),
             );
         } else if bar_px >= 8.0 {
             p.line_segment(
@@ -2520,7 +2520,7 @@ pub(crate) fn paint_ruler_numbers(
                     Pos2::new(x, ruler.bottom() - 4.0),
                     Pos2::new(x, ruler.bottom()),
                 ],
-                Stroke::new(1.0_f32, S1Colors::TEXT_MUTED),
+                Stroke::new(1.0_f32, S1Colors::TEXT_MUTED()),
             );
         }
     }
@@ -2571,8 +2571,8 @@ fn paint_clip(
     } else {
         color
     };
-    let body = mix_color(base, S1Colors::BG_DEEP, 0.58);
-    let rounding = CornerRadius::same(2);
+    let body = mix_color(base, S1Colors::BG_DEEP(), 0.58);
+    let rounding = crate::theme::rad(2);
     p.rect_filled(r, rounding, body);
     let head = Rect::from_min_max(
         r.min,
@@ -2656,7 +2656,7 @@ fn paint_clip(
                     Align2::LEFT_CENTER,
                     "?",
                     FontId::proportional(11.0),
-                    S1Colors::MUTE_RED,
+                    S1Colors::MUTE_RED(),
                 );
             }
         }
@@ -2824,25 +2824,25 @@ fn draw_track_header(
 
     let p = ui.painter_at(clip);
     let bg = if selected {
-        S1Colors::BG_STRIP_SELECTED
+        S1Colors::BG_STRIP_SELECTED()
     } else {
-        S1Colors::BG_STRIP
+        S1Colors::BG_STRIP()
     };
     let card = r.shrink2(Vec2::new(4.0, 1.5));
-    p.rect_filled(card, CornerRadius::same(5), bg);
+    p.rect_filled(card, crate::theme::rad(5), bg);
     let col = track_color(track.color);
     p.rect_filled(
         Rect::from_min_size(card.min, Vec2::new(4.0, card.height())),
-        CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 },
+        if crate::theme::retro() { CornerRadius::ZERO } else { CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 } },
         col,
     );
-    s1_frame(&p, card, CornerRadius::same(5), selected);
+    s1_frame(&p, card, crate::theme::rad(5), selected);
     p.text(
         Pos2::new(r.left() + 16.0, r.top() + name_y),
         Align2::CENTER_CENTER,
         format!("{}", number),
         FontId::proportional(9.5),
-        S1Colors::TEXT_MUTED,
+        S1Colors::TEXT_MUTED(),
     );
     // Under the number: opens the layers of a track that has takes
     if two_lines && !track.layers.is_empty() {
@@ -2860,9 +2860,9 @@ fn draw_track_header(
                 vec![tri(-2.0, -4.0), tri(3.0, 0.0), tri(-2.0, 4.0)]
             },
             if toggle.hovered() {
-                S1Colors::TEXT_PRIMARY
+                S1Colors::TEXT_PRIMARY()
             } else {
-                S1Colors::TEXT_SECONDARY
+                S1Colors::TEXT_SECONDARY()
             },
             Stroke::NONE,
         ));
@@ -2907,9 +2907,9 @@ fn draw_track_header(
         if let Some(badge) = &group.badge {
             let at = Pos2::new(r.right() - name_end, r.top() + name_y);
             let color = if badge.active {
-                S1Colors::ACCENT
+                S1Colors::ACCENT()
             } else {
-                S1Colors::TEXT_MUTED
+                S1Colors::TEXT_MUTED()
             };
             let font = FontId::proportional(9.5);
             let mark = p.text(at, Align2::RIGHT_CENTER, &badge.text, font, color);
@@ -2925,7 +2925,7 @@ fn draw_track_header(
             Align2::LEFT_CENTER,
             &track.name,
             FontId::proportional(11.5),
-            S1Colors::TEXT_PRIMARY,
+            S1Colors::TEXT_PRIMARY(),
         );
     }
 
@@ -2949,23 +2949,23 @@ fn draw_track_header(
     bui.set_clip_rect(clip);
     bui.spacing_mut().item_spacing.x = 3.0;
     let b = Vec2::new(20.0, 16.0);
-    if s1_toggle_button(&mut bui, "M", track.mute, S1Colors::MUTE_RED, b).clicked() {
+    if s1_toggle_button(&mut bui, "M", track.mute, S1Colors::MUTE_RED(), b).clicked() {
         track.mute = !track.mute;
     }
-    if s1_toggle_button(&mut bui, "S", track.solo, S1Colors::SOLO_YELLOW, b).clicked() {
+    if s1_toggle_button(&mut bui, "S", track.solo, S1Colors::SOLO_YELLOW(), b).clicked() {
         track.solo = !track.solo;
     }
     if !two_lines {
         return;
     }
-    if s1_icon_button(&mut bui, S1Icon::Record, track.arm, S1Colors::ARM_RED, b).clicked() {
+    if s1_icon_button(&mut bui, S1Icon::Record, track.arm, S1Colors::ARM_RED(), b).clicked() {
         track.arm = !track.arm;
     }
     if s1_icon_button(
         &mut bui,
         S1Icon::Monitor,
         track.monitor,
-        S1Colors::MONITOR,
+        S1Colors::MONITOR(),
         b,
     )
     .clicked()
@@ -2976,7 +2976,7 @@ fn draw_track_header(
     if track.kind == TrackKind::Instrument {
         let inst = track.instrument.as_ref().filter(|i| !i.deactivated);
         let open = inst.is_some_and(|i| open_editor_ids.contains(&i.id));
-        let resp = s1_icon_button(&mut bui, S1Icon::Keyboard, open, S1Colors::INSTRUMENT_VIOLET, b)
+        let resp = s1_icon_button(&mut bui, S1Icon::Keyboard, open, S1Colors::INSTRUMENT_VIOLET(), b)
             .on_hover_text(command::key_of(Cmd::InstrumentEditor));
         if resp.clicked() {
             actions.push(UiAction::SelectTrack(tid));
@@ -2989,9 +2989,15 @@ fn draw_track_header(
 
 /// Rounded top of a card (the bottom meets what is under it)
 fn top_corners() -> CornerRadius {
+    if crate::theme::retro() {
+        return CornerRadius::ZERO;
+    }
     CornerRadius { nw: CARD_R, ne: CARD_R, sw: 0, se: 0 }
 }
 
 fn bottom_corners() -> CornerRadius {
+    if crate::theme::retro() {
+        return CornerRadius::ZERO;
+    }
     CornerRadius { nw: 0, ne: 0, sw: CARD_R, se: CARD_R }
 }

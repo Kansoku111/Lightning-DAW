@@ -7,8 +7,6 @@ mod ui;
 mod vst3_host;
 
 use crate::ui::app::LightningDawApp;
-use egui::{FontData, FontDefinitions, FontFamily};
-use std::sync::Arc;
 
 #[cfg(windows)]
 struct ComGuard(bool);
@@ -33,36 +31,6 @@ impl Drop for ComGuard {
             }
         }
     }
-}
-
-fn setup_japanese_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-
-    #[cfg(windows)]
-    let candidates = [
-        r"C:\Windows\Fonts\YuGothM.ttc",
-        r"C:\Windows\Fonts\meiryo.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-    ];
-    #[cfg(not(windows))]
-    let candidates: [&str; 0] = [];
-
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("jp_font".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.push("jp_font".to_owned());
-            }
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
-                fam.push("jp_font".to_owned());
-            }
-            break;
-        }
-    }
-
-    ctx.set_fonts(fonts);
 }
 
 fn main() -> eframe::Result<()> {
@@ -98,7 +66,6 @@ fn main() -> eframe::Result<()> {
         "Lightning DAW",
         native_options,
         Box::new(|cc| {
-            setup_japanese_fonts(&cc.egui_ctx);
             Ok(Box::new(LightningDawApp::new(cc)))
         }),
     )

@@ -3,7 +3,7 @@
 
 use crate::model::takes::RecordSettings;
 use crate::theme::S1Colors;
-use egui::{Align2, CornerRadius, Rect, Sense, Vec2};
+use egui::{Align2, Rect, Sense, Vec2};
 use std::path::Path;
 
 /// A record-armed track.
@@ -75,14 +75,14 @@ fn meter(ui: &mut egui::Ui, level: f32) {
     let db = 20.0 * level.max(1e-6).log10();
     let part = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
     ui.painter()
-        .rect_filled(r, CornerRadius::same(1), S1Colors::BG_LCD);
+        .rect_filled(r, crate::theme::rad(1), S1Colors::BG_LCD());
     ui.painter().rect_filled(
         Rect::from_min_size(r.min, Vec2::new(r.width() * part, r.height())),
-        CornerRadius::same(1),
+        crate::theme::rad(1),
         if level >= 0.99 {
-            S1Colors::MUTE_RED
+            S1Colors::MUTE_RED()
         } else {
-            S1Colors::PLAY_GREEN
+            S1Colors::PLAY_GREEN()
         },
     );
 }

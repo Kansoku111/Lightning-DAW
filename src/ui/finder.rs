@@ -4,7 +4,7 @@
 use crate::model::session::{Session, TrackId};
 use crate::theme::S1Colors;
 use crate::ui::command::{Cmd, COMMANDS};
-use egui::{Align2, CornerRadius, FontId, Key, Pos2, Sense, Vec2};
+use egui::{Align2, FontId, Key, Pos2, Sense, Vec2};
 
 /// Where F1 was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,23 +228,23 @@ pub fn draw_finder(
                         }
                         let p = ui.painter();
                         if i == f.row {
-                            p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_STRIP_SELECTED);
+                            p.rect_filled(r, crate::theme::rad(2), S1Colors::BG_STRIP_SELECTED());
                         } else if resp.hovered() {
-                            p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
+                            p.rect_filled(r, crate::theme::rad(2), S1Colors::BG_SLOT_HOVER());
                         }
                         p.text(
                             Pos2::new(r.left() + 6.0, r.center().y),
                             Align2::LEFT_CENTER,
                             name,
                             FontId::proportional(11.5),
-                            S1Colors::TEXT_PRIMARY,
+                            S1Colors::TEXT_PRIMARY(),
                         );
                         p.text(
                             Pos2::new(r.right() - 6.0, r.center().y),
                             Align2::RIGHT_CENTER,
                             note,
                             FontId::proportional(10.0),
-                            S1Colors::TEXT_MUTED,
+                            S1Colors::TEXT_MUTED(),
                         );
                     }
                 });

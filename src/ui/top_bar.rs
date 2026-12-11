@@ -6,7 +6,7 @@ use crate::theme::{
 use crate::ui::command::{self, Cmd, Dir, NavMode};
 use crate::ui::{add_track_menu, format_bbt, EditArea, EditCmd, LowerView, Tool, UiAction};
 use egui::{
-    Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    Align, Align2, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2,
 };
 
@@ -43,7 +43,7 @@ pub fn draw_top_bar(
         Align2::CENTER_CENTER,
         session.display_name(),
         FontId::proportional(12.0),
-        S1Colors::TEXT_SECONDARY,
+        S1Colors::TEXT_SECONDARY(),
     );
 
     ui.allocate_ui_with_layout(bar.size(), Layout::left_to_right(Align::Center), |ui| {
@@ -69,7 +69,7 @@ pub fn draw_top_bar(
                     );
                     let studio_one = crate::model::studio_one::recent_songs();
                     if songs.is_empty() && studio_one.is_empty() {
-                        ui.label(RichText::new("なし").color(S1Colors::TEXT_MUTED));
+                        ui.label(RichText::new("なし").color(S1Colors::TEXT_MUTED()));
                     }
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
                         let mut open = |ui: &mut egui::Ui, path: std::path::PathBuf| {
@@ -91,7 +91,7 @@ pub fn draw_top_bar(
                             if own {
                                 ui.separator();
                             }
-                            ui.label(RichText::new("Studio One").small().color(S1Colors::TEXT_MUTED));
+                            ui.label(RichText::new("Studio One").small().color(S1Colors::TEXT_MUTED()));
                             for path in studio_one {
                                 open(ui, path);
                             }
@@ -218,6 +218,10 @@ pub fn draw_top_bar(
                     actions.push(UiAction::ToggleLyrics);
                     ui.close_menu();
                 }
+                if ui.button(check(crate::theme::retro(), "レトロ表示")).clicked() {
+                    actions.push(UiAction::ToggleRetroSkin);
+                    ui.close_menu();
+                }
                 ui.separator();
                 let narrow = command::label("Narrow コンソール", Cmd::NarrowConsole);
                 if ui.button(check(*console_narrow, &narrow)).clicked() {
@@ -260,7 +264,7 @@ pub fn draw_top_bar(
             (S1Icon::Monitor, Tool::Listen, "リッスンツール"),
         ] {
             let on = *tool == choice;
-            if s1_icon_button(ui, icon, on, S1Colors::ACCENT, Vec2::new(24.0, 20.0))
+            if s1_icon_button(ui, icon, on, S1Colors::ACCENT(), Vec2::new(24.0, 20.0))
                 .on_hover_text(command::label(name, Cmd::Tool(choice)))
                 .clicked()
             {
@@ -309,9 +313,9 @@ pub fn draw_bottom_transport(
     let center = Rect::from_center_size(bar.center(), Vec2::new(center_w, BAR_H));
     ui.painter().rect(
         center.expand2(Vec2::new(10.0, 3.0)),
-        CornerRadius::same(5),
-        S1Colors::BG_LCD,
-        Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE),
+        crate::theme::rad(5),
+        S1Colors::BG_LCD(),
+        Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE()),
         StrokeKind::Outside,
     );
 
@@ -322,24 +326,24 @@ pub fn draw_bottom_transport(
         let cpu = engine.cpu_load_percent();
         let (cpu_rect, cpu_resp) = ui.allocate_exact_size(Vec2::new(44.0, 8.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(cpu_rect, CornerRadius::same(1), S1Colors::BG_LCD);
+        p.rect_filled(cpu_rect, crate::theme::rad(1), S1Colors::BG_LCD());
         p.rect_stroke(
             cpu_rect,
-            CornerRadius::same(1),
-            Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE),
+            crate::theme::rad(1),
+            Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE()),
             StrokeKind::Outside,
         );
         let fill_w = (cpu / 100.0).clamp(0.0, 1.0) * cpu_rect.width();
         if fill_w > 0.5 {
             p.rect_filled(
                 Rect::from_min_size(cpu_rect.min, Vec2::new(fill_w, cpu_rect.height())),
-                CornerRadius::same(1),
+                crate::theme::rad(1),
                 if cpu > 75.0 {
-                    S1Colors::METER_RED
+                    S1Colors::METER_RED()
                 } else if cpu > 45.0 {
-                    S1Colors::METER_YELLOW
+                    S1Colors::METER_YELLOW()
                 } else {
-                    S1Colors::METER_GREEN
+                    S1Colors::METER_GREEN()
                 },
             );
         }
@@ -350,7 +354,7 @@ pub fn draw_bottom_transport(
         ui.label(
             RichText::new(format!("{:.1} kHz   {:.1} ms", sr / 1000.0, plugin_latency_ms))
                 .size(10.5)
-                .color(S1Colors::TEXT_SECONDARY),
+                .color(S1Colors::TEXT_SECONDARY()),
         );
 
         let status_w = (center.left() - 16.0 - ui.cursor().left()).max(0.0);
@@ -363,7 +367,7 @@ pub fn draw_bottom_transport(
                         egui::Label::new(
                             RichText::new(status_message)
                                 .size(10.0)
-                                .color(S1Colors::TEXT_MUTED),
+                                .color(S1Colors::TEXT_MUTED()),
                         )
                         .truncate(),
                     );
@@ -407,7 +411,7 @@ pub fn draw_bottom_transport(
         let b = Vec2::new(24.0, 20.0);
 
         let running = engine.is_running();
-        if s1_icon_button(ui, S1Icon::Power, running, S1Colors::ACCENT, b)
+        if s1_icon_button(ui, S1Icon::Power, running, S1Colors::ACCENT(), b)
             .on_hover_text("Audio Engine")
             .clicked()
         {
@@ -417,28 +421,28 @@ pub fn draw_bottom_transport(
         // Transport
         ui.spacing_mut().item_spacing.x = 2.0;
         let playing = engine.transport_playing();
-        if s1_icon_button(ui, S1Icon::ToStart, false, S1Colors::ACCENT, b)
+        if s1_icon_button(ui, S1Icon::ToStart, false, S1Colors::ACCENT(), b)
             .on_hover_text(command::key_of(TO_START))
             .clicked()
         {
             actions.push(UiAction::Cmd(TO_START));
         }
-        if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT, b).clicked() {
+        if s1_icon_button(ui, S1Icon::Stop, false, S1Colors::ACCENT(), b).clicked() {
             actions.push(UiAction::Cmd(Cmd::Stop));
         }
-        if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::PLAY_GREEN, b)
+        if s1_icon_button(ui, S1Icon::Play, playing, S1Colors::PLAY_GREEN(), b)
             .on_hover_text(command::key_of(Cmd::TogglePlay))
             .clicked()
         {
             actions.push(UiAction::Cmd(Cmd::TogglePlay));
         }
-        if s1_icon_button(ui, S1Icon::Record, engine.transport_recording(), S1Colors::ARM_RED, b)
+        if s1_icon_button(ui, S1Icon::Record, engine.transport_recording(), S1Colors::ARM_RED(), b)
             .on_hover_text(command::key_of(Cmd::Record))
             .clicked()
         {
             actions.push(UiAction::ToggleRecord);
         }
-        if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT, b)
+        if s1_icon_button(ui, S1Icon::Loop, session.loop_enabled, S1Colors::ACCENT(), b)
             .on_hover_text(command::key_of(Cmd::Loop))
             .clicked()
         {
@@ -452,7 +456,7 @@ pub fn draw_bottom_transport(
             egui::Label::new(
                 RichText::new(format!("{:>9}", format_bbt(pos)))
                     .font(FontId::monospace(14.0))
-                    .color(S1Colors::TEXT_PRIMARY),
+                    .color(S1Colors::TEXT_PRIMARY()),
             )
             .selectable(false),
         );
@@ -460,14 +464,14 @@ pub fn draw_bottom_transport(
         ui.label(
             RichText::new(format!("{}:{:06.3}", (secs / 60.0).floor() as i64, secs % 60.0))
                 .font(FontId::monospace(10.5))
-                .color(S1Colors::TEXT_MUTED),
+                .color(S1Colors::TEXT_MUTED()),
         );
         ui.add_space(4.0);
 
         ui.label(
             RichText::new("4/4")
                 .size(13.0)
-                .color(S1Colors::TEXT_PRIMARY),
+                .color(S1Colors::TEXT_PRIMARY()),
         );
 
         ui.scope(|ui| {
@@ -486,7 +490,7 @@ pub fn draw_bottom_transport(
             ui,
             S1Icon::Metronome,
             session.metronome_enabled,
-            S1Colors::ACCENT,
+            S1Colors::ACCENT(),
             b,
         )
         .on_hover_text(command::label("Metronome", Cmd::Click))

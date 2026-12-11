@@ -219,7 +219,7 @@ fn draw_envelope(
     let color = if track.auto_mode == AutoMode::Off {
         Color32::from_gray(130)
     } else {
-        Color32::from_rgb(110, 222, 248)
+        crate::theme::skin(Color32::from_rgb(110, 222, 248), Color32::from_rgb(255, 214, 0))
     };
     let points = track.envelope(target).map(|e| e.points.as_slice());
     let points = points.unwrap_or_default();
@@ -524,9 +524,9 @@ fn draw_chooser(
             return;
         }
         let color = if text == "Touch" || text == "Latch" || text == "Write" {
-            S1Colors::MUTE_RED
+            S1Colors::MUTE_RED()
         } else {
-            S1Colors::TEXT_SECONDARY
+            S1Colors::TEXT_SECONDARY()
         };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         child.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
@@ -538,7 +538,7 @@ fn draw_chooser(
                     .font(FontId::proportional(9.5))
                     .color(color),
             )
-            .fill(S1Colors::BG_SLOT)
+            .fill(S1Colors::BG_SLOT())
             .min_size(r.size()),
             |ui| menu(ui),
         )

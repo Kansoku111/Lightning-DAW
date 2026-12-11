@@ -145,7 +145,7 @@ pub fn draw_settings_modal(
                         RichText::new(path.to_string_lossy().as_ref())
                             .monospace()
                             .size(11.0)
-                            .color(S1Colors::TEXT_SECONDARY),
+                            .color(S1Colors::TEXT_SECONDARY()),
                     );
                     if ui.small_button("削除").clicked() {
                         remove_idx = Some(i);

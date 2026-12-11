@@ -4,7 +4,7 @@
 use crate::theme::S1Colors;
 use crate::ui::keys::KeyPress;
 use crate::vst3_host::MidiEvent;
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 /// (key, semitones above the C of the octave), black keys on the row above
 const KEYS: [(u8, u8); 16] = [
@@ -150,14 +150,14 @@ impl Qwerty {
                     let down = self.held.iter().any(|h| h.1 == pitch);
                     let black = is_black(up);
                     let fill = match (down, black) {
-                        (true, _) => S1Colors::ACCENT,
+                        (true, _) => S1Colors::ACCENT(),
                         (false, true) => Color32::from_rgb(18, 24, 34),
                         (false, false) => Color32::from_rgb(214, 222, 232),
                     };
-                    painter.rect_filled(r.shrink(0.5), CornerRadius::same(2), fill);
+                    painter.rect_filled(r.shrink(0.5), crate::theme::rad(2), fill);
                     painter.rect_stroke(
                         r.shrink(0.5),
-                        CornerRadius::same(2),
+                        crate::theme::rad(2),
                         Stroke::new(1.0_f32, Color32::from_rgb(6, 9, 14)),
                         StrokeKind::Inside,
                     );

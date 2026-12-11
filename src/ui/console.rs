@@ -186,8 +186,8 @@ pub fn draw_console(
 fn side_panel(ui: &mut Ui, h: f32, w: f32, salt: &str) -> (Ui, Rect) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(CARD_R), S1Colors::BG_PANEL);
-    s1_frame(ui.painter(), rect, CornerRadius::same(CARD_R), false);
+        .rect_filled(rect, crate::theme::rad(CARD_R), S1Colors::BG_PANEL());
+    s1_frame(ui.painter(), rect, crate::theme::rad(CARD_R), false);
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(salt)
@@ -204,7 +204,7 @@ fn panel_title(ui: &mut Ui, title: &str) {
     ui.label(
         RichText::new(title)
             .size(10.0)
-            .color(S1Colors::TEXT_SECONDARY),
+            .color(S1Colors::TEXT_SECONDARY()),
     );
     ui.add_space(2.0);
 }
@@ -252,16 +252,16 @@ fn draw_channel_list(
                 }
                 let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
                 if selected.contains(&t.id) {
-                    p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_STRIP_SELECTED);
+                    p.rect_filled(r, crate::theme::rad(2), S1Colors::BG_STRIP_SELECTED());
                 } else if resp.hovered() {
-                    p.rect_filled(r, CornerRadius::same(2), S1Colors::BG_SLOT_HOVER);
+                    p.rect_filled(r, crate::theme::rad(2), S1Colors::BG_SLOT_HOVER());
                 }
                 p.text(
                     Pos2::new(r.left() + 18.0, r.center().y),
                     Align2::RIGHT_CENTER,
                     number,
                     FontId::proportional(9.5),
-                    S1Colors::TEXT_MUTED,
+                    S1Colors::TEXT_MUTED(),
                 );
                 let color = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
                 p.rect_filled(
@@ -279,16 +279,16 @@ fn draw_channel_list(
                         &t.name,
                         FontId::proportional(10.5),
                         if hidden {
-                            S1Colors::TEXT_MUTED
+                            S1Colors::TEXT_MUTED()
                         } else {
-                            S1Colors::TEXT_PRIMARY
+                            S1Colors::TEXT_PRIMARY()
                         },
                     );
                 if t.id != 0 {
                     if hidden {
-                        p.circle_stroke(dot.center(), 3.0, Stroke::new(1.0_f32, S1Colors::TEXT_MUTED));
+                        p.circle_stroke(dot.center(), 3.0, Stroke::new(1.0_f32, S1Colors::TEXT_MUTED()));
                     } else {
-                        p.circle_filled(dot.center(), 3.0, S1Colors::TEXT_SECONDARY);
+                        p.circle_filled(dot.center(), 3.0, S1Colors::TEXT_SECONDARY());
                     }
                 }
             }
@@ -380,7 +380,7 @@ fn draw_empty_area(
             Align2::CENTER_CENTER,
             "+",
             FontId::proportional(22.0),
-            S1Colors::ACCENT,
+            S1Colors::ACCENT(),
         );
     }
 }
@@ -426,14 +426,14 @@ fn draw_channel_strip(
 
     ui.painter().rect_filled(
         rect,
-        CornerRadius::same(CARD_R),
+        crate::theme::rad(CARD_R),
         if selected {
-            S1Colors::BG_STRIP_SELECTED
+            S1Colors::BG_STRIP_SELECTED()
         } else {
-            S1Colors::BG_STRIP
+            S1Colors::BG_STRIP()
         },
     );
-    s1_frame(ui.painter(), rect, CornerRadius::same(CARD_R), selected);
+    s1_frame(ui.painter(), rect, crate::theme::rad(CARD_R), selected);
 
     let inner = rect.shrink(PAD);
     let fader_h = (inner.height() * 0.36).clamp(96.0, 230.0);
@@ -477,7 +477,7 @@ fn draw_channel_strip(
             let mut rack = rack_ui(ui, sends_rect, ("sends_rack", track_id), selected);
             rack_header(&mut rack, "Sends", |ui| {
                 if cx.buses.is_empty() {
-                    ui.label(RichText::new("バスなし").color(S1Colors::TEXT_MUTED));
+                    ui.label(RichText::new("バスなし").color(S1Colors::TEXT_MUTED()));
                 }
                 for (bid, bname, _) in cx.buses {
                     if ui.button(bname).clicked() {
@@ -556,7 +556,7 @@ fn draw_channel_strip(
             ui.label(
                 RichText::new(pan_label(track.pan))
                     .size(9.5)
-                    .color(S1Colors::TEXT_SECONDARY),
+                    .color(S1Colors::TEXT_SECONDARY()),
             );
         });
     });
@@ -569,25 +569,25 @@ fn draw_channel_strip(
     let bw = ((w - 2.0) * 0.5).floor();
     let b = Vec2::new(bw, BTN_H);
     ui.horizontal(|ui| {
-        if s1_toggle_button(ui, "M", track.mute, S1Colors::MUTE_RED, b).clicked() {
+        if s1_toggle_button(ui, "M", track.mute, S1Colors::MUTE_RED(), b).clicked() {
             track.mute = !track.mute;
             actions.push(UiAction::SelectTrack(track_id));
         }
-        if !is_master && s1_toggle_button(ui, "S", track.solo, S1Colors::SOLO_YELLOW, b).clicked() {
+        if !is_master && s1_toggle_button(ui, "S", track.solo, S1Colors::SOLO_YELLOW(), b).clicked() {
             track.solo = !track.solo;
             actions.push(UiAction::SelectTrack(track_id));
         }
     });
     ui.horizontal(|ui| {
         if has_sends {
-            if s1_icon_button(ui, S1Icon::Record, track.arm, S1Colors::ARM_RED, b)
+            if s1_icon_button(ui, S1Icon::Record, track.arm, S1Colors::ARM_RED(), b)
                 .on_hover_text("Record")
                 .clicked()
             {
                 track.arm = !track.arm;
                 actions.push(UiAction::SelectTrack(track_id));
             }
-            if s1_icon_button(ui, S1Icon::Monitor, track.monitor, S1Colors::MONITOR, b)
+            if s1_icon_button(ui, S1Icon::Monitor, track.monitor, S1Colors::MONITOR(), b)
                 .on_hover_text("Monitor (U)")
                 .clicked()
             {
@@ -628,13 +628,13 @@ fn draw_channel_strip(
         ui.label(
             RichText::new(number)
                 .size(9.0)
-                .color(S1Colors::TEXT_MUTED),
+                .color(S1Colors::TEXT_MUTED()),
         );
         if let Some(badge) = cx.badges.get(&track_id) {
             ui.label(RichText::new(&badge.text).size(9.0).color(if badge.active {
-                S1Colors::ACCENT
+                S1Colors::ACCENT()
             } else {
-                S1Colors::TEXT_MUTED
+                S1Colors::TEXT_MUTED()
             }))
             .on_hover_text(&badge.name);
         }
@@ -645,9 +645,9 @@ fn draw_channel_strip(
                     RichText::new(format!("{:.1}", 20.0 * peak.log10()))
                         .size(9.0)
                         .color(if peak >= 0.98 {
-                            S1Colors::METER_RED
+                            S1Colors::METER_RED()
                         } else {
-                            S1Colors::TEXT_MUTED
+                            S1Colors::TEXT_MUTED()
                         }),
                 );
             });
@@ -658,8 +658,8 @@ fn draw_channel_strip(
 /// A framed rack; `lit` when its strip is selected or a plugin is dragged over it
 fn rack_ui(ui: &mut Ui, rect: Rect, salt: (&'static str, TrackId), lit: bool) -> Ui {
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(4), S1Colors::BG_DEEP);
-    s1_frame(ui.painter(), rect, CornerRadius::same(4), lit);
+        .rect_filled(rect, crate::theme::rad(4), S1Colors::BG_DEEP());
+    s1_frame(ui.painter(), rect, crate::theme::rad(4), lit);
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(salt)
@@ -678,11 +678,11 @@ fn io_menu(ui: &mut Ui, w: f32, label: &str, add_contents: impl FnOnce(&mut Ui))
         egui::Button::new(
             RichText::new(label)
                 .size(9.5)
-                .color(S1Colors::TEXT_PRIMARY),
+                .color(S1Colors::TEXT_PRIMARY()),
         )
-        .fill(S1Colors::BG_LCD)
-        .stroke(Stroke::new(1.0_f32, S1Colors::FRAME))
-        .corner_radius(CornerRadius::same(3))
+        .fill(S1Colors::BG_LCD())
+        .stroke(crate::theme::field_stroke())
+        .corner_radius(crate::theme::rad(3))
         .truncate()
         .min_size(Vec2::new(w, IO_H)),
         add_contents,
@@ -737,7 +737,7 @@ fn draw_io(ui: &mut Ui, track: &mut Track, cx: &StripCtx<'_>, w: f32, actions: &
         }
 
         if track.kind == TrackKind::Master {
-            s1_field(ui, "Out 1/2", S1Colors::TEXT_SECONDARY, Vec2::new(w, IO_H));
+            s1_field(ui, "Out 1/2", S1Colors::TEXT_SECONDARY(), Vec2::new(w, IO_H));
         } else {
             let label = match &track.output {
                 TrackOutputRoute::Master => "Main".to_string(),
@@ -806,8 +806,8 @@ fn draw_nameplate(
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         // A pill tinted with the channel color, outlined in it
-        let r = CornerRadius::same((rect.height() * 0.5) as u8);
-        let fill = mix_color(S1Colors::BG_STRIP, color, if selected { 0.42 } else { 0.24 });
+        let r = crate::theme::rad((rect.height() * 0.5) as u8);
+        let fill = mix_color(S1Colors::BG_STRIP(), color, if selected { 0.42 } else { 0.24 });
         p.rect_filled(rect, r, fill);
         p.rect_stroke(
             rect,
@@ -816,7 +816,7 @@ fn draw_nameplate(
             StrokeKind::Inside,
         );
         // Centered when it fits, otherwise left-aligned so the start of the name stays readable.
-        let fg = S1Colors::TEXT_PRIMARY;
+        let fg = S1Colors::TEXT_PRIMARY();
         let galley = p.layout_no_wrap(track.name.clone(), FontId::proportional(10.5), fg);
         let size = galley.size();
         let x = if size.x > rect.width() - 6.0 {

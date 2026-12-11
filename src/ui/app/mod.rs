@@ -28,7 +28,7 @@ use crate::ui::qwerty::Qwerty;
 use crate::ui::record_panel::{draw_record_panel, free_space, ArmedTrack};
 use crate::ui::{EditArea, EditCmd, LowerView, Tool};
 use std::path::{Path, PathBuf};
-use crate::theme::{apply_studio_one_theme, S1Colors, CARD_R};
+use crate::theme::{set_skin, S1Colors, CARD_R};
 use crate::ui::browser::{draw_browser, BrowserCtx};
 use crate::ui::finder::{draw_finder, Finder};
 use crate::ui::settings_modal::draw_settings_modal;
@@ -38,7 +38,7 @@ use crate::ui::{BrowserState, BrowserTab, UiAction};
 use crate::vst3_host::editor_window::{self, EditorSpec, Tab, TabClick};
 use crate::vst3_host::{scan_plugins, MidiEvent, PluginInstance, ScanResult};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
-use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke};
+use egui::{Color32, FontId, Frame, Margin, Stroke};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,13 +205,13 @@ pub struct LightningDawApp {
 
 impl LightningDawApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_studio_one_theme(&cc.egui_ctx);
         // Ctrl++ / Ctrl+- zoom the timeline, not the whole window
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let plugin_cache = PluginCache::load_from_disk();
 
         let prefs = Prefs::load();
+        set_skin(&cc.egui_ctx, prefs.retro_skin);
         let mut session = Session::new_song();
         if let Some(audio) = &prefs.audio {
             session.audio_config = audio.clone();
@@ -2119,6 +2119,12 @@ impl LightningDawApp {
                 }
                 UiAction::PasteLyrics(beat) => self.paste_lyrics(beat),
                 UiAction::ToggleLyrics => self.session.show_lyrics = !self.session.show_lyrics,
+                UiAction::ToggleRetroSkin => {
+                    self.prefs.retro_skin = !self.prefs.retro_skin;
+                    if !self.ui_only {
+                        self.prefs.save();
+                    }
+                }
                 UiAction::ShowPad(pad) => self.show_pad(pad),
                 UiAction::DeletePad(id) => self.delete_pad(id),
                 UiAction::RenamePad(id) => {
@@ -2377,6 +2383,9 @@ impl eframe::App for LightningDawApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(33));
+        if crate::theme::retro() != self.prefs.retro_skin {
+            set_skin(ctx, self.prefs.retro_skin);
+        }
 
         self.drain_pending_drops();
         if self.instantiate_pending {
@@ -2477,7 +2486,7 @@ impl eframe::App for LightningDawApp {
         egui::TopBottomPanel::top("s1_top_bar")
             .frame(
                 Frame::new()
-                    .fill(S1Colors::BG_APP)
+                    .fill(S1Colors::BG_APP())
                     .inner_margin(Margin::symmetric(8, 4)),
             )
             .show(ctx, |ui| {
@@ -2510,9 +2519,9 @@ impl eframe::App for LightningDawApp {
         egui::TopBottomPanel::bottom("s1_bottom_transport")
             .frame(
                 Frame::new()
-                    .fill(S1Colors::BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, S1Colors::FRAME))
-                    .corner_radius(CornerRadius::same(CARD_R))
+                    .fill(S1Colors::BG_PANEL())
+                    .stroke(crate::theme::card_stroke())
+                    .corner_radius(crate::theme::rad(CARD_R))
                     .outer_margin(Margin { left: 6, right: 6, top: 3, bottom: 6 })
                     .inner_margin(Margin::symmetric(10, 6)),
             )
@@ -2549,9 +2558,9 @@ impl eframe::App for LightningDawApp {
                 .max_width(360.0)
                 .frame(
                     Frame::new()
-                        .fill(S1Colors::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, S1Colors::FRAME))
-                        .corner_radius(CornerRadius::same(CARD_R))
+                        .fill(S1Colors::BG_PANEL())
+                        .stroke(crate::theme::card_stroke())
+                        .corner_radius(crate::theme::rad(CARD_R))
                         .outer_margin(Margin { left: 3, right: 6, top: 3, bottom: 3 })
                         .inner_margin(Margin::same(10)),
                 )
@@ -2598,24 +2607,24 @@ impl eframe::App for LightningDawApp {
                     Frame::new()
                         .fill(fill)
                         .stroke(if frame {
-                            Stroke::new(1.0_f32, S1Colors::FRAME)
+                            crate::theme::card_stroke()
                         } else {
                             Stroke::NONE
                         })
-                        .corner_radius(CornerRadius::same(CARD_R))
+                        .corner_radius(crate::theme::rad(CARD_R))
                         .outer_margin(Margin { left: 6, right: 3, top: 3, bottom: 3 })
                         .inner_margin(Margin::same(0)),
                 )
         };
         match self.lower {
             Some(LowerView::Console) if !self.console_float.detached => {
-                let panel = zone("s1_console_zone", 392.0, 360.0, S1Colors::BG_APP, false).show(ctx, |ui| {
+                let panel = zone("s1_console_zone", 392.0, 360.0, S1Colors::BG_APP(), false).show(ctx, |ui| {
                     self.draw_console_view(ui, &levels, allow_drop, &mut actions)
                 });
                 self.lower_rect = Some(panel.response.rect);
             }
             Some(LowerView::Editor) if !self.editor_float.detached => {
-                let panel = zone("s1_editor_zone", 340.0, 180.0, S1Colors::BG_DEEP, true)
+                let panel = zone("s1_editor_zone", 340.0, 180.0, S1Colors::BG_DEEP(), true)
                     .show(ctx, |ui| self.draw_editor_view(ui, playhead, &mut actions));
                 self.lower_rect = Some(panel.response.rect);
             }
@@ -2628,7 +2637,7 @@ impl eframe::App for LightningDawApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(S1Colors::BG_APP)
+                    .fill(S1Colors::BG_APP())
                     .outer_margin(Margin { left: 6, right: 3, top: 3, bottom: 3 })
                     .inner_margin(Margin::same(0)),
             )
@@ -2762,9 +2771,9 @@ impl eframe::App for LightningDawApp {
                 );
                 painter.rect(
                     rect,
-                    CornerRadius::same(3),
-                    Color32::from_rgba_unmultiplied(16, 52, 70, 240),
-                    Stroke::new(1.0_f32, S1Colors::ACCENT),
+                    crate::theme::rad(3),
+                    crate::theme::skin(Color32::from_rgba_unmultiplied(16, 52, 70, 240), Color32::from_rgba_unmultiplied(40, 32, 0, 240)),
+                    Stroke::new(1.0_f32, S1Colors::ACCENT()),
                     egui::StrokeKind::Inside,
                 );
                 painter.text(
