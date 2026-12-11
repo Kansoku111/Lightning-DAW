@@ -185,8 +185,8 @@ fn roll_harness<'a>() -> Harness<'a, RollState> {
 #[ignore = "needs a GPU adapter; run with --ignored"]
 fn piano_roll_snapshots() {
     let mut h = roll_harness();
-    let pitch = render(&mut h);
-    save(&pitch, "piano_roll_pitch.png");
+    let velocity = render(&mut h);
+    save(&velocity, "piano_roll_velocity.png");
 
     h.state_mut().st.note_colors = NoteColors::Track;
     let track = render(&mut h);

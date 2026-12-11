@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
-use crate::theme::{mix_color, pitch_color, s1_icon_button, s1_toggle_button, NoteColors, S1Colors, S1Icon};
+use crate::theme::{
+    mix_color, octave_tint, s1_icon_button, s1_toggle_button, velocity_color, NoteColors, S1Colors, S1Icon,
+};
 use egui::RichText;
 use crate::ui::pattern_editor::PatternGrid;
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
@@ -69,7 +71,7 @@ pub struct EditorState {
     zooms: ZoomHistory,
     /// Snap notes to the grid (N); Shift while dragging still moves freely
     pub snap: bool,
-    /// Notes in the color of their pitch name or of the track (kept in the app's prefs)
+    /// Notes in a color by their velocity or in the track's color (kept in the app's prefs)
     pub note_colors: NoteColors,
     pub focused: bool,
     /// Ruler and note area last frame (zoom to fit, pointer position)
@@ -1180,16 +1182,16 @@ pub fn draw_piano_roll(
     if s1_toggle_button(
         &mut tb,
         "色",
-        st.note_colors == NoteColors::Pitch,
+        st.note_colors == NoteColors::Velocity,
         S1Colors::ACCENT(),
         Vec2::new(22.0, 18.0),
     )
-    .on_hover_text("ノートの色: 音名ごと / トラックの色")
+    .on_hover_text("ノートの色: ベロシティ / トラックの色")
     .clicked()
     {
         st.note_colors = match st.note_colors {
-            NoteColors::Pitch => NoteColors::Track,
-            NoteColors::Track => NoteColors::Pitch,
+            NoteColors::Velocity => NoteColors::Track,
+            NoteColors::Track => NoteColors::Velocity,
         };
     }
     // Quantize program A-G, left of the grid it holds
@@ -2274,7 +2276,7 @@ pub fn draw_piano_roll(
         gp.rect_filled(
             r,
             CornerRadius::ZERO,
-            if is_black(pitch) { pal.black_row } else { pal.white_row },
+            octave_tint(if is_black(pitch) { pal.black_row } else { pal.white_row }, pitch),
         );
         if pitch % 12 == 0 {
             gp.line_segment(
@@ -2336,8 +2338,10 @@ pub fn draw_piano_roll(
     }
     // Notes
     let note_colors = st.note_colors;
-    let note_base = |pitch: u8| match note_colors {
-        NoteColors::Pitch => pitch_color(pitch),
+    // The base color of a note; the track's color is darker the softer the note, the velocity
+    // colors carry the velocity in their hue and are all about as light
+    let note_base = |velocity: u8| match note_colors {
+        NoteColors::Velocity => velocity_color(velocity),
         NoteColors::Track => color,
     };
     for (i, n) in notes.iter().enumerate() {
@@ -2351,8 +2355,11 @@ pub fn draw_piano_roll(
                 && !parts.iter().any(|p| p.id == id && p.contains(n.start))
         });
         let vel_t = n.velocity as f32 / 127.0;
-        let base = note_base(n.pitch);
-        let mut fill = mix_color(mix_color(base, pal.black_row, 0.55), base, vel_t);
+        let base = note_base(n.velocity);
+        let mut fill = match note_colors {
+            NoteColors::Velocity => base,
+            NoteColors::Track => mix_color(mix_color(base, pal.black_row, 0.55), base, vel_t),
+        };
         if !inside {
             fill = mix_color(fill, pal.black_row, 0.6);
         }
@@ -2387,7 +2394,7 @@ pub fn draw_piano_roll(
         gp.rect_stroke(
             note_rect(&n),
             crate::theme::rad(1),
-            Stroke::new(1.0_f32, note_base(n.pitch).gamma_multiply(0.7)),
+            Stroke::new(1.0_f32, note_base(n.velocity).gamma_multiply(0.7)),
             StrokeKind::Inside,
         );
     }
@@ -2464,7 +2471,7 @@ pub fn draw_piano_roll(
         }
         let h = (vel.height() - 6.0) * n.velocity as f32 / 127.0;
         let top = vel.bottom() - 2.0 - h;
-        let base = note_base(n.pitch);
+        let base = note_base(n.velocity);
         let col = if st.selected.contains(&i) {
             mix_color(base, Color32::WHITE, 0.35)
         } else {
@@ -3495,15 +3502,15 @@ mod lane_tests {
     }
 
     #[test]
-    fn the_note_color_toggle_switches_between_pitch_and_track_colors_without_touching_the_song() {
+    fn the_note_color_toggle_switches_between_velocity_and_track_colors_without_touching_the_song() {
         let mut ed = Editor::new();
-        // Pitch colors are the default
-        assert_eq!(ed.st.note_colors, NoteColors::Pitch);
+        // Velocity colors are the default
+        assert_eq!(ed.st.note_colors, NoteColors::Velocity);
         let song = serde_json::to_string(&ed.session).unwrap();
         ed.click(color_toggle());
         assert_eq!(ed.st.note_colors, NoteColors::Track);
         ed.click(color_toggle());
-        assert_eq!(ed.st.note_colors, NoteColors::Pitch);
+        assert_eq!(ed.st.note_colors, NoteColors::Velocity);
         ed.click(color_toggle());
         assert_eq!(ed.st.note_colors, NoteColors::Track);
         // Not an edit: no note moved, no song change
@@ -3514,15 +3521,17 @@ mod lane_tests {
     #[test]
     fn the_note_color_setting_is_kept_in_the_prefs() {
         use crate::model::prefs::Prefs;
-        assert_eq!(Prefs::default().note_colors, NoteColors::Pitch);
+        assert_eq!(Prefs::default().note_colors, NoteColors::Velocity);
         let prefs = Prefs { note_colors: NoteColors::Track, ..Prefs::default() };
         let back: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
         assert_eq!(back.note_colors, NoteColors::Track);
         // A prefs file from before, or with a name this build does not know, reads as the default
         let old: Prefs = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.note_colors, NoteColors::Pitch);
-        let odd: Prefs = serde_json::from_str(r#"{"note_colors":"Rainbow"}"#).unwrap();
-        assert_eq!(odd.note_colors, NoteColors::Pitch);
+        assert_eq!(old.note_colors, NoteColors::Velocity);
+        for name in ["Rainbow", "Pitch"] {
+            let odd: Prefs = serde_json::from_str(&format!(r#"{{"note_colors":"{name}"}}"#)).unwrap();
+            assert_eq!(odd.note_colors, NoteColors::Velocity, "{name}");
+        }
     }
 
     #[test]
