@@ -7,7 +7,7 @@ use crate::model::session::{
 use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
-    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, s1_frame, mix_color, text_on, S1Colors,
+    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, s1_frame, mix_color, tame, text_on, S1Colors,
     S1Icon, CARD_GAP, CARD_R, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
@@ -263,7 +263,7 @@ fn draw_channel_list(
                     FontId::proportional(9.5),
                     S1Colors::TEXT_MUTED(),
                 );
-                let color = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+                let color = tame(Color32::from_rgb(t.color[0], t.color[1], t.color[2]));
                 p.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(r.left() + 22.0, r.top() + 2.0),
@@ -425,7 +425,7 @@ fn draw_channel_strip(
     }
 
     // The strip carries a wash of its track color
-    let track_col = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
+    let track_col = tame(Color32::from_rgb(track.color[0], track.color[1], track.color[2]));
     let strip_bg = if selected {
         S1Colors::BG_STRIP_SELECTED()
     } else {
@@ -434,7 +434,7 @@ fn draw_channel_strip(
     ui.painter().rect_filled(
         rect,
         crate::theme::rad(CARD_R),
-        mix_color(strip_bg, track_col, if selected { 0.16 } else { 0.10 }),
+        mix_color(strip_bg, track_col, if selected { 0.13 } else { 0.08 }),
     );
     s1_frame(ui.painter(), rect, crate::theme::rad(CARD_R), selected);
 
@@ -810,7 +810,7 @@ fn draw_nameplate(
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         // A pill tinted with the channel color, outlined in it
         let r = crate::theme::rad((rect.height() * 0.5) as u8);
-        let fill = mix_color(S1Colors::BG_STRIP(), color, if selected { 0.9 } else { 0.68 });
+        let fill = mix_color(S1Colors::BG_STRIP(), tame(color), if selected { 0.8 } else { 0.6 });
         p.rect_filled(rect, r, fill);
         p.rect_stroke(
             rect,

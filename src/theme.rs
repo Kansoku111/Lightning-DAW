@@ -118,7 +118,7 @@ const fn retro_palette(
     accent: [u8; 3],
 ) -> Palette {
     const K: [u8; 3] = [0, 0, 0];
-    const SOFT: u16 = 15;
+    const SOFT: u16 = 28;
     Palette {
         BG_APP: lerp(bg, K, 40),
         BG_DEEP: lerp(bg, K, 22),
@@ -161,7 +161,7 @@ const MOSS: Palette =
     retro_palette([37, 37, 35], [112, 134, 92], [128, 82, 66], [214, 216, 200], [226, 206, 130]);
 /// Dusty teal frames, plum buttons, rose cursor
 const NIGHT: Palette =
-    retro_palette([32, 33, 37], [78, 128, 134], [102, 68, 110], [214, 222, 226], [214, 132, 168]);
+    retro_palette([33, 33, 36], [94, 120, 124], [92, 76, 98], [212, 216, 218], [198, 144, 164]);
 /// Tan frames, slate-blue buttons, orange cursor
 const SEPIA: Palette =
     retro_palette([40, 38, 35], [140, 116, 84], [72, 90, 118], [230, 218, 198], [226, 160, 92]);
@@ -444,6 +444,12 @@ pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
+/// A track color a little toward gray, for large areas that carry it.
+pub fn tame(c: Color32) -> Color32 {
+    let lum = (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) as u8;
+    mix_color(c, Color32::from_rgb(lum, lum, lum), 0.3)
 }
 
 /// Readable text color (dark or white) on top of a saturated fill.

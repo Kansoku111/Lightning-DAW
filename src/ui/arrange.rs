@@ -676,7 +676,7 @@ pub struct ArrangeCtx<'a> {
 }
 
 fn track_color(rgb: [u8; 3]) -> Color32 {
-    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+    crate::theme::tame(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
 }
 
 pub fn draw_arrange(
@@ -2831,7 +2831,7 @@ fn draw_track_header(
     let card = r.shrink2(Vec2::new(4.0, 1.5));
     let col = track_color(track.color);
     // The header carries a wash of its track color
-    p.rect_filled(card, crate::theme::rad(5), mix_color(bg, col, if selected { 0.2 } else { 0.13 }));
+    p.rect_filled(card, crate::theme::rad(5), mix_color(bg, col, if selected { 0.16 } else { 0.1 }));
     p.rect_filled(
         Rect::from_min_size(card.min, Vec2::new(6.0, card.height())),
         if crate::theme::retro() { CornerRadius::ZERO } else { CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 } },
