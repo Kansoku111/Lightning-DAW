@@ -757,7 +757,8 @@ fn run_op(
 /// Back / Next of the step input: a triangle pointing that way.
 fn step_button(ui: &mut Ui, forward: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
-    let bg = if resp.hovered() { S1Colors::BG_SLOT() } else { S1Colors::BG_BUTTON() };
+    let pal = roll_palette();
+    let bg = if resp.hovered() { pal.button_hover } else { pal.button };
     ui.painter().rect_filled(rect, crate::theme::rad(4), bg);
     let c = rect.center();
     let d = if forward { 1.0 } else { -1.0 };
@@ -767,7 +768,7 @@ fn step_button(ui: &mut Ui, forward: bool) -> egui::Response {
             Pos2::new(c.x - 3.0 * d, c.y - 4.5),
             Pos2::new(c.x - 3.0 * d, c.y + 4.5),
         ],
-        S1Colors::TEXT_PRIMARY(),
+        pal.text,
         Stroke::NONE,
     ));
     resp
@@ -950,10 +951,11 @@ pub fn draw_piano_roll(
     }
 
 
+    let pal = roll_palette();
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, CornerRadius::ZERO, S1Colors::BG_DEEP());
+    painter.rect_filled(full, CornerRadius::ZERO, pal.base);
     let toolbar = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_H));
-    painter.rect_filled(toolbar, CornerRadius::ZERO, S1Colors::BG_HEADER());
+    painter.rect_filled(toolbar, CornerRadius::ZERO, pal.chrome);
 
     let Some(ti) = st
         .track
@@ -1043,9 +1045,9 @@ pub fn draw_piano_roll(
     lt.painter().rect_filled(
         shape_rect,
         crate::theme::rad(4),
-        if shape_resp.hovered() { S1Colors::BG_SLOT() } else { S1Colors::BG_BUTTON() },
+        if shape_resp.hovered() { pal.button_hover } else { pal.button },
     );
-    paint_shape(lt.painter(), shape_rect, st.shape, S1Colors::TEXT_PRIMARY());
+    paint_shape(lt.painter(), shape_rect, st.shape, pal.text);
     if shape_resp.clicked() {
         lt.memory_mut(|m| m.toggle_popup(shape_popup));
     }
@@ -2115,6 +2117,7 @@ pub fn draw_piano_roll(
         view: control_lane::View { left: grid.left(), scroll, ppb },
         modifiers,
         seed: (ui.input(|i| i.time) * 1000.0) as u64,
+        pal,
     };
     for (v, r) in &lane_rects {
         if let LaneView::Control(lane) = v {
@@ -2212,16 +2215,12 @@ pub fn draw_piano_roll(
         gp.rect_filled(
             r,
             CornerRadius::ZERO,
-            if is_black(pitch) {
-                crate::theme::skin(Color32::from_rgb(13, 18, 27), crate::theme::mix_color(S1Colors::BG_LCD(), S1Colors::BG_DEEP(), 0.5))
-            } else {
-                crate::theme::skin(Color32::from_rgb(19, 26, 38), S1Colors::BG_PANEL())
-            },
+            if is_black(pitch) { pal.black_row } else { pal.white_row },
         );
         if pitch % 12 == 0 {
             gp.line_segment(
                 [r.left_bottom(), r.right_bottom()],
-                Stroke::new(1.0_f32, crate::theme::skin(Color32::from_rgb(46, 62, 84), crate::theme::retro_line(0.55))),
+                Stroke::new(1.0_f32, pal.octave_line),
             );
         }
     }
@@ -2237,11 +2236,11 @@ pub fn draw_piano_roll(
         let b = k as f64 * sub;
         let x = x_of(b);
         let col = if (b / BEATS_PER_BAR).fract().abs() < 1e-9 {
-            crate::theme::skin(Color32::from_rgb(58, 78, 102), crate::theme::retro_line(1.0))
+            pal.bar_line
         } else if b.fract().abs() < 1e-9 {
-            crate::theme::skin(Color32::from_rgb(38, 52, 70), crate::theme::retro_line(0.6))
+            pal.beat_line
         } else {
-            crate::theme::skin(Color32::from_rgb(28, 39, 54), crate::theme::retro_line(0.3))
+            pal.sub_line
         };
         gp.line_segment(
             [Pos2::new(x, grid.top()), Pos2::new(x, grid.bottom())],
@@ -2249,7 +2248,7 @@ pub fn draw_piano_roll(
         );
     }
     // Parts: a little lighter than the time outside them, with their edges
-    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, 55);
+    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, pal.outside_alpha);
     let mut from = grid.left();
     let mut spans: Vec<(f32, f32)> = parts.iter().map(|p| (x_of(p.start), x_of(p.end))).collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2266,14 +2265,14 @@ pub fn draw_piano_roll(
     for &(x0, x1) in &spans {
         for x in [x0, x1] {
             if x > grid.left() && x < grid.right() {
-                gp.vline(x, grid.y_range(), Stroke::new(1.0_f32, color.gamma_multiply(0.35)));
+                gp.vline(x, grid.y_range(), Stroke::new(1.0_f32, color.gamma_multiply(0.6)));
             }
         }
     }
     for (n, c, _) in &ghosts {
         let r = note_rect(n);
         if r.intersects(grid) {
-            gp.rect_filled(r, crate::theme::rad(1), c.gamma_multiply(0.28));
+            gp.rect_filled(r, crate::theme::rad(1), c.gamma_multiply(0.4));
         }
     }
     // Notes
@@ -2288,9 +2287,9 @@ pub fn draw_piano_roll(
                 && !parts.iter().any(|p| p.id == id && p.contains(n.start))
         });
         let vel_t = n.velocity as f32 / 127.0;
-        let mut fill = mix_color(mix_color(color, S1Colors::BG_DEEP(), 0.55), color, vel_t);
+        let mut fill = mix_color(mix_color(color, pal.black_row, 0.55), color, vel_t);
         if !inside {
-            fill = mix_color(fill, S1Colors::BG_DEEP(), 0.6);
+            fill = mix_color(fill, pal.black_row, 0.6);
         }
         let selected = st.selected.contains(&i);
         if selected {
@@ -2365,7 +2364,7 @@ pub fn draw_piano_roll(
                 if down {
                     S1Colors::ACCENT()
                 } else {
-                    Color32::from_rgb(18, 24, 34)
+                    pal.key_black
                 },
             );
         } else {
@@ -2392,7 +2391,7 @@ pub fn draw_piano_roll(
 
     // Velocity lane
     let vp = ui.painter_at(vel);
-    vp.rect_filled(vel, CornerRadius::ZERO, S1Colors::BG_LCD());
+    vp.rect_filled(vel, CornerRadius::ZERO, pal.lane_bg);
     for (i, n) in notes.iter().enumerate().filter(|_| vel_shown) {
         let x = x_of(clip_start + n.start);
         if x < vel.left() - 4.0 || x > vel.right() + 4.0 {
@@ -2430,7 +2429,7 @@ pub fn draw_piano_roll(
             Pos2::new(keys.right(), full.bottom()),
         ),
         CornerRadius::ZERO,
-        S1Colors::BG_HEADER(),
+        pal.chrome,
     );
     // What each lane shows, picked at its left
     for (k, (view, r)) in lane_rects.iter().enumerate() {
@@ -2456,7 +2455,7 @@ pub fn draw_piano_roll(
         let (top, bottom, color) = if hot {
             (gap - 1.0, gap + 1.0, S1Colors::ACCENT())
         } else {
-            (gap, gap + LANE_GAP, S1Colors::BORDER_SUBTLE())
+            (gap, gap + LANE_GAP, pal.divider)
         };
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(side, top), Pos2::new(full.right(), bottom)),
@@ -2467,7 +2466,7 @@ pub fn draw_piano_roll(
 
     // Ruler
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, CornerRadius::ZERO, S1Colors::BG_HEADER());
+    rp.rect_filled(ruler, CornerRadius::ZERO, pal.chrome);
     for p in &parts {
         let bar = Rect::from_min_max(
             Pos2::new(x_of(p.start), ruler.bottom() - 3.0),
@@ -2483,7 +2482,7 @@ pub fn draw_piano_roll(
             Pos2::new(keys.right(), ruler.bottom()),
         ),
         CornerRadius::ZERO,
-        S1Colors::BG_HEADER(),
+        pal.chrome,
     );
 
     // Where step input puts the next note
@@ -2540,7 +2539,8 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
     let p = ui.painter_at(rect);
     let modifiers = ui.input(|i| i.modifiers);
     let mut onion = session.onion.clone();
-    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_HEADER());
+    let pal = roll_palette();
+    p.rect_filled(rect, CornerRadius::ZERO, pal.chrome);
     let rows = order.len() as f32 * LIST_ROW_H;
     if ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| rect.contains(h)) {
         st.list_scroll -= ui.input(|i| i.smooth_scroll_delta.y);
@@ -2559,9 +2559,9 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
         let current = st.track == Some(id);
         let resp = ui.interact(row.intersect(rect), Id::new(("pr_list", id)), Sense::click());
         if current {
-            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_STRIP_SELECTED());
+            p.rect_filled(row, CornerRadius::ZERO, pal.row_selected);
         } else if resp.hovered() {
-            p.rect_filled(row, CornerRadius::ZERO, S1Colors::BG_SLOT());
+            p.rect_filled(row, CornerRadius::ZERO, pal.row_hover);
         }
         let c = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
         p.rect_filled(
@@ -2587,20 +2587,20 @@ fn track_list(ui: &mut Ui, session: &mut Session, st: &mut EditorState, rect: Re
             Align2::LEFT_CENTER,
             &t.name,
             FontId::proportional(10.5),
-            if current { S1Colors::TEXT_PRIMARY() } else { S1Colors::TEXT_SECONDARY() },
+            if current { pal.text } else { pal.text_dim },
         );
         for (r, on, label, col, key) in [
             (m, t.mute, "M", S1Colors::MUTE_RED(), "m"),
             (s, t.solo, "S", S1Colors::SOLO_YELLOW(), "s"),
         ] {
             let b = ui.interact(r.intersect(rect), Id::new(("pr_list", id, key)), Sense::click());
-            p.rect_filled(r, crate::theme::rad(2), if on { col } else { S1Colors::BG_BUTTON() });
+            p.rect_filled(r, crate::theme::rad(2), if on { col } else { pal.button });
             p.text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(9.0),
-                if on { Color32::BLACK } else { S1Colors::TEXT_SECONDARY() },
+                if on { Color32::BLACK } else { pal.text_dim },
             );
             if b.clicked() {
                 if key == "m" {
@@ -2640,8 +2640,9 @@ fn event_list(
     playhead: f64,
     color: Color32,
 ) -> Option<usize> {
+    let pal = roll_palette();
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_PANEL());
+    p.rect_filled(rect, CornerRadius::ZERO, pal.events);
     let mut order: Vec<usize> = (0..notes.len()).collect();
     order.sort_by(|&a, &b| {
         notes[a].start.total_cmp(&notes[b].start).then(notes[a].pitch.cmp(&notes[b].pitch))
@@ -2707,7 +2708,7 @@ fn event_list(
                     if c == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
                     text,
                     FontId::monospace(10.5),
-                    if selected { S1Colors::TEXT_PRIMARY() } else { S1Colors::TEXT_SECONDARY() },
+                    if selected { pal.text } else { pal.text_dim },
                 );
             }
             let resp = ui.interact(r.intersect(rows), Id::new(("pr_event", i, c)), Sense::click());
@@ -2787,7 +2788,7 @@ fn event_list(
     // The last row: a note name adds a note at the song cursor
     p.line_segment(
         [Pos2::new(rect.left(), add_row.top()), Pos2::new(rect.right(), add_row.top())],
-        Stroke::new(1.0_f32, S1Colors::BG_HEADER()),
+        Stroke::new(1.0_f32, pal.divider),
     );
     let at = playhead.max(0.0);
     p.text(
@@ -2795,7 +2796,7 @@ fn event_list(
         Align2::LEFT_CENTER,
         bbt_text(at),
         FontId::monospace(10.5),
-        S1Colors::TEXT_MUTED(),
+        pal.text_muted,
     );
     let r = Rect::from_min_max(
         Pos2::new(rect.left() + edges[1] - 3.0, add_row.top() + 2.0),
@@ -2818,6 +2819,176 @@ fn event_list(
         }
     }
     picked
+}
+
+/// The piano roll's own grays, lifted from the current skin so a skin never turns the
+/// note area black. Every skin gets the same levels; only a little of its tint is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RollPalette {
+    /// Behind everything
+    pub base: Color32,
+    /// White key rows
+    pub white_row: Color32,
+    /// Black key rows
+    pub black_row: Color32,
+    /// Bar, beat and finer lines of the grid
+    pub bar_line: Color32,
+    pub beat_line: Color32,
+    pub sub_line: Color32,
+    /// Under every C
+    pub octave_line: Color32,
+    /// Alpha of the black laid over the time outside the parts
+    pub outside_alpha: u8,
+    /// Velocity, controller and bend lanes
+    pub lane_bg: Color32,
+    /// The bend lane's center line
+    pub lane_mid: Color32,
+    /// Toolbar, ruler, lane headers and the track list
+    pub chrome: Color32,
+    /// The event list
+    pub events: Color32,
+    /// Lines between the chrome and the lanes
+    pub divider: Color32,
+    pub button: Color32,
+    pub button_hover: Color32,
+    pub row_hover: Color32,
+    pub row_selected: Color32,
+    /// Black piano keys
+    pub key_black: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub text_muted: Color32,
+}
+
+fn luma(c: Color32) -> f32 {
+    0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
+}
+
+impl RollPalette {
+    /// From a skin's panel color, text color and accent
+    pub(crate) fn from_skin(panel: Color32, text: Color32, accent: Color32) -> Self {
+        // A hint of the skin's tint rides on every gray (at most 14 levels off)
+        let l = luma(panel);
+        let tint = [panel.r(), panel.g(), panel.b()].map(|v| (v as f32 - l).clamp(-14.0, 14.0));
+        // ...without changing the brightness
+        let shift = 0.299 * tint[0] + 0.587 * tint[1] + 0.114 * tint[2];
+        let tint = tint.map(|t| t - shift);
+        let tone = |level: f32| {
+            let ch = |k: usize| (level + tint[k]).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgb(ch(0), ch(1), ch(2))
+        };
+        let chrome = tone(57.0);
+        // Text stays light even if the skin's own text is dark
+        let text = if luma(text) < 190.0 { Color32::from_rgb(224, 226, 230) } else { text };
+        Self {
+            base: tone(50.0),
+            white_row: tone(68.0),
+            black_row: tone(53.0),
+            bar_line: tone(112.0),
+            beat_line: tone(89.0),
+            sub_line: tone(79.0),
+            octave_line: tone(100.0),
+            outside_alpha: 34,
+            lane_bg: tone(49.0),
+            lane_mid: tone(80.0),
+            chrome,
+            events: tone(59.0),
+            divider: tone(84.0),
+            button: tone(66.0),
+            button_hover: tone(76.0),
+            row_hover: tone(66.0),
+            row_selected: mix_color(chrome, accent, 0.28),
+            key_black: Color32::from_rgb(40, 44, 50),
+            text,
+            text_dim: mix_color(text, chrome, 0.3),
+            text_muted: mix_color(text, chrome, 0.5),
+        }
+    }
+}
+
+/// The roll's colors for the skin that is on
+pub(crate) fn roll_palette() -> RollPalette {
+    RollPalette::from_skin(S1Colors::BG_PANEL(), S1Colors::TEXT_PRIMARY(), S1Colors::ACCENT())
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use crate::theme::Skin;
+
+    /// Panel, text and accent of each skin (Custom: a few extremes)
+    fn skins() -> Vec<(String, Color32, Color32, Color32)> {
+        let c = |a: [u8; 3]| Color32::from_rgb(a[0], a[1], a[2]);
+        let mut v = vec![(
+            "Navy".to_string(),
+            Color32::from_rgb(16, 22, 33),
+            Color32::from_rgb(224, 234, 244),
+            Color32::from_rgb(70, 206, 240),
+        )];
+        for s in Skin::ALL {
+            if let Some(b) = s.base_colors() {
+                v.push((s.label().to_string(), c(b.background), c(b.text), c(b.accent)));
+            }
+        }
+        // Custom colors: black, white and saturated backgrounds, dark text
+        for (name, bg, text) in [
+            ("black", [0, 0, 0], [30, 30, 30]),
+            ("white", [255, 255, 255], [20, 20, 20]),
+            ("red", [200, 20, 20], [240, 240, 240]),
+            ("blue", [10, 20, 220], [10, 10, 10]),
+        ] {
+            v.push((format!("custom {name}"), c(bg), c(text), c([200, 150, 40])));
+        }
+        v
+    }
+
+    #[test]
+    fn night_levels() {
+        let p = RollPalette::from_skin(Color32::from_rgb(33, 33, 36), Color32::from_rgb(212, 216, 218), Color32::from_rgb(198, 144, 164));
+        let near = |c: Color32, lo: u8, hi: u8| (lo..=hi).contains(&c.r()) && (lo..=hi).contains(&c.g());
+        assert!(near(p.white_row, 66, 72), "{:?}", p.white_row);
+        assert!(near(p.black_row, 50, 56), "{:?}", p.black_row);
+        assert!(near(p.lane_bg, 46, 52), "{:?}", p.lane_bg);
+        assert!(near(p.chrome, 54, 60), "{:?}", p.chrome);
+        assert!(near(p.events, 56, 62), "{:?}", p.events);
+        assert!(near(p.bar_line, 108, 116), "{:?}", p.bar_line);
+        assert!(near(p.beat_line, 86, 92), "{:?}", p.beat_line);
+        assert!(near(p.sub_line, 76, 82), "{:?}", p.sub_line);
+        assert!(near(p.octave_line, 96, 104), "{:?}", p.octave_line);
+        assert!((32..=36).contains(&p.outside_alpha));
+    }
+
+    #[test]
+    fn every_skin_is_light_gray_and_ordered() {
+        for (name, panel, text, accent) in skins() {
+            let p = RollPalette::from_skin(panel, text, accent);
+            let (w, b, lane) = (luma(p.white_row), luma(p.black_row), luma(p.lane_bg));
+            assert!(w > b + 10.0 && b > lane + 2.0, "{name}: rows {w} {b} {lane}");
+            assert!(lane >= 40.0, "{name}: lane too dark {lane}");
+            assert!(luma(p.chrome) >= 50.0 && luma(p.events) >= 50.0, "{name}: chrome too dark");
+            // Grid lines stand out over both kinds of row, bar over beat over sub
+            let (bar, beat, sub) = (luma(p.bar_line), luma(p.beat_line), luma(p.sub_line));
+            assert!(bar > beat + 12.0 && beat > sub + 6.0, "{name}: lines {bar} {beat} {sub}");
+            assert!(sub >= w + 6.0, "{name}: sub lines vanish on white rows");
+            let oct = luma(p.octave_line);
+            assert!(oct > w + 20.0 && oct < bar, "{name}: octave line {oct}");
+            // Lanes read apart from the grid, the center line and divider show on them
+            assert!(luma(p.lane_mid) >= lane + 20.0 && luma(p.divider) >= luma(p.chrome) + 15.0, "{name}");
+            // Neutral enough to stay gray
+            for c in [p.white_row, p.black_row, p.lane_bg, p.chrome] {
+                let (mx, mn) = (c.r().max(c.g()).max(c.b()), c.r().min(c.g()).min(c.b()));
+                assert!(mx - mn <= 30, "{name}: too colorful {c:?}");
+            }
+            // Text stays readable on the chrome, the lanes and the event list
+            for bg in [p.chrome, p.lane_bg, p.events] {
+                assert!(luma(p.text) - luma(bg) >= 110.0, "{name}: text");
+                assert!(luma(p.text_dim) - luma(bg) >= 70.0, "{name}: dim text");
+                assert!(luma(p.text_muted) - luma(bg) >= 40.0, "{name}: muted text");
+            }
+            assert!(luma(p.button) > luma(p.chrome) && luma(p.button_hover) > luma(p.button), "{name}");
+            assert!(luma(p.key_black) < luma(p.white_row), "{name}");
+        }
+    }
 }
 
 #[cfg(test)]

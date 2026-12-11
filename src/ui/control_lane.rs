@@ -4,7 +4,7 @@
 
 use crate::model::controls::{self, bend_from_semitones, bend_semitones, Control, Lane, Shape};
 use crate::model::event_list::eval;
-use crate::theme::{mix_color, S1Colors};
+use crate::theme::mix_color;
 use crate::ui::{EditCmd, Tool};
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
@@ -122,6 +122,8 @@ pub struct LaneInput {
     pub view: View,
     pub modifiers: Modifiers,
     pub seed: u64,
+    /// The roll's colors, so these lanes match the velocity lane
+    pub pal: super::piano_roll::RollPalette,
 }
 
 fn value_y(lane: Lane, rect: Rect, value: f64) -> f32 {
@@ -301,10 +303,10 @@ pub fn control_lane(
 
     // ---- Painting ----
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::ZERO, S1Colors::BG_LCD());
+    p.rect_filled(rect, CornerRadius::ZERO, inp.pal.lane_bg);
     if lane == Lane::Bend {
         let y = value_y(lane, rect, 0.0);
-        p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, S1Colors::BG_HEADER()));
+        p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, inp.pal.lane_mid));
     }
     let mut order: Vec<usize> = (0..ctls.len()).filter(|&i| ctls[i].lane == lane).collect();
     order.sort_by(|&a, &b| ctls[a].beat.total_cmp(&ctls[b].beat));
@@ -327,7 +329,7 @@ pub fn control_lane(
         p.circle_filled(Pos2::new(x, y), if selected { 3.0 } else { 2.2 }, col);
     }
     if let Some(r) = rubber {
-        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, S1Colors::TEXT_SECONDARY()), StrokeKind::Inside);
+        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, inp.pal.text_dim), StrokeKind::Inside);
     }
     // The value under the pointer while drawing or moving
     let busy = st.gesture.as_ref().is_some_and(|g| g.lane == lane && matches!(g.kind, Kind::Draw | Kind::Move));
@@ -341,7 +343,7 @@ pub fn control_lane(
             Align2::LEFT_TOP,
             shown(lane, value),
             FontId::monospace(9.5),
-            S1Colors::TEXT_MUTED(),
+            inp.pal.text_dim,
         );
     }
 
