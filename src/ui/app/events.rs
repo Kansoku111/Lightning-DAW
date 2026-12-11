@@ -162,11 +162,11 @@ impl LightningDawApp {
         self.event_fx = if self.event_fx == id { None } else { id };
     }
 
-    pub(super) fn insert_event_fx(&mut self, clip: ClipId, plugin: PluginDescriptor) {
+    pub(super) fn insert_event_fx(&mut self, clip: ClipId, plugin: PluginDescriptor) -> Option<InsertId> {
         // It runs once per process, and copying an event would need a second one
         if plugin.is_syncroom() {
             self.status_message = "SYNCROOM はイベントには入れられません".to_string();
-            return;
+            return None;
         }
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
@@ -182,10 +182,13 @@ impl LightningDawApp {
                         state_hex: None,
                         deactivated: false,
                     });
+                    return Some(id);
                 }
+                None
             }
             Err(e) => {
                 self.status_message = format!("プラグイン起動エラー ({}): {}", plugin.name, e);
+                None
             }
         }
     }

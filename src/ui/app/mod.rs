@@ -708,26 +708,44 @@ impl LightningDawApp {
             .unwrap_or_else(|| "Plugin Editor | Lightning DAW".to_string())
     }
 
+    /// Opens a newly added plugin in front, reusing its rack's window when one is open.
+    fn show_added_plugin(&mut self, insert_id: InsertId) {
+        if let Some((from, hwnd)) = self.open_rack_window(insert_id) {
+            if self.switch_plugin_editor(from, insert_id, hwnd) {
+                return;
+            }
+        }
+        self.open_plugin_editor(insert_id);
+    }
+
+    /// An open, non-closed editor window belonging to another plugin in the same rack.
+    fn open_rack_window(&self, insert_id: InsertId) -> Option<(InsertId, isize)> {
+        let rack = self.session.slot_rack(insert_id)?;
+        find_open_rack_window(rack, insert_id, &self.editor_tabs, &self.open_editors)
+    }
+
     /// Shows plugin `to` in the window that shows `from`, keeping the window:
     /// no window closes and opens, and the old picture stays until the new
-    /// plugin is in.
-    fn switch_plugin_editor(&mut self, from: InsertId, to: InsertId, hwnd: isize) {
+    /// plugin is in. Returns false when `from` no longer had a window to hand over.
+    fn switch_plugin_editor(&mut self, from: InsertId, to: InsertId, hwnd: isize) -> bool {
+        self.set_floating_hidden(false);
         if self.open_editors.contains_key(&to) {
             // `to` already has a window of its own: bring that one up instead
             if self.open_plugin_editor_at(to, None) {
                 self.close_plugin_editor(from);
             }
-            return;
+            return true;
         }
         let (old, new) = {
             let plugins = self.engine.plugins.lock();
             (plugins.get(&from).cloned(), plugins.get(&to).cloned())
         };
         let (Some(old), Some(new)) = (old, new) else {
-            return;
+            return false;
         };
         editor_window::hold_view(hwnd, true);
         let window = old.lock().take_editor_window();
+        let switched = window.is_some();
         if let Some(window) = window {
             self.open_editors.remove(&from);
             self.editor_tabs.remove(&from);
@@ -760,6 +778,7 @@ impl LightningDawApp {
             self.sync_editor_tabs();
         }
         editor_window::hold_view(hwnd, false);
+        switched
     }
 
     /// Clicks on the rack tabs above plugin windows: the dot turns a plugin on
@@ -784,7 +803,9 @@ impl LightningDawApp {
                         UiAction::ToggleInsertBypass { insert_id }
                     });
                 }
-                TabClick::Show(to) => self.switch_plugin_editor(from, to, hwnd),
+                TabClick::Show(to) => {
+                    self.switch_plugin_editor(from, to, hwnd);
+                }
             }
         }
     }
@@ -1984,7 +2005,9 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::InsertPlugin { track_id, plugin } => {
-                    let _ = self.insert_plugin_on_track(track_id, plugin);
+                    if let Some(ins_id) = self.insert_plugin_on_track(track_id, plugin) {
+                        self.show_added_plugin(ins_id);
+                    }
                 }
                 UiAction::InsertPluginOnNewTrack(plugin) => {
                     let kind = if plugin.category == PluginCategory::Instrument {
@@ -1996,7 +2019,9 @@ impl LightningDawApp {
                     let id = tr.id;
                     self.session.tracks.push(tr);
                     self.selected_track_id = id;
-                    let _ = self.insert_plugin_on_track(id, plugin);
+                    if let Some(ins_id) = self.insert_plugin_on_track(id, plugin) {
+                        self.show_added_plugin(ins_id);
+                    }
                 }
                 UiAction::ToggleInsertBypass { insert_id } => {
                     if let Some(ins) = self.session.all_slots_mut().find(|i| i.id == insert_id) {
@@ -2011,7 +2036,11 @@ impl LightningDawApp {
                 UiAction::MoveInsert { insert_id, delta } => {
                     self.session.move_insert(insert_id, delta);
                 }
-                UiAction::InsertEventFx { clip, plugin } => self.insert_event_fx(clip, plugin),
+                UiAction::InsertEventFx { clip, plugin } => {
+                    if let Some(ins_id) = self.insert_event_fx(clip, plugin) {
+                        self.show_added_plugin(ins_id);
+                    }
+                }
                 UiAction::OpenPluginEditor { insert_id } => self.open_plugin_editor(insert_id),
                 UiAction::ToggleInsertActive { insert_id } => {
                     self.toggle_plugin_active(insert_id);
@@ -2907,4 +2936,66 @@ fn os_cursor_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
 #[cfg(not(windows))]
 fn os_cursor_pos(_ctx: &egui::Context) -> Option<egui::Pos2> {
     None
+}
+
+fn find_open_rack_window(
+    rack: &[InsertSlot],
+    insert_id: InsertId,
+    editor_tabs: &HashMap<InsertId, isize>,
+    open_editors: &HashMap<InsertId, Arc<AtomicBool>>,
+) -> Option<(InsertId, isize)> {
+    rack.iter().find_map(|slot| {
+        if slot.id == insert_id {
+            return None;
+        }
+        let &hwnd = editor_tabs.get(&slot.id)?;
+        let closed = open_editors.get(&slot.id)?.load(Ordering::Relaxed);
+        (!closed).then_some((slot.id, hwnd))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::plugin::PluginFormat;
+
+    fn slot(id: InsertId) -> InsertSlot {
+        InsertSlot {
+            id,
+            plugin: PluginDescriptor {
+                name: format!("Plugin {id}"),
+                vendor: String::new(),
+                category: PluginCategory::Effect,
+                subcategories: String::new(),
+                cid_hex: String::new(),
+                path: PathBuf::new(),
+                binary_path: PathBuf::new(),
+                format: PluginFormat::Vst3,
+            },
+            enabled: true,
+            state_hex: None,
+            deactivated: false,
+        }
+    }
+
+    #[test]
+    fn added_plugin_finds_open_window_in_same_rack() {
+        let rack = [slot(1), slot(2), slot(3)];
+        let mut tabs = HashMap::new();
+        let mut open = HashMap::new();
+        // Closed window is skipped; live window in the same rack is reused
+        tabs.insert(1, 100);
+        open.insert(1, Arc::new(AtomicBool::new(true)));
+        tabs.insert(2, 200);
+        open.insert(2, Arc::new(AtomicBool::new(false)));
+        // Self is never returned
+        tabs.insert(3, 300);
+        open.insert(3, Arc::new(AtomicBool::new(false)));
+
+        assert_eq!(find_open_rack_window(&rack, 3, &tabs, &open), Some((2, 200)));
+        assert_eq!(find_open_rack_window(&rack, 2, &tabs, &open), Some((3, 300)));
+
+        open.get(&2).unwrap().store(true, Ordering::Relaxed);
+        assert_eq!(find_open_rack_window(&rack, 3, &tabs, &open), None);
+    }
 }

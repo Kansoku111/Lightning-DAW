@@ -752,6 +752,7 @@ impl Vst2Instance {
             resize_editor_hwnd(window.hwnd, w, h);
         }
         idle_timer::start(window.hwnd, self.effect);
+        window.bring_to_front();
         let closed = Arc::clone(&window.closed_flag);
         self.editor = Some(Editor { window });
         Ok(closed)

@@ -938,6 +938,7 @@ impl Vst3Instance {
                 return Err((format!("IPlugView::attached failed: {}", attach_res), Some(window)));
             }
 
+            window.bring_to_front();
             self.editor = Some(OpenEditor {
                 view,
                 _frame: frame,

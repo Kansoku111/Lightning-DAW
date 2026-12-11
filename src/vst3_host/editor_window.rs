@@ -68,15 +68,14 @@ mod win {
         TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-        GetParent, GetWindowLongPtrW, IsIconic, LoadCursorW, RegisterClassExW,
+        AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        GetClientRect, GetParent, GetWindowLongPtrW, IsIconic, LoadCursorW, RegisterClassExW,
         SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-        ShowWindow, CS_HREDRAW, CS_VREDRAW,
-        CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-        WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETREDRAW, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_SYSMENU, WS_VISIBLE,
+        ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
+        SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SW_SHOWNA, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+        WM_SETREDRAW, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
     };
 
     static REGISTER_ONCE: Once = Once::new();
@@ -526,6 +525,8 @@ mod win {
                 }
                 fit_outer(hwnd, w, h + strip_h);
                 ShowWindow(hwnd, SW_SHOW);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
 
                 Ok(Self {
                     hwnd: hwnd as isize,
@@ -539,8 +540,11 @@ mod win {
         pub fn bring_to_front(&self) {
             if self.hwnd != 0 && !self.destroyed {
                 unsafe {
-                    ShowWindow(self.hwnd as HWND, SW_SHOW);
-                    SetForegroundWindow(self.hwnd as HWND);
+                    let hwnd = self.hwnd as HWND;
+                    let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+                    ShowWindow(hwnd, cmd);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
                 }
             }
         }
