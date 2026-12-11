@@ -14,6 +14,11 @@ pub struct Prefs {
     /// The look of the whole app; a name this build does not know reads as the default
     #[serde(deserialize_with = "lenient")]
     pub skin: crate::theme::Skin,
+    #[serde(deserialize_with = "lenient")]
+    pub font: crate::theme::UiFont,
+    /// The colors of the custom skin
+    #[serde(deserialize_with = "lenient")]
+    pub custom_colors: crate::theme::SkinColors,
 }
 
 fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -26,6 +31,14 @@ where
 }
 
 impl Prefs {
+    pub fn look(&self) -> crate::theme::Look {
+        crate::theme::Look {
+            skin: self.skin,
+            font: self.font,
+            custom: self.custom_colors,
+        }
+    }
+
     /// `LIGHTNING_DAW_PREFS` points UI checks at their own file.
     fn path() -> Option<PathBuf> {
         if let Some(path) = std::env::var_os("LIGHTNING_DAW_PREFS") {

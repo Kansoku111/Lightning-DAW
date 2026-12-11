@@ -6,7 +6,7 @@ use egui::{
     Vec2, Visuals,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The colors of the current skin, read as `S1Colors::ACCENT()`
@@ -153,21 +153,59 @@ const fn retro_palette(
     }
 }
 
+/// The five colors a retro skin is built from
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkinColors {
+    pub background: [u8; 3],
+    pub frame: [u8; 3],
+    pub button: [u8; 3],
+    pub text: [u8; 3],
+    pub accent: [u8; 3],
+}
+
+impl SkinColors {
+    const fn new(
+        background: [u8; 3],
+        frame: [u8; 3],
+        button: [u8; 3],
+        text: [u8; 3],
+        accent: [u8; 3],
+    ) -> Self {
+        Self { background, frame, button, text, accent }
+    }
+
+    const fn palette(&self) -> Palette {
+        retro_palette(self.background, self.frame, self.button, self.text, self.accent)
+    }
+}
+
+impl Default for SkinColors {
+    fn default() -> Self {
+        NIGHT_COLORS
+    }
+}
+
 /// Lavender frames, teal buttons, gold cursor
-const INDIGO: Palette =
-    retro_palette([36, 36, 42], [124, 116, 168], [64, 104, 116], [222, 220, 230], [222, 188, 104]);
+const INDIGO_COLORS: SkinColors =
+    SkinColors::new([36, 36, 42], [124, 116, 168], [64, 104, 116], [222, 220, 230], [222, 188, 104]);
 /// Moss frames, brick buttons, cream cursor
-const MOSS: Palette =
-    retro_palette([37, 37, 35], [112, 134, 92], [128, 82, 66], [214, 216, 200], [226, 206, 130]);
+const MOSS_COLORS: SkinColors =
+    SkinColors::new([37, 37, 35], [112, 134, 92], [128, 82, 66], [214, 216, 200], [226, 206, 130]);
 /// Dusty teal frames, plum buttons, rose cursor
-const NIGHT: Palette =
-    retro_palette([33, 33, 36], [94, 120, 124], [92, 76, 98], [212, 216, 218], [198, 144, 164]);
+const NIGHT_COLORS: SkinColors =
+    SkinColors::new([33, 33, 36], [94, 120, 124], [92, 76, 98], [212, 216, 218], [198, 144, 164]);
 /// Tan frames, slate-blue buttons, orange cursor
-const SEPIA: Palette =
-    retro_palette([40, 38, 35], [140, 116, 84], [72, 90, 118], [230, 218, 198], [226, 160, 92]);
+const SEPIA_COLORS: SkinColors =
+    SkinColors::new([40, 38, 35], [140, 116, 84], [72, 90, 118], [230, 218, 198], [226, 160, 92]);
 /// Steel-blue frames, rust buttons, mint cursor
-const SLATE: Palette =
-    retro_palette([35, 37, 43], [104, 120, 160], [128, 84, 62], [222, 226, 234], [130, 206, 170]);
+const SLATE_COLORS: SkinColors =
+    SkinColors::new([35, 37, 43], [104, 120, 160], [128, 84, 62], [222, 226, 234], [130, 206, 170]);
+
+const INDIGO: Palette = INDIGO_COLORS.palette();
+const MOSS: Palette = MOSS_COLORS.palette();
+const NIGHT: Palette = NIGHT_COLORS.palette();
+const SEPIA: Palette = SEPIA_COLORS.palette();
+const SLATE: Palette = SLATE_COLORS.palette();
 
 /// The look of the whole app
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,16 +217,20 @@ pub enum Skin {
     Night,
     Sepia,
     Slate,
+    /// Built from the user's own five colors
+    Custom,
 }
 
 impl Skin {
-    pub const ALL: [Skin; 6] = [
+    /// In declaration order
+    pub const ALL: [Skin; 7] = [
         Skin::Navy,
         Skin::Indigo,
         Skin::Moss,
         Skin::Night,
         Skin::Sepia,
         Skin::Slate,
+        Skin::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -199,6 +241,19 @@ impl Skin {
             Skin::Night => "レトロ：夜光",
             Skin::Sepia => "レトロ：セピア",
             Skin::Slate => "レトロ：スレート",
+            Skin::Custom => "カスタム",
+        }
+    }
+
+    /// The colors a retro skin is built from (navy is not built this way)
+    pub fn base_colors(self) -> Option<SkinColors> {
+        match self {
+            Skin::Navy | Skin::Custom => None,
+            Skin::Indigo => Some(INDIGO_COLORS),
+            Skin::Moss => Some(MOSS_COLORS),
+            Skin::Night => Some(NIGHT_COLORS),
+            Skin::Sepia => Some(SEPIA_COLORS),
+            Skin::Slate => Some(SLATE_COLORS),
         }
     }
 
@@ -210,12 +265,58 @@ impl Skin {
             Skin::Night => &NIGHT,
             Skin::Sepia => &SEPIA,
             Skin::Slate => &SLATE,
+            Skin::Custom => {
+                let p = CUSTOM.load(Ordering::Acquire);
+                if p.is_null() {
+                    &NIGHT
+                } else {
+                    // SAFETY: only leaked boxes are stored and they are never freed.
+                    unsafe { &*p }
+                }
+            }
         }
     }
 }
 
-/// Index into `Skin::ALL`, which lists the skins in declaration order
+/// The UI font
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiFont {
+    /// Pixel font on the retro skins, the system font on navy
+    #[default]
+    Auto,
+    Dot,
+    YuGothic,
+    Meiryo,
+    MsGothic,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 5] =
+        [UiFont::Auto, UiFont::Dot, UiFont::YuGothic, UiFont::Meiryo, UiFont::MsGothic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiFont::Auto => "スキンに合わせる",
+            UiFont::Dot => "ドット",
+            UiFont::YuGothic => "游ゴシック",
+            UiFont::Meiryo => "メイリオ",
+            UiFont::MsGothic => "MS ゴシック",
+        }
+    }
+}
+
+/// Everything that decides how the app looks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    pub skin: Skin,
+    pub font: UiFont,
+    pub custom: SkinColors,
+}
+
+/// Index into `Skin::ALL`
 static SKIN: AtomicU8 = AtomicU8::new(Skin::Night as u8);
+/// The custom palette; each change leaks one small box so readers never wait
+static CUSTOM: AtomicPtr<Palette> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn current_skin() -> Skin {
     Skin::ALL[SKIN.load(Ordering::Relaxed) as usize % Skin::ALL.len()]
@@ -291,50 +392,66 @@ pub const S1_TRACK_PALETTE: [[u8; 3]; 12] = [
     [186, 164, 120], // Sand
 ];
 
-/// Switches the skin (fonts included).
-pub fn set_skin(ctx: &egui::Context, skin: Skin) {
-    SKIN.store(skin as u8, Ordering::Relaxed);
-    install_fonts(ctx);
+/// Applies a look: colors, fonts and widget style.
+pub fn set_look(ctx: &egui::Context, look: &Look) {
+    let custom = Box::leak(Box::new(look.custom.palette()));
+    CUSTOM.store(custom, Ordering::Release);
+    SKIN.store(look.skin as u8, Ordering::Relaxed);
+    install_fonts(ctx, look.font);
     apply_studio_one_theme(ctx);
 }
 
-/// Japanese system font, plus the pixel font for the retro skin.
-fn install_fonts(ctx: &egui::Context) {
-    static JP: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    let jp = JP.get_or_init(|| {
-        #[cfg(windows)]
-        let candidates = [
-            r"C:\Windows\Fonts\YuGothM.ttc",
-            r"C:\Windows\Fonts\meiryo.ttc",
-            r"C:\Windows\Fonts\msgothic.ttc",
-        ];
-        #[cfg(not(windows))]
-        let candidates: [&str; 0] = [];
-        candidates.iter().find_map(|p| std::fs::read(p).ok())
-    });
+/// Bytes of a Windows font, read once
+fn system_font(font: UiFont) -> Option<&'static [u8]> {
+    static CACHE: [OnceLock<Option<Vec<u8>>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let (slot, file) = match font {
+        UiFont::YuGothic => (0, "YuGothM.ttc"),
+        UiFont::Meiryo => (1, "meiryo.ttc"),
+        UiFont::MsGothic => (2, "msgothic.ttc"),
+        UiFont::Auto | UiFont::Dot => return None,
+    };
+    CACHE[slot]
+        .get_or_init(|| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok())
+        .as_deref()
+}
 
+/// The chosen font first, then a Japanese system font for what it lacks.
+fn install_fonts(ctx: &egui::Context, choice: UiFont) {
     let mut fonts = FontDefinitions::default();
-    let mut fallbacks = Vec::new();
-    if let Some(bytes) = jp {
-        fonts
-            .font_data
-            .insert("jp_font".to_owned(), Arc::new(FontData::from_owned(bytes.clone())));
-        fallbacks.push("jp_font".to_owned());
-    }
-    if retro() {
-        let dot = FontData::from_static(include_bytes!("../assets/fonts/DotGothic16-Regular.ttf"))
-            .tweak(FontTweak {
-                scale: 1.08,
-                ..Default::default()
-            });
-        fonts.font_data.insert("dot".to_owned(), Arc::new(dot));
-    }
+    let add = |fonts: &mut FontDefinitions, name: &str, data: FontData| {
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        name.to_owned()
+    };
+
+    let first = match choice {
+        UiFont::Auto if retro() => Some(UiFont::Dot),
+        UiFont::Auto => None,
+        other => Some(other),
+    };
+    let lead = match first {
+        Some(UiFont::Dot) => Some(add(
+            &mut fonts,
+            "dot",
+            FontData::from_static(include_bytes!("../assets/fonts/DotGothic16-Regular.ttf"))
+                .tweak(FontTweak {
+                    scale: 1.08,
+                    ..Default::default()
+                }),
+        )),
+        Some(f) => system_font(f).map(|b| add(&mut fonts, "lead", FontData::from_static(b))),
+        None => None,
+    };
+    let fallback = [UiFont::YuGothic, UiFont::Meiryo, UiFont::MsGothic]
+        .into_iter()
+        .find_map(system_font)
+        .map(|b| add(&mut fonts, "jp_font", FontData::from_static(b)));
+
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         if let Some(fam) = fonts.families.get_mut(&family) {
-            if retro() {
-                fam.insert(0, "dot".to_owned());
+            if let Some(lead) = &lead {
+                fam.insert(0, lead.clone());
             }
-            fam.extend(fallbacks.iter().cloned());
+            fam.extend(fallback.iter().cloned());
         }
     }
     ctx.set_fonts(fonts);
@@ -358,7 +475,6 @@ pub fn apply_studio_one_theme(ctx: &egui::Context) {
     visuals.code_bg_color = S1Colors::BG_LCD();
 
     let r = rad(4);
-    let active_fg = if retro { text_on(S1Colors::ACCENT()) } else { Color32::WHITE };
     let w = &mut visuals.widgets;
     w.noninteractive.bg_fill = S1Colors::BG_PANEL();
     w.noninteractive.bg_stroke = Stroke::new(1.0_f32, S1Colors::BORDER_SUBTLE());
@@ -382,10 +498,15 @@ pub fn apply_studio_one_theme(ctx: &egui::Context) {
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
 
-    w.active.bg_fill = S1Colors::ACCENT();
-    w.active.weak_bg_fill = S1Colors::ACCENT();
+    // Also the color of strong text, so it stays light
+    let pressed = skin(
+        S1Colors::ACCENT(),
+        mix_color(S1Colors::BG_BUTTON(), S1Colors::ACCENT(), 0.55),
+    );
+    w.active.bg_fill = pressed;
+    w.active.weak_bg_fill = pressed;
     w.active.bg_stroke = Stroke::NONE;
-    w.active.fg_stroke = Stroke::new(1.0_f32, active_fg);
+    w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     w.active.corner_radius = r;
     w.active.expansion = 0.0;
 

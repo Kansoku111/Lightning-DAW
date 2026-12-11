@@ -1,7 +1,8 @@
 use crate::audio::AudioDeviceLists;
 use crate::model::plugin::PluginCache;
 use crate::model::session::{AudioConfig, AudioDriver};
-use crate::theme::S1Colors;
+use crate::model::prefs::Prefs;
+use crate::theme::{S1Colors, Skin, UiFont};
 use crate::ui::UiAction;
 use egui::{Context, RichText};
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ pub fn draw_settings_modal(
     midi_ports: &[String],
     plugin_cache: &mut PluginCache,
     new_scan_path_input: &mut String,
+    prefs: &mut Prefs,
     actions: &mut Vec<UiAction>,
 ) {
     if !*open {
@@ -23,12 +25,15 @@ pub fn draw_settings_modal(
     }
 
     let mut still_open = *open;
-    egui::Window::new("Audio / MIDI / プラグイン設定")
+    egui::Window::new("オプション")
         .open(&mut still_open)
         .collapsible(false)
         .resizable(true)
         .default_width(480.0)
         .show(ctx, |ui| {
+            draw_look(ui, prefs);
+
+            ui.add_space(12.0);
             ui.label(RichText::new("オーディオデバイス").strong().size(13.0));
             ui.separator();
 
@@ -180,4 +185,59 @@ pub fn draw_settings_modal(
         });
 
     *open = still_open;
+}
+
+/// Skin, font and the colors of the custom skin
+fn draw_look(ui: &mut egui::Ui, prefs: &mut Prefs) {
+    ui.label(RichText::new("外観").strong().size(13.0));
+    ui.separator();
+    egui::Grid::new("cfg_look").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("スキン:");
+        egui::ComboBox::from_id_salt("cfg_skin")
+            .selected_text(prefs.skin.label())
+            .width(200.0)
+            .show_ui(ui, |ui| {
+                for skin in Skin::ALL {
+                    ui.selectable_value(&mut prefs.skin, skin, skin.label());
+                }
+            });
+        ui.end_row();
+
+        ui.label("フォント:");
+        egui::ComboBox::from_id_salt("cfg_font")
+            .selected_text(prefs.font.label())
+            .width(200.0)
+            .show_ui(ui, |ui| {
+                for font in UiFont::ALL {
+                    ui.selectable_value(&mut prefs.font, font, font.label());
+                }
+            });
+        ui.end_row();
+
+        // What is on screen; editing a color turns it into the custom skin
+        ui.label("色:");
+        let mut colors = match prefs.skin {
+            Skin::Custom => prefs.custom_colors,
+            skin => skin.base_colors().unwrap_or_default(),
+        };
+        let before = colors;
+        ui.horizontal(|ui| {
+            for (name, rgb) in [
+                ("背景", &mut colors.background),
+                ("枠", &mut colors.frame),
+                ("ボタン", &mut colors.button),
+                ("文字", &mut colors.text),
+                ("選択", &mut colors.accent),
+            ] {
+                ui.label(name);
+                egui::color_picker::color_edit_button_srgb(ui, rgb);
+                ui.add_space(4.0);
+            }
+        });
+        if colors != before {
+            prefs.custom_colors = colors;
+            prefs.skin = Skin::Custom;
+        }
+        ui.end_row();
+    });
 }

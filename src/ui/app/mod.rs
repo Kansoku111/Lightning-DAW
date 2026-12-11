@@ -28,7 +28,7 @@ use crate::ui::qwerty::Qwerty;
 use crate::ui::record_panel::{draw_record_panel, free_space, ArmedTrack};
 use crate::ui::{EditArea, EditCmd, LowerView, Tool};
 use std::path::{Path, PathBuf};
-use crate::theme::{set_skin, S1Colors, CARD_R};
+use crate::theme::{set_look, S1Colors, CARD_R};
 use crate::ui::browser::{draw_browser, BrowserCtx};
 use crate::ui::finder::{draw_finder, Finder};
 use crate::ui::settings_modal::draw_settings_modal;
@@ -201,6 +201,8 @@ pub struct LightningDawApp {
     /// Latency (samples) of each live plugin and the flag it raises when that changes
     plugin_latency: HashMap<InsertId, (u32, Arc<AtomicBool>)>,
     melodyne: melodyne::MelodyneHost,
+    /// The look last applied, to notice changes in the prefs
+    look: crate::theme::Look,
 }
 
 impl LightningDawApp {
@@ -211,7 +213,8 @@ impl LightningDawApp {
         let plugin_cache = PluginCache::load_from_disk();
 
         let prefs = Prefs::load();
-        set_skin(&cc.egui_ctx, prefs.skin);
+        let look = prefs.look();
+        set_look(&cc.egui_ctx, &look);
         let mut session = Session::new_song();
         if let Some(audio) = &prefs.audio {
             session.audio_config = audio.clone();
@@ -327,6 +330,7 @@ impl LightningDawApp {
             last_pad: None,
             plugin_latency: HashMap::new(),
             melodyne: Default::default(),
+            look,
         };
 
         // A session file given on the command line (e.g. opened from Explorer)
@@ -369,6 +373,7 @@ impl LightningDawApp {
             if flags.contains("favorites") {
                 app.browser.tab = BrowserTab::Favorites;
             }
+            app.show_settings = flags.contains("settings");
         } else {
             app.instantiate_all_session_plugins();
         }
@@ -2119,12 +2124,7 @@ impl LightningDawApp {
                 }
                 UiAction::PasteLyrics(beat) => self.paste_lyrics(beat),
                 UiAction::ToggleLyrics => self.session.show_lyrics = !self.session.show_lyrics,
-                UiAction::SetSkin(skin) => {
-                    self.prefs.skin = skin;
-                    if !self.ui_only {
-                        self.prefs.save();
-                    }
-                }
+                UiAction::SetSkin(skin) => self.prefs.skin = skin,
                 UiAction::ShowPad(pad) => self.show_pad(pad),
                 UiAction::DeletePad(id) => self.delete_pad(id),
                 UiAction::RenamePad(id) => {
@@ -2383,8 +2383,12 @@ impl eframe::App for LightningDawApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(33));
-        if crate::theme::current_skin() != self.prefs.skin {
-            set_skin(ctx, self.prefs.skin);
+        if self.prefs.look() != self.look {
+            self.look = self.prefs.look();
+            set_look(ctx, &self.look);
+            if !self.ui_only {
+                self.prefs.save();
+            }
         }
 
         self.drain_pending_drops();
@@ -2702,6 +2706,7 @@ impl eframe::App for LightningDawApp {
             &self.midi_ports,
             &mut self.plugin_cache,
             &mut self.new_scan_path_input,
+            &mut self.prefs,
             &mut actions,
         );
 
