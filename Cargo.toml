@@ -5,7 +5,8 @@ edition = "2021"
 description = "Lightweight Rust VST3/VST2 DAW with a Studio One inspired UX"
 
 [dependencies]
-eframe = "0.31"
+# wgpu (Vulkan) backend only: GL plug-ins (Baseview) must not share the host's GL driver state
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 egui = "0.31"
 cpal = "0.15"
 midir = "0.10"

@@ -33,6 +33,20 @@ impl Drop for ComGuard {
     }
 }
 
+/// Render through DX12 / Vulkan only (on Windows wgpu 24 builds Vulkan in; its DX12 backend is
+/// not enabled because wgpu-hal 24 does not compile against the current `windows` crates). The default also allows the GL backend, which would
+/// bring back the shared OpenGL driver state that OpenGL plug-ins corrupt.
+/// `WGPU_BACKEND` can still override this for debugging.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::wgpu::Backends;
+    let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(create_new) = &mut options.wgpu_setup {
+        create_new.instance_descriptor.backends =
+            Backends::from_env().unwrap_or(Backends::DX12 | Backends::VULKAN);
+    }
+    options
+}
+
 fn main() -> eframe::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(vst3_host::scanner::SCAN_CHILD_FLAG) {
         vst3_host::scanner::run_scan_child();
@@ -59,6 +73,8 @@ fn main() -> eframe::Result<()> {
             use winit::platform::windows::EventLoopBuilderExtWindows;
             builder.with_msg_hook(crate::ui::keys::msg_hook);
         })),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
 
