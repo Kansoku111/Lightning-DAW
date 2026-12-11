@@ -1469,11 +1469,12 @@ pub fn s1_vertical_fader(
                     [Pos2::new(tick_x - 3.0, y), Pos2::new(tick_x, y)],
                     Stroke::new(1.0_f32, col),
                 );
-                painter.text(
-                    Pos2::new(tick_x - 5.0, y),
-                    Align2::RIGHT_CENTER,
-                    label,
-                    FontId::proportional(8.0),
+                // Number centered on its tick by the drawn glyphs, not the line box
+                let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(8.0), col);
+                let ink = if galley.mesh_bounds.is_positive() { galley.mesh_bounds } else { galley.rect };
+                painter.galley(
+                    Pos2::new(tick_x - 5.0 - ink.max.x, y - ink.center().y),
+                    galley,
                     col,
                 );
             } else {
@@ -1547,12 +1548,11 @@ fn paint_fader_monitor(p: &Painter, cap: Rect, db: f32, lit: bool) {
     if galley.size().x > screen.width() - 2.0 {
         galley = p.layout_no_wrap(text, FontId::monospace(8.0), ink);
     }
-    let size = galley.size();
-    p.with_clip_rect(screen).galley(
-        Pos2::new(screen.center().x - size.x * 0.5, screen.center().y - size.y * 0.5),
-        galley,
-        ink,
-    );
+    // Center the drawn glyphs, not the line box: the font's line box has room above
+    // the digits, which put the readout too high on the screen.
+    let ink_box = galley.mesh_bounds;
+    let center = if ink_box.is_positive() { ink_box.center() } else { galley.rect.center() };
+    p.with_clip_rect(screen).galley(screen.center() - center.to_vec2(), galley, ink);
 }
 
 pub const METER_W: f32 = 11.0;
