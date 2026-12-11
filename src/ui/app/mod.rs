@@ -332,6 +332,7 @@ impl LightningDawApp {
             melodyne: Default::default(),
             look,
         };
+        app.editor.note_colors = app.prefs.note_colors;
 
         // A session file given on the command line (e.g. opened from Explorer)
         if let Some(path) = std::env::args_os()
@@ -2428,6 +2429,14 @@ impl eframe::App for LightningDawApp {
         if self.prefs.look() != self.look {
             self.look = self.prefs.look();
             set_look(ctx, &self.look);
+            if !self.ui_only {
+                self.prefs.save();
+            }
+        }
+
+        // The roll's note color toggle lives in the prefs, not in the song (no undo step)
+        if self.prefs.note_colors != self.editor.note_colors {
+            self.prefs.note_colors = self.editor.note_colors;
             if !self.ui_only {
                 self.prefs.save();
             }

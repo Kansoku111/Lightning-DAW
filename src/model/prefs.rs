@@ -19,6 +19,9 @@ pub struct Prefs {
     /// The colors of the custom skin
     #[serde(deserialize_with = "lenient")]
     pub custom_colors: crate::theme::SkinColors,
+    /// What the piano roll paints its notes with: the pitch name or the track
+    #[serde(deserialize_with = "lenient")]
+    pub note_colors: crate::theme::NoteColors,
 }
 
 fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>

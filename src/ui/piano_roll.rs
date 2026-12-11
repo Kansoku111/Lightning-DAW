@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::split_notes;
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, TrackId, BEATS_PER_BAR};
-use crate::theme::{mix_color, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
+use crate::theme::{mix_color, pitch_color, s1_icon_button, s1_toggle_button, NoteColors, S1Colors, S1Icon};
 use egui::RichText;
 use crate::ui::pattern_editor::PatternGrid;
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
@@ -69,6 +69,8 @@ pub struct EditorState {
     zooms: ZoomHistory,
     /// Snap notes to the grid (N); Shift while dragging still moves freely
     pub snap: bool,
+    /// Notes in the color of their pitch name or of the track (kept in the app's prefs)
+    pub note_colors: NoteColors,
     pub focused: bool,
     /// Ruler and note area last frame (zoom to fit, pointer position)
     view: Option<Rect>,
@@ -256,6 +258,7 @@ impl Default for EditorState {
             row_h: DEFAULT_ROW_H,
             zooms: ZoomHistory::default(),
             snap: true,
+            note_colors: NoteColors::default(),
             focused: false,
             view: None,
             selected: Selection::default(),
@@ -1160,6 +1163,21 @@ pub fn draw_piano_roll(
         .clicked()
     {
         st.snap = !st.snap;
+    }
+    if s1_toggle_button(
+        &mut tb,
+        "色",
+        st.note_colors == NoteColors::Pitch,
+        S1Colors::ACCENT(),
+        Vec2::new(22.0, 18.0),
+    )
+    .on_hover_text("ノートの色: 音名ごと / トラックの色")
+    .clicked()
+    {
+        st.note_colors = match st.note_colors {
+            NoteColors::Pitch => NoteColors::Track,
+            NoteColors::Track => NoteColors::Pitch,
+        };
     }
     // Quantize program A-G, left of the grid it holds
     let current = session.quantize.current;
@@ -2304,6 +2322,11 @@ pub fn draw_piano_roll(
         }
     }
     // Notes
+    let note_colors = st.note_colors;
+    let note_base = |pitch: u8| match note_colors {
+        NoteColors::Pitch => pitch_color(pitch),
+        NoteColors::Track => color,
+    };
     for (i, n) in notes.iter().enumerate() {
         let r = note_rect(n);
         if !r.intersects(grid) {
@@ -2315,7 +2338,8 @@ pub fn draw_piano_roll(
                 && !parts.iter().any(|p| p.id == id && p.contains(n.start))
         });
         let vel_t = n.velocity as f32 / 127.0;
-        let mut fill = mix_color(mix_color(color, pal.black_row, 0.55), color, vel_t);
+        let base = note_base(n.pitch);
+        let mut fill = mix_color(mix_color(base, pal.black_row, 0.55), base, vel_t);
         if !inside {
             fill = mix_color(fill, pal.black_row, 0.6);
         }
@@ -2350,7 +2374,7 @@ pub fn draw_piano_roll(
         gp.rect_stroke(
             note_rect(&n),
             crate::theme::rad(1),
-            Stroke::new(1.0_f32, color.gamma_multiply(0.7)),
+            Stroke::new(1.0_f32, note_base(n.pitch).gamma_multiply(0.7)),
             StrokeKind::Inside,
         );
     }
@@ -2427,10 +2451,11 @@ pub fn draw_piano_roll(
         }
         let h = (vel.height() - 6.0) * n.velocity as f32 / 127.0;
         let top = vel.bottom() - 2.0 - h;
+        let base = note_base(n.pitch);
         let col = if st.selected.contains(&i) {
-            mix_color(color, Color32::WHITE, 0.35)
+            mix_color(base, Color32::WHITE, 0.35)
         } else {
-            color
+            base
         };
         vp.line_segment(
             [
@@ -3449,6 +3474,44 @@ mod lane_tests {
         assert!(ed.st.selected.items().is_empty());
     }
 
+    /// The note color toggle: the second item left of the grid buttons and the snap magnet.
+    fn color_toggle() -> Pos2 {
+        let right = WIN_W - 8.0;
+        let used = 6.0 * (34.0 + 2.0) + 6.0 + (22.0 + 2.0);
+        Pos2::new(right - used - 11.0, TOOLBAR_H / 2.0)
+    }
+
+    #[test]
+    fn the_note_color_toggle_switches_between_pitch_and_track_colors_without_touching_the_song() {
+        let mut ed = Editor::new();
+        // Pitch colors are the default
+        assert_eq!(ed.st.note_colors, NoteColors::Pitch);
+        let song = serde_json::to_string(&ed.session).unwrap();
+        ed.click(color_toggle());
+        assert_eq!(ed.st.note_colors, NoteColors::Track);
+        ed.click(color_toggle());
+        assert_eq!(ed.st.note_colors, NoteColors::Pitch);
+        ed.click(color_toggle());
+        assert_eq!(ed.st.note_colors, NoteColors::Track);
+        // Not an edit: no note moved, no song change
+        assert_eq!(ed.notes(), vec![MidiNote::new(60, 0.0, 1.0, 100)]);
+        assert_eq!(serde_json::to_string(&ed.session).unwrap(), song);
+    }
+
+    #[test]
+    fn the_note_color_setting_is_kept_in_the_prefs() {
+        use crate::model::prefs::Prefs;
+        assert_eq!(Prefs::default().note_colors, NoteColors::Pitch);
+        let prefs = Prefs { note_colors: NoteColors::Track, ..Prefs::default() };
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(back.note_colors, NoteColors::Track);
+        // A prefs file from before, or with a name this build does not know, reads as the default
+        let old: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.note_colors, NoteColors::Pitch);
+        let odd: Prefs = serde_json::from_str(r#"{"note_colors":"Rainbow"}"#).unwrap();
+        assert_eq!(odd.note_colors, NoteColors::Pitch);
+    }
+
     #[test]
     fn the_grid_button_sets_the_grid_and_the_pen_length_and_the_pen_places_that_long_a_note() {
         let mut ed = Editor::new();
@@ -3491,8 +3554,8 @@ mod lane_tests {
         let mut ed = Editor::new();
         ed.session.quantize.programs = [0.25, 0.5, 1.0, 2.0, 4.0, 0.125, 0.75];
         ed.st.pen.length = 0.3;
-        // Open the menu (the letter button sits left of the snap magnet), then pick C
-        let letter = Pos2::new(WIN_W - 8.0 - 6.0 * 36.0 - 6.0 - 22.0 - 2.0 - 10.0 - 2.0, TOOLBAR_H / 2.0);
+        // Open the menu (the letter button sits left of the snap magnet and the note color toggle), then pick C
+        let letter = Pos2::new(WIN_W - 8.0 - 6.0 * 36.0 - 6.0 - 22.0 - 2.0 - 22.0 - 2.0 - 10.0 - 2.0, TOOLBAR_H / 2.0);
         ed.click(letter);
         ed.step(Vec::new());
         ed.step(Vec::new());

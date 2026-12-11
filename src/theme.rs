@@ -563,6 +563,62 @@ pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
 }
 
+/// What the piano roll paints its notes with
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteColors {
+    /// One color per pitch name (circle of fifths around the color wheel)
+    #[default]
+    Pitch,
+    /// The color of the track
+    Track,
+}
+
+/// Lightness and chroma shared by the twelve pitch colors (OKLCH): bright enough for the
+/// roll's gray rows, quiet enough to stay calm.
+const PITCH_L: f32 = 0.74;
+const PITCH_C: f32 = 0.10;
+/// Hue (degrees) of F, the first of the circle of fifths; each fifth after it is 30 further.
+/// The seven white keys of C major land on red .. cyan-green, the black keys on blue .. pink.
+const PITCH_HUE0: f32 = 10.0;
+
+/// OKLCH (hue in degrees) to sRGB; out-of-gamut channels are clamped.
+pub fn oklch_to_srgb(l: f32, c: f32, hue_deg: f32) -> Color32 {
+    let (sin, cos) = hue_deg.to_radians().sin_cos();
+    let (a, b) = (c * cos, c * sin);
+    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    let lin = [
+        4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_93 * s_,
+        -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_4 * s_,
+        -0.004_196_086 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_,
+    ];
+    let enc = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(enc(lin[0]), enc(lin[1]), enc(lin[2]))
+}
+
+/// Position of a pitch class on the circle of fifths counted from F (F, C, G, D, A, E, B,
+/// F#, C#, G#, D#, A#).
+pub fn fifths_index(pitch: u8) -> u8 {
+    (pitch % 12 * 7 + 1) % 12
+}
+
+/// The color of a pitch name: the same in every octave.
+pub fn pitch_color(pitch: u8) -> Color32 {
+    static TABLE: OnceLock<[Color32; 12]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|pc| {
+            let hue = PITCH_HUE0 + 30.0 * fifths_index(pc as u8) as f32;
+            oklch_to_srgb(PITCH_L, PITCH_C, hue)
+        })
+    });
+    table[(pitch % 12) as usize]
+}
+
 /// A track color a little toward gray, for large areas that carry it.
 pub fn tame(c: Color32) -> Color32 {
     let lum = (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) as u8;
@@ -1626,4 +1682,101 @@ pub fn s1_highlight(p: &Painter, rect: Rect) {
         Stroke::new(1.0_f32, S1Colors::ACCENT()),
         StrokeKind::Inside,
     );
+}
+
+#[cfg(test)]
+mod pitch_color_tests {
+    use super::*;
+
+    /// (L, chroma, hue in degrees) of an sRGB color in OKLCH
+    fn oklch(c: Color32) -> (f32, f32, f32) {
+        let lin = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let (r, g, b) = (lin(c.r()), lin(c.g()), lin(c.b()));
+        let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+        let lab_l = 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s;
+        let a = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
+        let bb = 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s;
+        (lab_l, a.hypot(bb), bb.atan2(a).to_degrees().rem_euclid(360.0))
+    }
+
+    fn hue_gap(a: f32, b: f32) -> f32 {
+        let d = (a - b).rem_euclid(360.0);
+        d.min(360.0 - d)
+    }
+
+    #[test]
+    fn oklch_known_colors() {
+        assert_eq!(oklch_to_srgb(1.0, 0.0, 0.0), Color32::from_rgb(255, 255, 255));
+        assert_eq!(oklch_to_srgb(0.0, 0.0, 0.0), Color32::from_rgb(0, 0, 0));
+        // Pure sRGB red is about L 0.628, C 0.258, hue 29.2
+        let red = oklch_to_srgb(0.628, 0.2577, 29.23);
+        assert!(red.r() >= 250 && red.g() <= 5 && red.b() <= 5, "{red:?}");
+        // Far outside the gamut: clamped, not wrapped
+        let c = oklch_to_srgb(0.5, 0.5, 140.0);
+        assert!(c.g() > c.r() && c.g() > c.b());
+    }
+
+    #[test]
+    fn the_same_pitch_name_has_the_same_color_in_every_octave() {
+        for pitch in 0..=127u8 {
+            assert_eq!(pitch_color(pitch), pitch_color(pitch % 12), "{pitch}");
+        }
+    }
+
+    #[test]
+    fn the_twelve_colors_differ() {
+        let colors: Vec<Color32> = (0..12u8).map(pitch_color).collect();
+        for i in 0..12 {
+            for j in i + 1..12 {
+                assert_ne!(colors[i], colors[j], "{i} {j}");
+                // Far enough apart to tell at a glance
+                let d = |a: u8, b: u8| (a as i32 - b as i32).abs();
+                let dist = d(colors[i].r(), colors[j].r()) + d(colors[i].g(), colors[j].g()) + d(colors[i].b(), colors[j].b());
+                assert!(dist >= 25, "{i} {j}: {dist}");
+            }
+        }
+    }
+
+    #[test]
+    fn neighbours_on_the_circle_of_fifths_are_thirty_degrees_apart() {
+        // F, C, G, D, A, E, B, F#, C#, G#, D#, A#, and F again
+        let circle = [5u8, 0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
+        for (k, pc) in circle.iter().enumerate() {
+            assert_eq!(fifths_index(*pc) as usize, k);
+            let next = circle[(k + 1) % 12];
+            let gap = hue_gap(oklch(pitch_color(*pc)).2, oklch(pitch_color(next)).2);
+            assert!((gap - 30.0).abs() <= 5.0, "{pc} -> {next}: {gap}");
+        }
+    }
+
+    #[test]
+    fn c_major_is_one_run_of_hues_and_the_accidentals_sit_opposite() {
+        let hue = |pc: u8| oklch(pitch_color(pc)).2;
+        // The white keys of C major are F..B: red to cyan-green, in order
+        let whites = [5u8, 0, 7, 2, 9, 4, 11].map(hue);
+        assert!(whites.windows(2).all(|w| w[1] > w[0]), "{whites:?}");
+        assert!(whites[0] < 30.0 && whites[6] < 215.0, "{whites:?}");
+        // The black keys are on the blue .. pink side
+        for pc in [6u8, 1, 8, 3, 10] {
+            assert!(hue(pc) > 205.0, "{pc}: {}", hue(pc));
+        }
+    }
+
+    #[test]
+    fn the_twelve_colors_look_equally_bright_and_stand_out_of_the_gray_roll() {
+        for pc in 0..12u8 {
+            let (l, c, _) = oklch(pitch_color(pc));
+            assert!((l - PITCH_L).abs() <= 0.02, "{pc}: L {l}");
+            assert!(c >= 0.07 && c <= PITCH_C + 0.01, "{pc}: C {c}");
+            // Lighter than the roll's gray rows (about 50-70 of 255) by a wide margin
+            let col = pitch_color(pc);
+            let luma = 0.299 * col.r() as f32 + 0.587 * col.g() as f32 + 0.114 * col.b() as f32;
+            assert!(luma >= 130.0, "{pc}: {luma}");
+        }
+    }
 }
