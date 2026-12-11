@@ -47,7 +47,8 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     options
 }
 
-/// Main window settings. A normal launch opens maximized (title bar and taskbar stay visible);
+/// Main window settings. A normal launch ends up maximized (title bar and taskbar stay visible;
+/// the app sends the maximize command on its first frame);
 /// the inner/min sizes are the size the window returns to when un-maximized.
 /// Scripted UI checks stay off the user's screen, never take the focus and are not maximized.
 fn main_viewport(scripted: bool) -> egui::ViewportBuilder {
@@ -58,7 +59,9 @@ fn main_viewport(scripted: bool) -> egui::ViewportBuilder {
     if scripted {
         viewport.with_active(false).with_position([-5000.0, 100.0])
     } else {
-        viewport.with_maximized(true)
+        // Not `with_maximized`: winit applies that to the still hidden window and Windows then
+        // keeps the normal size while reporting it as zoomed. The app maximizes on its first frame.
+        viewport
     }
 }
 
@@ -100,9 +103,11 @@ mod tests {
     use super::main_viewport;
 
     #[test]
-    fn normal_launch_opens_maximized() {
+    fn normal_launch_is_on_screen_and_maximized_by_the_app() {
+        // Maximizing is done by the first frame (see LightningDawApp::update), not the builder
         let vp = main_viewport(false);
-        assert_eq!(vp.maximized, Some(true));
+        assert_ne!(vp.maximized, Some(true));
+        assert!(vp.position.is_none());
         assert!(vp.inner_size.is_some());
         assert!(vp.min_inner_size.is_some());
     }

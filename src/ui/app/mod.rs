@@ -112,6 +112,8 @@ pub struct LightningDawApp {
     quit_requested: bool,
     /// Unsaved changes were answered: the window may close
     quit_confirmed: bool,
+    /// The first frame already asked the OS to maximize the window
+    maximize_sent: bool,
     /// Mouse position in the window, for commands that act where the pointer is
     pointer: Option<egui::Pos2>,
     /// Where playback started (Return to Start on Stop)
@@ -274,6 +276,7 @@ impl LightningDawApp {
             loop_selection: Vec::new(),
             quit_requested: false,
             quit_confirmed: false,
+            maximize_sent: false,
             pointer: None,
             play_origin: 0.0,
             prompt: None,
@@ -2425,6 +2428,15 @@ impl eframe::App for LightningDawApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // winit applies `with_maximized` while the window is still hidden, so Windows reports
+        // it as zoomed but keeps the normal size. Ask once more when the window is up (scripted
+        // UI checks stay un-maximized and off screen).
+        if !self.maximize_sent {
+            self.maximize_sent = true;
+            if !crate::ui::keys::scripted() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
         ctx.request_repaint_after(Duration::from_millis(33));
         if self.prefs.look() != self.look {
             self.look = self.prefs.look();
