@@ -66,6 +66,11 @@ pub fn draw_browser(
                     state.sort = sort;
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if scan_button(ui, cx.scanning) {
+                    actions.push(UiAction::RescanPlugins);
+                }
+            });
         });
     }
 
@@ -191,6 +196,94 @@ pub fn draw_browser(
     if let Some(id) = toggled {
         toggle_favorite(&mut prefs.favorite_plugins, id);
     }
+}
+
+const SCAN_BUTTON_ID: &str = "browser_scan_button";
+
+/// The compact "Scan" button at the right end of the sort row; true when it was clicked.
+/// While scanning it is inert and its icon turns. When the row is too narrow it shrinks
+/// to the icon alone, and it is left out when even that does not fit.
+fn scan_button(ui: &mut Ui, scanning: bool) -> bool {
+    const PAD: f32 = 5.0;
+    const ICON: f32 = 11.0;
+    const GAP: f32 = 4.0;
+    const H: f32 = 16.0;
+
+    let font = FontId::proportional(10.5);
+    let label = if scanning { "Scanning..." } else { "Scan" };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, egui::Color32::WHITE);
+    let icon_only_w = PAD * 2.0 + ICON;
+    let full_w = icon_only_w + GAP + galley.size().x;
+    let avail = ui.available_width();
+    if avail < icon_only_w {
+        return false;
+    }
+    let show_text = avail >= full_w;
+    let w = if show_text { full_w } else { icon_only_w };
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, H), Sense::hover());
+    let sense = if scanning { Sense::hover() } else { Sense::click() };
+    let resp = ui.interact(rect, egui::Id::new(SCAN_BUTTON_ID), sense);
+    let hot = !scanning && resp.hovered();
+    if hot {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, 3.0, S1Colors::BG_SLOT_HOVER());
+    }
+    let color = if scanning {
+        S1Colors::ACCENT()
+    } else if hot {
+        S1Colors::TEXT_PRIMARY()
+    } else {
+        S1Colors::TEXT_MUTED()
+    };
+
+    let angle = if scanning {
+        ui.ctx().request_repaint();
+        (ui.input(|i| i.time) * std::f64::consts::TAU * 0.9) as f32
+    } else {
+        0.0
+    };
+    let icon_center = Pos2::new(rect.left() + PAD + ICON / 2.0, rect.center().y);
+    paint_rescan_icon(ui.painter(), icon_center, ICON / 2.0, angle, color);
+    if show_text {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(10.5), color);
+        let pos = Pos2::new(
+            rect.left() + PAD + ICON + GAP,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, color);
+    }
+    resp.clicked()
+}
+
+/// An open circular arrow (reload); `angle` turns it clockwise.
+fn paint_rescan_icon(p: &egui::Painter, center: Pos2, radius: f32, angle: f32, color: egui::Color32) {
+    use std::f32::consts::PI;
+    let at = |a: f32| center + Vec2::new(a.cos(), a.sin()) * radius;
+    let start = angle - PI * 0.35;
+    let sweep = PI * 1.6;
+    let steps = 16;
+    let arc: Vec<Pos2> = (0..=steps)
+        .map(|i| at(start + sweep * i as f32 / steps as f32))
+        .collect();
+    p.add(Shape::line(arc, Stroke::new(1.3_f32, color)));
+    // Arrow head at the end of the arc, pointing along the direction of travel
+    let end = start + sweep;
+    let tip = at(end);
+    let dir = Vec2::new(-end.sin(), end.cos());
+    let out = Vec2::new(end.cos(), end.sin());
+    let head = radius * 0.7;
+    let tri = vec![
+        tip + dir * head * 0.9,
+        tip + out * head * 0.6 - dir * head * 0.2,
+        tip - out * head * 0.6 - dir * head * 0.2,
+    ];
+    p.add(Shape::convex_polygon(tri, color, Stroke::NONE));
 }
 
 /// Adds a plugin to the favorites, or takes it out.
@@ -435,5 +528,152 @@ mod tests {
         assert_eq!(favorites, ["A", "B"]);
         toggle_favorite(&mut favorites, "A".to_string());
         assert_eq!(favorites, ["B"]);
+    }
+
+    // ---- The browser driven through egui frames: the scan button ----
+
+    use crate::model::plugin::PluginFormat;
+    use egui::{Event, PointerButton};
+
+    fn plugin(name: &str, category: PluginCategory) -> PluginDescriptor {
+        PluginDescriptor {
+            name: name.to_string(),
+            vendor: "Vendor".to_string(),
+            category,
+            subcategories: String::new(),
+            cid_hex: format!("{:0>32}", name),
+            path: PathBuf::from(name),
+            binary_path: PathBuf::from(name),
+            format: PluginFormat::Vst3,
+        }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        session: Session,
+        prefs: Prefs,
+        plugins: Vec<PluginDescriptor>,
+        state: BrowserState,
+        scanning: bool,
+        time: f64,
+        actions: Vec<UiAction>,
+    }
+
+    impl Harness {
+        fn new(tab: BrowserTab, scanning: bool, plugins: Vec<PluginDescriptor>) -> Self {
+            let mut h = Harness {
+                ctx: egui::Context::default(),
+                session: Session::new_song(),
+                prefs: Prefs::default(),
+                plugins,
+                state: BrowserState::default(),
+                scanning,
+                time: 0.0,
+                actions: Vec::new(),
+            };
+            h.state.show(tab);
+            // The first frames only learn where the widgets are
+            for _ in 0..3 {
+                h.step(Vec::new());
+            }
+            h.actions.clear();
+            h
+        }
+
+        fn step(&mut self, events: Vec<Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 400.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (mut dragging_plugin, mut dragging_file) = (None, None);
+            let mut actions = Vec::new();
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let cx = BrowserCtx {
+                        plugins: &self.plugins,
+                        session: &self.session,
+                        prefs: &mut self.prefs,
+                        selected_track_id: 0,
+                        dragging_plugin: &mut dragging_plugin,
+                        dragging_file: &mut dragging_file,
+                        scanning: self.scanning,
+                        cursor: 0.0,
+                    };
+                    draw_browser(ui, cx, &mut self.state, &mut actions);
+                });
+            });
+            self.actions.extend(actions);
+        }
+
+        fn scan_button_rect(&self) -> Option<Rect> {
+            self.ctx
+                .read_response(egui::Id::new(SCAN_BUTTON_ID))
+                .map(|r| r.rect)
+        }
+
+        fn click(&mut self, at: Pos2) {
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.step(vec![Event::PointerMoved(at)]);
+            self.step(vec![press(true)]);
+            self.step(vec![press(false)]);
+        }
+
+        fn rescans(&self) -> usize {
+            self.actions
+                .iter()
+                .filter(|a| matches!(a, UiAction::RescanPlugins))
+                .count()
+        }
+    }
+
+    fn some_plugins() -> Vec<PluginDescriptor> {
+        vec![
+            plugin("Synth", PluginCategory::Instrument),
+            plugin("Reverb", PluginCategory::Effect),
+        ]
+    }
+
+    #[test]
+    fn scan_button_rescans_even_when_plugins_exist() {
+        for tab in [BrowserTab::Instruments, BrowserTab::Effects, BrowserTab::Favorites] {
+            let mut h = Harness::new(tab, false, some_plugins());
+            let rect = h.scan_button_rect().expect("scan button is shown");
+            h.click(rect.center());
+            assert_eq!(h.rescans(), 1, "{:?}", tab);
+        }
+    }
+
+    #[test]
+    fn scan_button_stays_inside_the_row_right_of_the_sort_labels() {
+        let h = Harness::new(BrowserTab::Instruments, false, some_plugins());
+        let rect = h.scan_button_rect().unwrap();
+        assert!(rect.right() <= 300.0 && rect.left() > 80.0, "{:?}", rect);
+    }
+
+    #[test]
+    fn scan_button_is_inert_while_scanning() {
+        let mut h = Harness::new(BrowserTab::Instruments, true, some_plugins());
+        let rect = h.scan_button_rect().expect("button is still drawn");
+        h.click(rect.center());
+        assert_eq!(h.rescans(), 0);
+    }
+
+    #[test]
+    fn pool_tab_has_no_scan_button() {
+        let mut h = Harness::new(BrowserTab::Pool, false, some_plugins());
+        assert!(h.scan_button_rect().is_none());
+        // Where the button sits on the plugin tabs
+        let probe = Harness::new(BrowserTab::Instruments, false, some_plugins());
+        let at = probe.scan_button_rect().unwrap().center();
+        h.click(at);
+        assert_eq!(h.rescans(), 0);
     }
 }
