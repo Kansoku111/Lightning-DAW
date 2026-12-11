@@ -7,7 +7,7 @@ use crate::model::session::{
 use crate::ui::selection::Selection;
 use crate::theme::{
     pan_label, s1_db_drag, s1_field, s1_highlight, s1_icon_button, s1_pan_bar,
-    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, s1_frame, mix_color, S1Colors,
+    s1_send_bar, s1_stereo_meter_with_hold, s1_toggle_button, s1_vertical_fader, s1_frame, mix_color, text_on, S1Colors,
     S1Icon, CARD_GAP, CARD_R, FADER_SCALE_W, FADER_W, METER_W, METER_W_WIDE,
 };
 use crate::ui::{
@@ -266,8 +266,8 @@ fn draw_channel_list(
                 let color = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
                 p.rect_filled(
                     Rect::from_min_size(
-                        Pos2::new(r.left() + 23.0, r.top() + 3.0),
-                        Vec2::new(3.0, r.height() - 6.0),
+                        Pos2::new(r.left() + 22.0, r.top() + 2.0),
+                        Vec2::new(5.0, r.height() - 4.0),
                     ),
                     CornerRadius::ZERO,
                     color,
@@ -424,14 +424,17 @@ fn draw_channel_strip(
         return;
     }
 
+    // The strip carries a wash of its track color
+    let track_col = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
+    let strip_bg = if selected {
+        S1Colors::BG_STRIP_SELECTED()
+    } else {
+        S1Colors::BG_STRIP()
+    };
     ui.painter().rect_filled(
         rect,
         crate::theme::rad(CARD_R),
-        if selected {
-            S1Colors::BG_STRIP_SELECTED()
-        } else {
-            S1Colors::BG_STRIP()
-        },
+        mix_color(strip_bg, track_col, if selected { 0.16 } else { 0.10 }),
     );
     s1_frame(ui.painter(), rect, crate::theme::rad(CARD_R), selected);
 
@@ -807,7 +810,7 @@ fn draw_nameplate(
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         // A pill tinted with the channel color, outlined in it
         let r = crate::theme::rad((rect.height() * 0.5) as u8);
-        let fill = mix_color(S1Colors::BG_STRIP(), color, if selected { 0.42 } else { 0.24 });
+        let fill = mix_color(S1Colors::BG_STRIP(), color, if selected { 0.9 } else { 0.68 });
         p.rect_filled(rect, r, fill);
         p.rect_stroke(
             rect,
@@ -816,7 +819,7 @@ fn draw_nameplate(
             StrokeKind::Inside,
         );
         // Centered when it fits, otherwise left-aligned so the start of the name stays readable.
-        let fg = S1Colors::TEXT_PRIMARY();
+        let fg = text_on(fill);
         let galley = p.layout_no_wrap(track.name.clone(), FontId::proportional(10.5), fg);
         let size = galley.size();
         let x = if size.x > rect.width() - 6.0 {

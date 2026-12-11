@@ -2829,10 +2829,11 @@ fn draw_track_header(
         S1Colors::BG_STRIP()
     };
     let card = r.shrink2(Vec2::new(4.0, 1.5));
-    p.rect_filled(card, crate::theme::rad(5), bg);
     let col = track_color(track.color);
+    // The header carries a wash of its track color
+    p.rect_filled(card, crate::theme::rad(5), mix_color(bg, col, if selected { 0.2 } else { 0.13 }));
     p.rect_filled(
-        Rect::from_min_size(card.min, Vec2::new(4.0, card.height())),
+        Rect::from_min_size(card.min, Vec2::new(6.0, card.height())),
         if crate::theme::retro() { CornerRadius::ZERO } else { CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 } },
         col,
     );

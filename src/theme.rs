@@ -172,11 +172,11 @@ const SLATE: Palette =
 /// The look of the whole app
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Skin {
-    #[default]
     Navy,
     Indigo,
     #[serde(alias = "Handheld")]
     Moss,
+    #[default]
     #[serde(alias = "Arcade")]
     Night,
     #[serde(alias = "Amber")]
@@ -218,7 +218,7 @@ impl Skin {
     }
 }
 
-static SKIN: AtomicU8 = AtomicU8::new(0);
+static SKIN: AtomicU8 = AtomicU8::new(3);
 
 pub fn current_skin() -> Skin {
     Skin::ALL[SKIN.load(Ordering::Relaxed) as usize % Skin::ALL.len()]
