@@ -245,6 +245,19 @@ struct LaneDrag {
     moved: bool,
 }
 
+#[cfg(test)]
+impl EditorState {
+    /// Selects notes by place (for the UI snapshots, which have no pointer to click with)
+    pub(crate) fn select_note_refs(&mut self, refs: &[NoteRef]) {
+        self.refs.set_all(refs.to_vec());
+    }
+
+    /// Scrolls so that `pitch` is in the middle of the rows (for the UI snapshots)
+    pub(crate) fn center_on_pitch(&mut self, pitch: u8) {
+        self.center_pitch = Some(pitch);
+    }
+}
+
 impl Default for EditorState {
     fn default() -> Self {
         Self {

@@ -1,0 +1,269 @@
+//! Headless UI snapshots: the real drawing code, the app's skin and fonts, rendered to PNG
+//! through egui_kittest's wgpu renderer. No window, no audio device, no running app.
+//!
+//! The tests are `#[ignore]` (they need a GPU adapter), so a plain `cargo test` skips them:
+//!
+//! ```text
+//! cargo test snapshots -- --ignored --test-threads=1
+//! ```
+//!
+//! PNGs go to `LIGHTNING_DAW_SNAPSHOT_DIR`, or `target/ui-snapshots` when it is not set.
+//! Add a new picture by building a state, calling `Shot::render` and `save`.
+
+use crate::audio::{AudioEngine, MeterLevels};
+use crate::model::session::{
+    Clip, ClipContent, InsertId, MidiNote, Session, Track, TrackId, TrackKind,
+};
+use crate::model::track_notes::NoteRef;
+use crate::theme::{set_look, Look, NoteColors, Skin, UiFont};
+use crate::ui::console::{draw_console, ConsoleState};
+use crate::ui::piano_roll::{draw_piano_roll, EditorState};
+use crate::ui::selection::Selection;
+use crate::ui::UiAction;
+use egui::{CentralPanel, Frame, Vec2};
+use egui_kittest::Harness;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+/// Where the PNGs are written
+fn out_dir() -> PathBuf {
+    let dir = std::env::var_os("LIGHTNING_DAW_SNAPSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ui-snapshots"));
+    std::fs::create_dir_all(&dir).expect("create the snapshot directory");
+    dir
+}
+
+fn save(image: &image::RgbaImage, name: &str) -> PathBuf {
+    let path = out_dir().join(name);
+    image.save(&path).expect("write the PNG");
+    println!("snapshot: {}", path.display());
+    path
+}
+
+/// The look the app starts with: the Night retro skin, its pixel font and the Japanese fallback
+fn app_look() -> Look {
+    Look { skin: Skin::Night, font: UiFont::Auto, custom: Skin::Night.base_colors().expect("retro skin") }
+}
+
+/// A harness with the app's skin and fonts applied, drawing `app` every frame
+fn harness<'a, S: 'a>(
+    size: Vec2,
+    state: S,
+    mut app: impl FnMut(&mut egui::Ui, &mut S) + 'a,
+) -> Harness<'a, S> {
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(1.0)
+        .with_max_steps(30)
+        .wgpu()
+        .build_state(
+            move |ctx, state| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| app(ui, state));
+            },
+            state,
+        );
+    set_look(&h.ctx, &app_look());
+    // Fonts take effect on the next frame, and layout settles over a few more
+    h.run_steps(6);
+    h
+}
+
+fn render<S>(h: &mut Harness<'_, S>) -> image::RgbaImage {
+    h.run_steps(4);
+    h.render().expect("render (is there a GPU adapter?)")
+}
+
+// ---- Piano roll ----
+
+struct RollState {
+    session: Session,
+    st: EditorState,
+    engine: AudioEngine,
+    actions: Vec<UiAction>,
+}
+
+/// The specs are written with C3 = 48; the app names MIDI 60 "C3" (Studio One style), so the
+/// notes are put an octave up to sit around C3..C5 on the keys as the app labels them.
+fn notes(spec: &[(u8, f64, f64, u8)]) -> Vec<MidiNote> {
+    spec.iter().map(|&(p, s, l, v)| MidiNote::new(p + 12, s, l, v)).collect()
+}
+
+fn midi_track(id: TrackId, name: &str, color: [u8; 3], notes: Vec<MidiNote>) -> Track {
+    let mut track = Track::new(id, name, TrackKind::Instrument);
+    track.color = color;
+    let mut part = Clip::new(id, "Part", ClipContent::Midi { notes });
+    part.length = 16.0;
+    track.clips.push(part);
+    track
+}
+
+/// A lead with a C major run, accidentals, triads, octave doubles and velocity steps,
+/// and a bass track on the onion skin behind it.
+fn roll_state() -> RollState {
+    // pitch, start, length, velocity
+    let lead = notes(&[
+        // C major scale up, eighth notes, getting louder
+        (48, 0.0, 0.5, 56),
+        (50, 0.5, 0.5, 64),
+        (52, 1.0, 0.5, 72),
+        (53, 1.5, 0.5, 80),
+        (55, 2.0, 0.5, 88),
+        (57, 2.5, 0.5, 96),
+        (59, 3.0, 0.5, 108),
+        (60, 3.5, 0.5, 120),
+        // Accidentals: F#, Bb, C#, G#
+        (66, 4.0, 0.5, 100),
+        (58, 4.5, 0.5, 100),
+        (61, 5.0, 0.5, 100),
+        (68, 5.5, 0.5, 100),
+        // Triads: C-E-G, F-A-C, G-B-D
+        (60, 6.0, 1.0, 96),
+        (64, 6.0, 1.0, 96),
+        (67, 6.0, 1.0, 96),
+        (53, 7.0, 1.0, 96),
+        (57, 7.0, 1.0, 96),
+        (60, 7.0, 1.0, 96),
+        (55, 8.0, 2.0, 96),
+        (59, 8.0, 2.0, 96),
+        (62, 8.0, 2.0, 96),
+        // The same names in three octaves: C3 C4 C5 and E3 E4 E5
+        (48, 10.0, 0.5, 90),
+        (60, 10.5, 0.5, 90),
+        (72, 11.0, 0.5, 90),
+        (52, 11.5, 0.5, 90),
+        (64, 12.0, 0.5, 90),
+        (76, 12.5, 0.5, 90),
+        // One pitch, velocities 20 to 127
+        (65, 13.0, 0.5, 20),
+        (65, 13.5, 0.5, 50),
+        (65, 14.0, 0.5, 80),
+        (65, 14.5, 0.5, 105),
+        (65, 15.0, 0.5, 127),
+    ]);
+    let bass = notes(&[
+        (48, 0.0, 2.0, 90),
+        (53, 2.0, 2.0, 90),
+        (55, 4.0, 2.0, 90),
+        (48, 6.0, 1.0, 90),
+        (53, 7.0, 1.0, 90),
+        (55, 8.0, 2.0, 90),
+        (45, 10.0, 2.0, 90),
+        (50, 12.0, 2.0, 90),
+        (43, 14.0, 2.0, 90),
+    ]);
+
+    let mut session = Session::new_song();
+    session.tracks.push(midi_track(1, "Lead", [236, 146, 64], lead));
+    session.tracks.push(midi_track(2, "Bass", [70, 190, 170], bass));
+    session.onion = vec![2];
+    let engine = AudioEngine::new(&session);
+
+    let mut st = EditorState::default();
+    st.track = Some(1);
+    st.row_h = 18.0;
+    st.px_per_beat = 76.0;
+    st.scroll_beats = 0.0;
+    st.center_on_pitch(71);
+    st.focused = true;
+    // Selected: the C-E-G triad's E and G, and the F# of the accidentals
+    st.select_note_refs(&[
+        NoteRef { part: 1, index: 8 },
+        NoteRef { part: 1, index: 13 },
+        NoteRef { part: 1, index: 14 },
+    ]);
+    RollState { session, st, engine, actions: Vec::new() }
+}
+
+fn roll_harness<'a>() -> Harness<'a, RollState> {
+    harness(Vec2::new(1400.0, 800.0), roll_state(), |ui, s: &mut RollState| {
+        draw_piano_roll(ui, &mut s.session, &mut s.st, &s.engine, 0.0, &mut s.actions);
+    })
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored"]
+fn piano_roll_snapshots() {
+    let mut h = roll_harness();
+    let pitch = render(&mut h);
+    save(&pitch, "piano_roll_pitch.png");
+
+    h.state_mut().st.note_colors = NoteColors::Track;
+    let track = render(&mut h);
+    save(&track, "piano_roll_track.png");
+}
+
+// ---- Mixer ----
+
+struct ConsoleDemo {
+    session: Session,
+    selection: Selection<TrackId>,
+    meters: HashMap<TrackId, MeterLevels>,
+    holds: HashMap<TrackId, (f32, f32)>,
+    open_editors: HashSet<InsertId>,
+    dragging: Option<crate::model::plugin::PluginDescriptor>,
+    renaming: Option<TrackId>,
+    narrow: bool,
+    channel_list: bool,
+    instruments: bool,
+    reveal: Option<TrackId>,
+    page: i32,
+    actions: Vec<UiAction>,
+}
+
+fn console_state() -> ConsoleDemo {
+    let mut session = Session::new_song();
+    for (id, name, kind, db, pan, color) in [
+        (1, "Lead", TrackKind::Instrument, 0.0, 0.0, [236, 146, 64]),
+        (2, "Bass", TrackKind::Instrument, -7.5, -0.3, [70, 190, 170]),
+        (3, "Pad", TrackKind::Instrument, -3.0, 0.4, [150, 120, 230]),
+        (4, "Vocal", TrackKind::Audio, -12.0, 0.0, [226, 100, 120]),
+    ] {
+        let mut t = Track::new(id, name, kind);
+        t.volume_db = db;
+        t.pan = pan;
+        t.color = color;
+        session.tracks.push(t);
+    }
+    session.master.volume_db = -1.5;
+    ConsoleDemo {
+        session,
+        selection: Selection::default(),
+        meters: HashMap::new(),
+        holds: HashMap::new(),
+        open_editors: HashSet::new(),
+        dragging: None,
+        renaming: None,
+        narrow: false,
+        channel_list: false,
+        instruments: false,
+        reveal: None,
+        page: 0,
+        actions: Vec::new(),
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored"]
+fn mixer_snapshot() {
+    let mut h = harness(Vec2::new(1000.0, 640.0), console_state(), |ui, s: &mut ConsoleDemo| {
+        let mut state = ConsoleState {
+            tracks: &s.selection,
+            meters: &s.meters,
+            peak_holds: &s.holds,
+            open_editor_ids: &s.open_editors,
+            available_plugins: &[],
+            dragging_plugin: &mut s.dragging,
+            renaming_track: &mut s.renaming,
+            narrow_mode: &mut s.narrow,
+            show_channel_list: &mut s.channel_list,
+            show_instruments: &mut s.instruments,
+            reveal: &mut s.reveal,
+            page: &mut s.page,
+            allow_drop: false,
+        };
+        draw_console(ui, &mut s.session, &mut state, &mut s.actions);
+    });
+    let image = render(&mut h);
+    save(&image, "mixer.png");
+}

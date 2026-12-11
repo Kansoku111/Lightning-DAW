@@ -18,6 +18,8 @@ pub mod qwerty;
 pub mod record_panel;
 pub mod selection;
 pub mod settings_modal;
+#[cfg(test)]
+mod snapshots;
 pub mod song_windows;
 pub mod top_bar;
 pub mod zoom;
