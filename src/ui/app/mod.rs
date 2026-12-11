@@ -471,7 +471,10 @@ impl LightningDawApp {
         snap.keep_settings(&self.session);
         self.automation.reset();
         self.engine.held_params.clear();
+        let grid_before = self.session.quantize.grid();
         self.session = snap;
+        self.editor
+            .follow_restored_grid(grid_before, self.session.quantize.grid());
         self.committed = self.session.clone();
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
 
@@ -1064,6 +1067,7 @@ impl LightningDawApp {
         self.close_melodyne();
         self.session = Session::new_song();
         self.session.audio_config = keep_audio_cfg;
+        self.editor.follow_grid(self.session.quantize.grid());
         self.engine.sync_session(&self.session);
         self.retire_all_plugins();
         self.test_note_off_at = None;
@@ -1118,6 +1122,7 @@ impl LightningDawApp {
                 self.close_melodyne();
                 self.session = loaded;
                 self.session.audio_config = keep_audio_cfg;
+                self.editor.follow_grid(self.session.quantize.grid());
                 self.engine.sync_session(&self.session);
                 self.retire_all_plugins();
                 self.test_note_off_at = None;
@@ -3005,5 +3010,23 @@ mod tests {
 
         open.get(&2).unwrap().store(true, Ordering::Relaxed);
         assert_eq!(find_open_rack_window(&rack, 3, &tabs, &open), None);
+    }
+
+    /// `restore_snapshot` / `new_song` / `load_session` use these two helpers.
+    #[test]
+    fn undo_moves_the_pen_only_when_the_grid_changed() {
+        let mut editor = crate::ui::piano_roll::EditorState::default();
+        // Undo of a note edit: the grid is the same, the hand-set length stays
+        editor.pen.length = 0.75;
+        editor.follow_restored_grid(0.25, 0.25);
+        assert_eq!(editor.pen.length, 0.75);
+        // Undo that brings another grid back
+        editor.follow_restored_grid(0.25, 1.0);
+        assert_eq!(editor.pen.length, 1.0);
+        // New song / loaded song: the pen takes the song's grid
+        let session = Session::new_song();
+        editor.pen.length = 0.75;
+        editor.follow_grid(session.quantize.grid());
+        assert_eq!(editor.pen.length, session.quantize.grid());
     }
 }

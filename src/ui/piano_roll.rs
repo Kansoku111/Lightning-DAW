@@ -325,6 +325,34 @@ impl Zoomable for EditorState {
 }
 
 impl EditorState {
+    /// Every way of changing the grid goes through here or the two helpers below:
+    /// the next note the pen puts down is as long as the new grid step.
+    pub fn follow_grid(&mut self, grid: f64) {
+        self.pen.length = grid;
+    }
+
+    /// The grid button for `grid`: the current program holds it and the pen
+    /// length goes back to it, also when it was already chosen.
+    pub fn set_grid(&mut self, quantize: &mut Quantize, grid: f64) {
+        quantize.set_grid(grid);
+        self.follow_grid(quantize.grid());
+    }
+
+    /// Switches to quantize program `index` (A-G); the pen takes its grid.
+    pub fn select_quantize_program(&mut self, quantize: &mut Quantize, index: usize) {
+        quantize.current = index;
+        self.follow_grid(quantize.grid());
+    }
+
+    /// The song's quantize came from somewhere else (new, loaded, undone):
+    /// the pen follows only if the grid really changed, so a hand-set length
+    /// survives an undo of note edits.
+    pub fn follow_restored_grid(&mut self, before: f64, after: f64) {
+        if (before - after).abs() > 1e-9 {
+            self.follow_grid(after);
+        }
+    }
+
     /// Sounds a note for a moment (one that was just entered or picked).
     pub fn preview(&mut self, engine: &AudioEngine, track: TrackId, pitch: u8) {
         if let Some((t, old, _)) = self.note_preview.take() {
@@ -1123,7 +1151,7 @@ pub fn draw_piano_roll(
         )
         .clicked()
         {
-            session.quantize.set_grid(g);
+            st.set_grid(&mut session.quantize, g);
         }
     }
     tb.add_space(6.0);
@@ -1148,7 +1176,7 @@ pub fn draw_piano_roll(
                     .selectable_label(i == current, command::label(&text, cmd))
                     .clicked()
                 {
-                    session.quantize.current = i;
+                    st.select_quantize_program(&mut session.quantize, i);
                     ui.close_menu();
                 }
             }
@@ -3273,6 +3301,104 @@ mod lane_tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    /// Where a grid button of the toolbar sits (they run right to left from the
+    /// panel's edge: 1/32, 1/16, 1/8, 1/4, 1/2, 1/1).
+    fn grid_button(index: usize) -> Pos2 {
+        let right = WIN_W - 8.0;
+        let x = right - 34.0 * (index as f32 + 0.5) - 2.0 * index as f32;
+        Pos2::new(x, TOOLBAR_H / 2.0)
+    }
+
+    const BUTTON_1_8: usize = 2;
+
+    #[test]
+    fn the_grid_button_sets_the_grid_and_the_pen_length_and_the_pen_places_that_long_a_note() {
+        let mut ed = Editor::new();
+        // 1/16 to start with: the pen is that long
+        assert_eq!(ed.session.quantize.grid(), 0.25);
+        assert_eq!(ed.st.pen.length, 0.25);
+        ed.click(grid_button(BUTTON_1_8));
+        assert_eq!(ed.session.quantize.grid(), 0.5);
+        assert_eq!(ed.st.pen.length, 0.5);
+        assert_eq!(pen::to_ticks(ed.st.pen.length), 240);
+        // The next note the pen puts down is 1/8 long (not a double click with the button)
+        for _ in 0..60 {
+            ed.step(Vec::new());
+        }
+        ed.st.tool = Tool::Pen;
+        ed.click(ed.cell(2.0, 64));
+        let placed = ed.notes().into_iter().find(|n| n.pitch == 64).expect("a note was placed");
+        assert!((placed.length - 0.5).abs() < 1e-9, "length {}", placed.length);
+    }
+
+    #[test]
+    fn the_grid_button_takes_back_a_hand_set_length_even_when_already_chosen() {
+        let mut ed = Editor::new();
+        ed.st.pen.length = 0.75;
+        // No grid touched: the hand-set length stays through frames
+        ed.step(Vec::new());
+        ed.step(Vec::new());
+        assert_eq!(ed.st.pen.length, 0.75);
+        ed.click(grid_button(BUTTON_1_8));
+        assert_eq!(ed.st.pen.length, 0.5);
+        // Set by hand again, then the same grid is clicked once more
+        ed.st.pen.length = 0.75;
+        ed.click(grid_button(BUTTON_1_8));
+        assert_eq!(ed.session.quantize.grid(), 0.5);
+        assert_eq!(ed.st.pen.length, 0.5);
+    }
+
+    #[test]
+    fn the_quantize_program_menu_moves_the_pen_length_with_the_program() {
+        let mut ed = Editor::new();
+        ed.session.quantize.programs = [0.25, 0.5, 1.0, 2.0, 4.0, 0.125, 0.75];
+        ed.st.pen.length = 0.3;
+        // Open the menu (the letter button sits left of the snap magnet), then pick C
+        let letter = Pos2::new(WIN_W - 8.0 - 6.0 * 36.0 - 6.0 - 22.0 - 2.0 - 10.0 - 2.0, TOOLBAR_H / 2.0);
+        ed.click(letter);
+        ed.step(Vec::new());
+        ed.step(Vec::new());
+        // Rows A..G are listed under the button; try each row position until C is chosen
+        let mut at = Pos2::new(letter.x, letter.y + 14.0);
+        let mut tried = Vec::new();
+        for _ in 0..40 {
+            ed.click(at);
+            if ed.session.quantize.current != 0 {
+                break;
+            }
+            tried.push(at.y);
+            at.y += 2.0;
+            // A closed menu is opened again
+            ed.click(letter);
+            ed.step(Vec::new());
+        }
+        let current = ed.session.quantize.current;
+        assert_ne!(current, 0, "a program was chosen from the menu");
+        assert_eq!(ed.st.pen.length, ed.session.quantize.programs[current]);
+    }
+
+    #[test]
+    fn grid_helpers_cover_every_entry_and_keep_hand_set_lengths_otherwise() {
+        let mut st = EditorState::default();
+        let mut q = Quantize::default();
+        // Shortcut 1-6 path
+        st.pen.length = 0.75;
+        st.set_grid(&mut q, 1.0);
+        assert_eq!((q.grid(), st.pen.length), (1.0, 1.0));
+        // Program path: every program A-G brings its own grid
+        for i in 0..crate::model::quantize::PROGRAMS {
+            st.pen.length = 0.75;
+            st.select_quantize_program(&mut q, i);
+            assert_eq!(st.pen.length, q.grid());
+        }
+        // Restored song: only a real change of the grid moves the pen
+        st.pen.length = 0.75;
+        st.follow_restored_grid(0.25, 0.25 + 1e-12);
+        assert_eq!(st.pen.length, 0.75);
+        st.follow_restored_grid(0.25, 0.5);
+        assert_eq!(st.pen.length, 0.5);
     }
 
     #[test]

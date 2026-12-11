@@ -47,6 +47,21 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     options
 }
 
+/// Main window settings. A normal launch opens maximized (title bar and taskbar stay visible);
+/// the inner/min sizes are the size the window returns to when un-maximized.
+/// Scripted UI checks stay off the user's screen, never take the focus and are not maximized.
+fn main_viewport(scripted: bool) -> egui::ViewportBuilder {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Lightning DAW")
+        .with_inner_size([1360.0, 820.0])
+        .with_min_inner_size([1024.0, 620.0]);
+    if scripted {
+        viewport.with_active(false).with_position([-5000.0, 100.0])
+    } else {
+        viewport.with_maximized(true)
+    }
+}
+
 fn main() -> eframe::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(vst3_host::scanner::SCAN_CHILD_FLAG) {
         vst3_host::scanner::run_scan_child();
@@ -55,16 +70,9 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let _com_guard = ComGuard::init_sta();
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Lightning DAW")
-        .with_inner_size([1360.0, 820.0])
-        .with_min_inner_size([1024.0, 620.0]);
+    let mut viewport = main_viewport(crate::ui::keys::scripted());
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
-    }
-    // Scripted UI checks stay off the user's screen and never take the focus
-    if crate::ui::keys::scripted() {
-        viewport = viewport.with_active(false).with_position([-5000.0, 100.0]);
     }
     let native_options = eframe::NativeOptions {
         viewport,
@@ -85,4 +93,25 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(LightningDawApp::new(cc)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::main_viewport;
+
+    #[test]
+    fn normal_launch_opens_maximized() {
+        let vp = main_viewport(false);
+        assert_eq!(vp.maximized, Some(true));
+        assert!(vp.inner_size.is_some());
+        assert!(vp.min_inner_size.is_some());
+    }
+
+    #[test]
+    fn scripted_launch_is_off_screen_and_not_maximized() {
+        let vp = main_viewport(true);
+        assert_ne!(vp.maximized, Some(true));
+        assert_eq!(vp.active, Some(false));
+        assert!(vp.position.is_some());
+    }
 }

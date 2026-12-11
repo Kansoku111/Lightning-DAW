@@ -13,6 +13,11 @@ use crate::ui::selection::step_target;
 use crate::ui::finder::FinderKind;
 use crate::ui::{format_bbt, BrowserTab, EditArea, EditCmd, LowerView, UiAction};
 
+/// The grid in beats for keys 1-6: 1/1, 1/2, 1/4, 1/8, 1/16, 1/32.
+fn grid_for_key(n: u8) -> f64 {
+    4.0 / f64::from(1u32 << (n.clamp(1, 6) - 1))
+}
+
 impl LightningDawApp {
     /// Runs the commands of the keys pressed since the last frame.
     /// Returns true when there was one.
@@ -432,8 +437,8 @@ impl LightningDawApp {
             }
             Cmd::Grid(n) => {
                 if in_editor {
-                    let grid = 4.0 / f64::from(1u32 << (n.clamp(1, 6) - 1));
-                    self.session.quantize.set_grid(grid);
+                    let grid = grid_for_key(n);
+                    self.editor.set_grid(&mut self.session.quantize, grid);
                 }
             }
             Cmd::EventList => {
@@ -447,7 +452,10 @@ impl LightningDawApp {
                 }
             }
             Cmd::QuantizeProgram(n) => {
-                self.session.quantize.current = usize::from(n.clamp(1, 7) - 1);
+                self.editor.select_quantize_program(
+                    &mut self.session.quantize,
+                    usize::from(n.clamp(1, 7) - 1),
+                );
                 self.status_message = format!(
                     "クオンタイズ {}: {}",
                     Quantize::letter(self.session.quantize.current),
@@ -933,6 +941,46 @@ impl LightningDawApp {
             self.show_settings = false;
         } else {
             self.arrange.ranges.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::piano_roll::EditorState;
+
+    #[test]
+    fn keys_one_to_six_pick_one_whole_down_to_one_thirty_second() {
+        let grids: Vec<f64> = (1..=6).map(grid_for_key).collect();
+        assert_eq!(grids, vec![4.0, 2.0, 1.0, 0.5, 0.25, 0.125]);
+        assert_eq!(grid_for_key(0), 4.0);
+        assert_eq!(grid_for_key(9), 0.125);
+    }
+
+    /// What `Cmd::Grid(n)` does: the same helper the toolbar uses.
+    #[test]
+    fn grid_keys_bring_the_pen_length_along() {
+        let mut editor = EditorState::default();
+        let mut quantize = Quantize::default();
+        for n in 1..=6 {
+            editor.pen.length = 0.75;
+            editor.set_grid(&mut quantize, grid_for_key(n));
+            assert_eq!(quantize.grid(), grid_for_key(n));
+            assert_eq!(editor.pen.length, grid_for_key(n));
+        }
+    }
+
+    /// What `Cmd::QuantizeProgram(n)` does.
+    #[test]
+    fn quantize_program_keys_bring_the_pen_length_along() {
+        let mut editor = EditorState::default();
+        let mut quantize = Quantize::default();
+        for n in 1..=7u8 {
+            editor.pen.length = 0.75;
+            editor.select_quantize_program(&mut quantize, usize::from(n - 1));
+            assert_eq!(quantize.current, usize::from(n - 1));
+            assert_eq!(editor.pen.length, quantize.grid());
         }
     }
 }
