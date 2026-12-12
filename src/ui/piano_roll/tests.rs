@@ -1,5 +1,7 @@
 use super::lanes::*;
 use super::*;
+use crate::model::controls::Lane;
+use crate::model::pen;
 
 /// A panel 300 px high: its note area starts at the bottom minus this
 const AVAIL: f32 = 300.0;
