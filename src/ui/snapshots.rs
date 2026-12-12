@@ -230,6 +230,22 @@ fn piano_roll_snapshots() {
     st.center_on_pitch(72);
     let image = render(&mut h);
     save(&image, "piano_roll_names_default_velocity.png");
+
+    // The toolbar's volume and pen velocity, away from their defaults, in narrower panels
+    let s = h.state_mut();
+    s.session.tracks.iter_mut().find(|t| t.id == 1).expect("the lead").volume_db = -7.5;
+    s.st.pen.velocity = 64;
+    for width in [1400.0, 1000.0, 900.0, 760.0] {
+        h.set_size(Vec2::new(width, 420.0));
+        let image = render(&mut h);
+        save(&image, &format!("piano_roll_toolbar_{width}.png"));
+    }
+    // On a track that is not an instrument the volume is greyed out
+    h.state_mut().session.tracks.iter_mut().find(|t| t.id == 1).expect("the lead").kind =
+        TrackKind::Audio;
+    h.set_size(Vec2::new(1000.0, 420.0));
+    let image = render(&mut h);
+    save(&image, "piano_roll_toolbar_disabled.png");
 }
 
 // ---- Arrangement ----

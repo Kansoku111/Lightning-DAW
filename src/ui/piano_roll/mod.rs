@@ -43,7 +43,7 @@ use event_list::{event_list, EventList};
 use lanes::{fit_lanes, LaneDrag};
 use paint::{NoteTint, Overlays};
 pub(crate) use palette::{roll_palette, RollPalette};
-use toolbar::toolbar;
+use toolbar::{idle_toolbar, toolbar, Head};
 use track_list::track_list;
 use view::{NoteArea, Panes, Pointer, RollView};
 
@@ -705,6 +705,7 @@ pub fn draw_piano_roll(
 
     let Some(track) = st.track.and_then(|id| session.tracks.iter().find(|t| t.id == id)) else {
         st.close();
+        idle_toolbar(ui, toolbar_rect);
         return;
     };
     let track_id = track.id;
@@ -719,7 +720,17 @@ pub fn draw_piano_roll(
     st.selected.retain(|&i| i < count);
     st.erasing.retain(|&i| i < count);
 
-    toolbar(ui, st, &mut session.quantize, toolbar_rect, playhead, color, title);
+    // The volume is the mixer channel's own value: the app's groups, automation, undo and the
+    // engine take it up as they do the console's fader
+    let volume_db = session
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == track_id && t.kind == TrackKind::Instrument)
+        .map(|t| &mut t.volume_db);
+    let head = Head { color, title, volume_db };
+    if toolbar(ui, st, &mut session.quantize, toolbar_rect, playhead, head) {
+        actions.push(UiAction::SelectTrack(track_id));
+    }
 
     // ---------- Layout ----------
     let avail = Panes::under_ruler(full, toolbar_rect);

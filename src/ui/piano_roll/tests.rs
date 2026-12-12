@@ -146,18 +146,20 @@ const WIN_W: f32 = 800.0;
 const WIN_H: f32 = 600.0;
 
 /// One frame of the editor with `events`; returns the UI actions it asked for.
+#[allow(clippy::too_many_arguments)]
 fn frame(
     ctx: &egui::Context,
     session: &mut Session,
     st: &mut EditorState,
     engine: &AudioEngine,
     time: &mut f64,
+    width: f32,
     events: Vec<Event>,
     modifiers: Modifiers,
 ) -> Vec<UiAction> {
     *time += 1.0 / 60.0;
     let input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, WIN_H))),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, WIN_H))),
         time: Some(*time),
         events,
         modifiers,
@@ -180,6 +182,8 @@ struct Editor {
     engine: AudioEngine,
     time: f64,
     actions: Vec<UiAction>,
+    /// Width of the window
+    width: f32,
     /// Keys held during the coming frames
     mods: Modifiers,
 }
@@ -205,6 +209,7 @@ impl Editor {
             engine,
             time: 0.0,
             actions: Vec::new(),
+            width: WIN_W,
             mods: Modifiers::NONE,
         };
         // The first frames only learn where the widgets are
@@ -215,7 +220,16 @@ impl Editor {
     }
 
     fn step(&mut self, events: Vec<Event>) {
-        let actions = frame(&self.ctx, &mut self.session, &mut self.st, &self.engine, &mut self.time, events, self.mods);
+        let actions = frame(
+            &self.ctx,
+            &mut self.session,
+            &mut self.st,
+            &self.engine,
+            &mut self.time,
+            self.width,
+            events,
+            self.mods,
+        );
         self.actions.extend(actions);
     }
 
@@ -789,4 +803,133 @@ fn note_names_are_dark_on_light_notes_and_light_on_dark_ones() {
     assert!(!is_dark(Color32::BLACK));
     // A soft note in the track's color, or one left outside its part
     assert!(!is_dark(Color32::from_rgb(100, 72, 52)));
+}
+
+// ---- The toolbar's volume and pen velocity ----
+
+/// The editor in a panel wide enough for the toolbar's mini faders.
+fn wide_editor() -> Editor {
+    let mut ed = Editor::new();
+    ed.width = 1200.0;
+    for _ in 0..3 {
+        ed.step(Vec::new());
+    }
+    ed
+}
+
+/// The middle of a mini fader of the toolbar.
+fn fader(ed: &Editor, id: &str) -> Pos2 {
+    ed.ctx.read_response(Id::new(id)).expect("the fader is shown").rect.center()
+}
+
+fn wheel(ed: &mut Editor, at: Pos2, way: f32) {
+    let notch = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, way),
+        modifiers: Modifiers::NONE,
+    };
+    ed.step(vec![pointer_at(at)]);
+    ed.step(vec![notch]);
+}
+
+#[test]
+fn the_velocity_fader_sets_what_the_pen_puts_down_within_what_a_note_can_have() {
+    let mut ed = wide_editor();
+    let at = fader(&ed, "pr_velocity");
+    let song = serde_json::to_string(&ed.session).unwrap();
+    ed.drag_in(at, at - Vec2::new(15.0, 0.0), 5);
+    let softer = ed.st.pen.velocity;
+    assert!((50..100).contains(&softer), "{softer}");
+    // A setting of the pen, not an edit of the song
+    assert_eq!(serde_json::to_string(&ed.session).unwrap(), song);
+    ed.st.tool = Tool::Pen;
+    let cell = ed.cell(2.0, 64);
+    ed.click(cell);
+    assert_eq!(ed.notes().last().map(|n| (n.pitch, n.velocity)), Some((64, softer)));
+    // The ends of the scale: 0 would be a note off, so 1 is the lowest
+    ed.drag_in(at, at - Vec2::new(300.0, 0.0), 5);
+    assert_eq!(ed.st.pen.velocity, 1);
+    ed.drag_in(at, at + Vec2::new(300.0, 0.0), 5);
+    assert_eq!(ed.st.pen.velocity, 127);
+}
+
+#[test]
+fn the_velocity_fader_takes_fine_drags_the_wheel_and_a_double_click() {
+    let mut ed = wide_editor();
+    let at = fader(&ed, "pr_velocity");
+    // Shift: moves of one point add up, though each is less than one step of velocity
+    ed.mods = Modifiers::SHIFT;
+    ed.drag_in(at, at - Vec2::new(24.0, 0.0), 24);
+    ed.mods = Modifiers::NONE;
+    let fine = ed.st.pen.velocity;
+    assert!((85..=92).contains(&fine), "{fine}");
+    wheel(&mut ed, at, 1.0);
+    assert_eq!(ed.st.pen.velocity, fine + 1);
+    wheel(&mut ed, at, -1.0);
+    assert_eq!(ed.st.pen.velocity, fine);
+    // (the notch is smoothed over later frames; only the raw one counts)
+    ed.double_click(at);
+    assert_eq!(ed.st.pen.velocity, 100);
+}
+
+#[test]
+fn the_volume_fader_works_the_tracks_mixer_channel() {
+    use crate::model::automation::{fader_db_to_norm, fader_norm_to_db};
+    let mut ed = wide_editor();
+    add_second_track(&mut ed);
+    let at = fader(&ed, "pr_volume");
+    let db = |ed: &Editor| ed.session.tracks[0].volume_db;
+    assert_eq!(db(&ed), 0.0);
+    ed.drag_in(at, at - Vec2::new(20.0, 0.0), 4);
+    let down = db(&ed);
+    assert!(down < -3.0, "{down}");
+    // Only the edited track, which is then selected as by the console's fader
+    assert_eq!(ed.session.tracks[1].volume_db, 0.0);
+    assert!(ed.actions.iter().any(|a| matches!(a, UiAction::SelectTrack(1))));
+    assert_eq!(ed.notes(), vec![MidiNote::new(60, 0.0, 1.0, 100)]);
+    // The wheel: half a dB
+    wheel(&mut ed, at, 1.0);
+    assert!((db(&ed) - (down + 0.5)).abs() < 1e-4);
+    // Back to 0 dB: double click, Ctrl + click
+    ed.double_click(at);
+    assert_eq!(db(&ed), 0.0);
+    ed.session.tracks[0].volume_db = -12.0;
+    for _ in 0..30 {
+        ed.step(Vec::new());
+    }
+    ed.mods = Modifiers::COMMAND;
+    ed.click(at);
+    ed.mods = Modifiers::NONE;
+    assert_eq!(db(&ed), 0.0);
+    // The mixer's taper, a quarter as far with Shift
+    let moved = |ed: &mut Editor, shift: bool| {
+        ed.session.tracks[0].volume_db = 0.0;
+        ed.mods = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+        for _ in 0..30 {
+            ed.step(Vec::new());
+        }
+        ed.drag_in(at, at - Vec2::new(20.0, 0.0), 4);
+        ed.mods = Modifiers::NONE;
+        fader_db_to_norm(0.0) - fader_db_to_norm(ed.session.tracks[0].volume_db)
+    };
+    let (coarse, fine) = (moved(&mut ed, false), moved(&mut ed, true));
+    assert!((fine * 4.0 - coarse).abs() < 0.01, "{coarse} {fine}");
+    // Not past the ends of the console's range
+    ed.drag_in(at, at + Vec2::new(300.0, 0.0), 4);
+    assert_eq!(db(&ed), fader_norm_to_db(1.0));
+    ed.drag_in(at, at - Vec2::new(300.0, 0.0), 4);
+    assert_eq!(db(&ed), -60.0);
+}
+
+#[test]
+fn the_volume_fader_is_dead_without_an_instrument_track() {
+    let mut ed = wide_editor();
+    ed.session.tracks[0].kind = TrackKind::Audio;
+    ed.step(Vec::new());
+    let at = fader(&ed, "pr_volume");
+    ed.drag_in(at, at - Vec2::new(20.0, 0.0), 4);
+    wheel(&mut ed, at, -1.0);
+    ed.double_click(at);
+    assert_eq!(ed.session.tracks[0].volume_db, 0.0);
+    assert!(!ed.actions.iter().any(|a| matches!(a, UiAction::SelectTrack(_))));
 }

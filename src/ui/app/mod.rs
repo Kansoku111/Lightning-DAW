@@ -336,6 +336,7 @@ impl LightningDawApp {
             look,
         };
         app.editor.note_colors = app.prefs.note_colors;
+        app.editor.pen.velocity = app.prefs.pen_velocity;
 
         // A session file given on the command line (e.g. opened from Explorer)
         if let Some(path) = std::env::args_os()
@@ -2914,6 +2915,13 @@ impl eframe::App for LightningDawApp {
         }
         if had_actions || activity.edited {
             self.history_dirty = true;
+        }
+        // The pen's velocity is kept like a setting, once a drag on it is over
+        if !activity.down && self.prefs.pen_velocity != self.editor.pen.velocity {
+            self.prefs.pen_velocity = self.editor.pen.velocity;
+            if !self.ui_only {
+                self.prefs.save();
+            }
         }
         // One undo step per finished gesture (not while dragging or typing)
         if self.history_dirty && !activity.down && !activity.typing && !self.automation.writing() {

@@ -1,10 +1,11 @@
 //! Settings of the app itself (not of a song).
 
+use crate::model::pen::PenDefaults;
 use crate::model::session::AudioConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Prefs {
     /// Class IDs of the plugins starred in the browser
@@ -22,6 +23,30 @@ pub struct Prefs {
     /// What the piano roll paints its notes with: the pitch name or the track
     #[serde(deserialize_with = "lenient")]
     pub note_colors: crate::theme::NoteColors,
+    /// Velocity of the notes the piano roll's pen puts down (1..=127)
+    #[serde(deserialize_with = "velocity")]
+    pub pen_velocity: u8,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            favorite_plugins: Vec::new(),
+            audio: None,
+            skin: Default::default(),
+            font: Default::default(),
+            custom_colors: Default::default(),
+            note_colors: Default::default(),
+            pen_velocity: PenDefaults::default().velocity,
+        }
+    }
+}
+
+/// A saved velocity, kept to what a note can have; anything else reads as the pen's own.
+fn velocity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let saved = value.as_u64().map(|v| v.clamp(1, 127) as u8);
+    Ok(saved.unwrap_or(PenDefaults::default().velocity))
 }
 
 fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -68,5 +93,24 @@ impl Prefs {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pen_velocity_is_kept() {
+        assert_eq!(Prefs::default().pen_velocity, 100);
+        let prefs = Prefs { pen_velocity: 37, ..Prefs::default() };
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(back, prefs);
+        let read = |json: &str| serde_json::from_str::<Prefs>(json).unwrap().pen_velocity;
+        // A file from before, or a value no note can have
+        assert_eq!(read("{}"), 100);
+        assert_eq!(read(r#"{"pen_velocity":"loud"}"#), 100);
+        assert_eq!(read(r#"{"pen_velocity":0}"#), 1);
+        assert_eq!(read(r#"{"pen_velocity":999}"#), 127);
     }
 }

@@ -847,6 +847,15 @@ pub fn s1_icon_button(
     response
 }
 
+/// An icon on its own, as the sign of the control beside it.
+pub fn s1_glyph(ui: &mut Ui, icon: S1Icon, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_icon(ui.painter(), icon, rect.center(), color);
+    }
+    response
+}
+
 fn paint_icon(p: &Painter, icon: S1Icon, c: Pos2, col: Color32) {
     let stroke = Stroke::new(1.4_f32, col);
     match icon {
@@ -1412,6 +1421,78 @@ pub fn s1_db_drag(ui: &mut Ui, db: &mut f32, min: f32, max: f32, font_size: f32)
         )
     })
     .inner
+}
+
+/// What a mini fader was asked to do in a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MiniFaderMove {
+    /// Double click or Ctrl+click: back to the default
+    Reset,
+    /// Dragged by this share of the travel (a quarter as far with Shift)
+    Drag(f32),
+    /// The wheel up (1.0) or down (-1.0)
+    Wheel(f32),
+}
+
+const MINI_CAP_W: f32 = 5.0;
+
+/// A small horizontal fader for a toolbar, worked like the channel fader. `apply` takes what
+/// was asked this frame and returns where the level stands now (0..1) and the color of its
+/// fill; `mark` is a tick on the groove.
+pub fn s1_mini_fader(
+    ui: &mut Ui,
+    id: &str,
+    width: f32,
+    mark: Option<f32>,
+    apply: impl FnOnce(Option<MiniFaderMove>) -> (f32, Color32),
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+    let mut response = ui.interact(rect, egui::Id::new(id), Sense::click_and_drag());
+    let travel = (width - MINI_CAP_W).max(1.0);
+
+    let ctrl = ui.input(|i| i.modifiers.command);
+    let asked = if response.double_clicked() || (response.clicked() && ctrl) {
+        Some(MiniFaderMove::Reset)
+    } else if response.dragged() {
+        let fine = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+        Some(MiniFaderMove::Drag(response.drag_delta().x / travel * fine))
+    } else if response.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        (scroll.abs() > 0.1).then(|| MiniFaderMove::Wheel(scroll.signum()))
+    } else {
+        None
+    };
+    if asked.is_some() {
+        response.mark_changed();
+    }
+    let (norm, fill) = apply(asked);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let x_of = |n: f32| rect.left() + MINI_CAP_W * 0.5 + n.clamp(0.0, 1.0) * travel;
+        let x = x_of(norm);
+        let groove = Rect::from_center_size(rect.center(), Vec2::new(width, 6.0));
+        painter.rect_filled(groove, rad(2), S1Colors::BG_LCD());
+        painter.rect_filled(
+            Rect::from_min_max(groove.min, Pos2::new(x, groove.bottom())).shrink(1.0),
+            rad(1),
+            fill,
+        );
+        painter.rect_stroke(groove, rad(2), Stroke::new(1.0_f32, S1Colors::FRAME()), StrokeKind::Outside);
+        if let Some(mark) = mark {
+            let at = x_of(mark);
+            painter.line_segment(
+                [Pos2::new(at, rect.top()), Pos2::new(at, groove.top() - 1.0)],
+                Stroke::new(1.0_f32, S1Colors::TEXT_SECONDARY()),
+            );
+        }
+        let cap = Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(MINI_CAP_W, 12.0));
+        let lit = response.dragged() || response.hovered();
+        let cap_color = if lit { Color32::WHITE } else { S1Colors::TEXT_PRIMARY() };
+        painter.rect_filled(cap, rad(1), cap_color);
+        painter.rect_stroke(cap, rad(1), Stroke::new(1.0_f32, Color32::BLACK), StrokeKind::Outside);
+    }
+    response
 }
 
 /// Fader column without a scale (narrow strips): groove, cap overhanging by 3 px a side.
