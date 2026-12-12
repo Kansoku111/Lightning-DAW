@@ -3,7 +3,6 @@
 
 use crate::model::automation::ParamTarget;
 use crate::model::session::{ClipId, Session, Track, TrackId, TrackKind};
-use crate::model::takes::pieces;
 
 /// Range of the event volume
 pub const GAIN_RANGE_DB: (f32, f32) = (-40.0, 24.0);
@@ -67,11 +66,23 @@ impl Session {
         (end - start > 1e-6).then_some((start, end))
     }
 
-    /// Nothing of the events after `end` is heard (a render's tail rings out).
+    /// Cut MIDI at the render end. Keep crossing audio events intact: the
+    /// renderer stops their input at the boundary without reshaping fades.
     pub fn cut_at(&mut self, end: f64) {
         let bpm = self.bpm;
         for t in &mut self.tracks {
-            t.clips = pieces(&t.clips, bpm, f64::MIN, end);
+            t.clips.retain_mut(|clip| {
+                if clip.start >= end - 1e-6 {
+                    return false;
+                }
+                if clip.is_midi() {
+                    if let Some((left, _)) = clip.split(end, bpm, clip.id) {
+                        *clip = left;
+                    }
+                }
+                true
+            });
+            t.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
         }
     }
 
@@ -182,8 +193,15 @@ mod tests {
         assert_eq!(s.export_range(false), Some((2.0, 10.0)));
         (s.loop_start, s.loop_end) = (4.0, 4.0);
         assert_eq!(s.export_range(true), None);
+        let mut t = s.create_track("m", TrackKind::Instrument);
+        let midi = s.alloc_clip_id();
+        let mut part = Clip::new(midi, "p", ClipContent::Midi { notes: vec![] });
+        (part.start, part.length) = (4.0, 8.0);
+        t.clips.push(part);
+        s.tracks.push(t);
         s.cut_at(6.0);
-        assert_eq!(s.find_clip(id).unwrap().1.length, 2.0);
+        assert_eq!(s.find_clip(midi).unwrap().1.length, 2.0);
+        assert_eq!(s.find_clip(id).unwrap().1.length, 8.0);
     }
 
     #[test]

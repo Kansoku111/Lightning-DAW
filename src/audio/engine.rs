@@ -158,6 +158,8 @@ struct MixerSnapshot {
     metronome_gain: f32,
     any_solo: bool,
     loop_range: Option<(f64, f64)>,
+    /// Offline only: stop feeding audio events here, before the effects tail.
+    audio_frames: Option<usize>,
     tracks: Vec<TrackRuntime>,
     /// Indices into `tracks` of the FX channels, sources before targets
     bus_order: Vec<usize>,
@@ -273,6 +275,7 @@ impl MixerSnapshot {
 
         Self {
             limit: true,
+            audio_frames: None,
             bpm: s.bpm.clamp(30.0, 300.0),
             metronome_enabled: s.metronome_enabled,
             metronome_gain: db_to_linear(s.metronome_volume_db),
@@ -296,6 +299,14 @@ pub(crate) struct Segment {
     pub beat: f64,
     /// The playhead jumped back to the loop start right before this segment
     pub wrapped: bool,
+    /// Exclusive MIDI boundary when the loop ends partway through the last sample.
+    pub loop_end: Option<f64>,
+}
+
+impl Segment {
+    fn midi_end(&self, samples_per_beat: f64) -> f64 {
+        self.loop_end.unwrap_or(self.beat + self.len as f64 / samples_per_beat)
+    }
 }
 
 pub(crate) const MAX_SEGMENTS: usize = 8;
@@ -340,6 +351,7 @@ pub(crate) fn plan_segments_from(
                         len: to_end,
                         beat,
                         wrapped,
+                        loop_end: Some(le),
                     };
                     n += 1;
                     off += to_end;
@@ -355,6 +367,7 @@ pub(crate) fn plan_segments_from(
             len: remain,
             beat,
             wrapped,
+            loop_end: None,
         };
         n += 1;
         beat += remain as f64 / samples_per_beat;
@@ -504,7 +517,7 @@ pub(crate) fn note_events_for_segment(
         }
     }
     let b0 = seg.beat;
-    let b1 = b0 + seg.len as f64 / samples_per_beat;
+    let b1 = seg.midi_end(samples_per_beat);
     let to_offset = |beat: f64| -> u32 {
         let rel = (((beat - b0) * samples_per_beat).max(0.0) as usize).min(seg.len - 1);
         (seg.off + rel) as u32
@@ -565,7 +578,7 @@ pub(crate) fn control_events_for_segment(
         }
     }
     let b0 = seg.beat;
-    let b1 = b0 + seg.len as f64 / samples_per_beat;
+    let b1 = seg.midi_end(samples_per_beat);
     let first = ctls.partition_point(|c| c.beat < b0 - 1e-9);
     for c in ctls[first..].iter().take_while(|c| c.beat < b1) {
         let rel = (((c.beat - b0) * samples_per_beat).max(0.0) as usize).min(seg.len - 1);
@@ -626,6 +639,9 @@ fn render_ara_clip(
         return;
     }
     for seg in segs {
+        if seg.len == 0 {
+            continue;
+        }
         let range = seg.off..seg.off + seg.len;
         let at = (seg.beat * samples_per_beat).round() as i64;
         let (l, r) = (&mut out_l[range.clone()], &mut out_r[range]);
@@ -1031,6 +1047,16 @@ fn make_renderer(
             (0, block_pos)
         };
         let segs = &segs[..seg_count];
+        // Offline playback never loops. Shorten only its source segment, not
+        // MIDI or plugin processing. Keep a zero-length segment during the tail
+        // so ARA does not switch to stopped-transport auditioning.
+        let source;
+        let audio_segs = if let (Some(end), [seg]) = (snap.audio_frames, segs) {
+            source = Segment { len: seg.len.min(end.saturating_sub(sample_pos as usize)), ..*seg };
+            std::slice::from_ref(&source)
+        } else {
+            segs
+        };
         let rounds = segs.iter().filter(|s| s.wrapped).count() as u32;
         if recording {
             for k in 1..=rounds {
@@ -1139,7 +1165,7 @@ fn make_renderer(
             }
 
             if tr.kind == TrackKind::Audio {
-                for seg in segs {
+                for seg in audio_segs {
                     render_audio_clips(
                         &tr.audio_clips,
                         seg,
@@ -1162,7 +1188,7 @@ fn make_renderer(
                         render_ara_clip(
                             clip,
                             &mut instance,
-                            segs,
+                            audio_segs,
                             block_pos,
                             samples_per_beat,
                             snap.bpm as f64,
@@ -1171,7 +1197,7 @@ fn make_renderer(
                         );
                     }
                 } else {
-                    for seg in segs {
+                    for seg in audio_segs {
                         render_audio_clips(
                             std::slice::from_ref(clip),
                             seg,
@@ -1913,7 +1939,9 @@ impl AudioEngine {
         let latency = song.common_latency_samples(|id| {
             registry.get(&id).map_or(0, |i| i.lock().latency_samples())
         }) as usize;
-        let total = ((end - start) * spb).round().max(0.0) as usize
+        let audio_frames = ((end - start) * spb).round().max(0.0) as usize;
+        snap.audio_frames = Some(audio_frames);
+        let total = audio_frames
             + (tail_sec * sample_rate as f64).round() as usize
             + latency;
 
@@ -2405,12 +2433,52 @@ mod tests {
     }
 
     #[test]
+    fn partial_render_keeps_event_fade_and_silences_source_in_tail() {
+        let mut engine = AudioEngine::new(&Session::new_song());
+        let (mut s, _, clip) = tone_song(&mut engine);
+        s.find_clip_mut(clip).unwrap().fade_out = 1.0;
+        let full = engine.render_offline(&s, 1.0, 3.0, 0.0);
+        let part = engine.render_offline(&s, 1.0, 2.75, 0.5);
+        // Beat 2.5 is halfway through the original fade. The tail starts at beat 2.75.
+        assert_eq!(part.frames(), 42000 + 24000);
+        assert!(part.left[42000..].iter().all(|x| x.abs() < 1e-6));
+        assert!((full.left[36000] - 0.25).abs() < 1e-6);
+        assert_eq!(part.left[36000], full.left[36000]);
+
+        s.find_clip_mut(clip).unwrap().fade_in = 1.0;
+        let intro = engine.render_offline(&s, 1.0, 1.75, 0.0);
+        assert!((intro.left[12000] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fractional_loop_end_excludes_notes_and_controls_on_boundary() {
+        let spb = 48000.0 * 60.0 / 123.0;
+        let mut segs = [Segment::default(); MAX_SEGMENTS];
+        let (n, _) = plan_segments(3.98, 512, spb, Some((0.0, 4.0)), &mut segs);
+        assert_eq!(n, 2);
+        // Both notes map to the last sample, but only the first is inside the loop.
+        let notes = [note(3.99999, 4.5, 60), note(4.0, 4.5, 62)];
+        let ctls = [Control { lane: Lane::Cc(1), beat: 4.0, value: 127 }];
+        let mut out = Vec::new();
+        control_events_for_segment(&ctls, &segs[0], spb, false, &mut out);
+        let mut held = Vec::new();
+        note_events_for_segment(&notes, &segs[0], spb, &mut held, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].1, MidiEvent::NoteOn { note: 60, .. }));
+        out.clear();
+        note_events_for_segment(&notes, &segs[1], spb, &mut held, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, segs[1].off as u32);
+        assert!(matches!(out[0].1, MidiEvent::NoteOff { note: 60, .. }));
+    }
+
+    #[test]
     fn block_splits_at_loop_end() {
         let mut segs = [Segment::default(); MAX_SEGMENTS];
         // 100 samples per beat, loop 0..4, playhead 3.5 beats -> 50 frames to the loop end
         let (n, next) = plan_segments(3.5, 128, 100.0, Some((0.0, 4.0)), &mut segs);
         assert_eq!(n, 2);
-        assert_eq!(segs[0], Segment { off: 0, len: 50, beat: 3.5, wrapped: false });
+        assert_eq!(segs[0], Segment { off: 0, len: 50, beat: 3.5, wrapped: false, loop_end: Some(4.0) });
         assert_eq!(segs[1].off, 50);
         assert_eq!(segs[1].len, 78);
         assert!(segs[1].wrapped);
@@ -2450,19 +2518,19 @@ mod tests {
         };
         // From the start: each event where it lies (100 samples a beat)
         let mut out = Vec::new();
-        let seg = Segment { off: 0, len: 400, beat: 0.0, wrapped: false };
+        let seg = Segment { off: 0, len: 400, beat: 0.0, wrapped: false, loop_end: None };
         control_events_for_segment(&ctls, &seg, 100.0, false, &mut out);
         assert_eq!(kinds(&out), vec![(200, "cc", 127), (250, "pb", 8191), (300, "cc", 0)]);
 
         // Started at beat 2.75: what is in force there comes first, then the rest
         out.clear();
-        let seg = Segment { off: 10, len: 100, beat: 2.75, wrapped: false };
+        let seg = Segment { off: 10, len: 100, beat: 2.75, wrapped: false, loop_end: None };
         control_events_for_segment(&ctls, &seg, 100.0, true, &mut out);
         assert_eq!(kinds(&out), vec![(10, "cc", 127), (10, "pb", 8191), (35, "cc", 0)]);
 
         // Back at the loop start: the resting values again
         out.clear();
-        let seg = Segment { off: 0, len: 50, beat: 0.0, wrapped: true };
+        let seg = Segment { off: 0, len: 50, beat: 0.0, wrapped: true, loop_end: None };
         control_events_for_segment(&ctls, &seg, 100.0, false, &mut out);
         assert_eq!(kinds(&out), vec![(0, "cc", 0), (0, "pb", 0)]);
     }
@@ -2472,7 +2540,7 @@ mod tests {
         let notes = [note(0.5, 0.75, 60), note(1.25, 3.0, 64)];
         let mut held = Vec::new();
         let mut out = Vec::new();
-        let seg = Segment { off: 0, len: 100, beat: 0.0, wrapped: false };
+        let seg = Segment { off: 0, len: 100, beat: 0.0, wrapped: false, loop_end: None };
         note_events_for_segment(&notes, &seg, 100.0, &mut held, &mut out);
         let on_off: Vec<(u32, bool)> = out
             .iter()
@@ -2482,7 +2550,7 @@ mod tests {
         assert!(held.is_empty());
 
         out.clear();
-        let seg = Segment { off: 0, len: 100, beat: 1.0, wrapped: false };
+        let seg = Segment { off: 0, len: 100, beat: 1.0, wrapped: false, loop_end: None };
         note_events_for_segment(&notes, &seg, 100.0, &mut held, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, 25);
@@ -2490,7 +2558,7 @@ mod tests {
 
         // Wrapping back to the loop start releases the held note at the segment start
         out.clear();
-        let seg = Segment { off: 40, len: 60, beat: 0.0, wrapped: true };
+        let seg = Segment { off: 40, len: 60, beat: 0.0, wrapped: true, loop_end: None };
         note_events_for_segment(&notes, &seg, 100.0, &mut held, &mut out);
         assert!(matches!(out[0], (40, MidiEvent::NoteOff { note: 64, .. })));
     }
@@ -2512,7 +2580,7 @@ mod tests {
         }];
         let mut l = vec![0.0; 3000];
         let mut r = vec![0.0; 3000];
-        let seg = Segment { off: 0, len: 3000, beat: 0.0, wrapped: false };
+        let seg = Segment { off: 0, len: 3000, beat: 0.0, wrapped: false, loop_end: None };
         render_audio_clips(&clips, &seg, 1000.0, 1000.0, &mut l, &mut r);
         assert_eq!(l[999], 0.0);
         assert_eq!(l[1000], 0.0); // fade-in starts at zero
