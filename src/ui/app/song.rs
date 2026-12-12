@@ -58,7 +58,7 @@ impl LightningDawApp {
     /// Closing, a new song, opening another or quitting: asks about unsaved
     /// changes first.
     pub(super) fn leave_song(&mut self, next: Leave) {
-        if !matches!(next, Leave::Quit) && self.song_switch_blocked() {
+        if self.song_switch_blocked() {
             return;
         }
         if self.song_changed() {
@@ -353,7 +353,8 @@ impl LightningDawApp {
                 self.session.show_lyrics = true;
             }
             SongRequest::Close { save, next } => {
-                if !save || self.save_current() {
+                // Recording can start while the confirmation window is open.
+                if !self.song_switch_blocked() && (!save || self.save_current()) {
                     self.finish_leave(next);
                 }
                 return;

@@ -21,7 +21,7 @@ use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::mixer_windows::ScenesWindow;
 use crate::model::pattern::Pattern;
 use crate::model::song::kind_name;
-use crate::model::songs_folder::{gather_media, song_path, songs_folder, unsaved_folder};
+use crate::model::songs_folder::{gather_media, relink_media, song_path, songs_folder, unsaved_folder};
 use crate::ui::song_windows::{Leave, SongWindow};
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
@@ -55,6 +55,8 @@ mod mixer;
 mod plugin_tab_tests;
 mod render;
 mod song;
+#[cfg(test)]
+mod song_tests;
 mod views;
 
 use views::{Activity, Float, Levels};
@@ -213,47 +215,25 @@ pub struct LightningDawApp {
 }
 
 impl LightningDawApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Ctrl++ / Ctrl+- zoom the timeline, not the whole window
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-
-        let plugin_cache = PluginCache::load_from_disk();
-
-        let prefs = Prefs::load();
-        let look = prefs.look();
-        set_look(&cc.egui_ctx, &look);
+    /// Build the in-memory state before connecting devices or opening a song.
+    fn initial_state(
+        prefs: Prefs,
+        plugin_cache: PluginCache,
+        defaults: PluginDefaults,
+        ui_only: bool,
+    ) -> Self {
         let mut session = Session::new_song();
         if let Some(audio) = &prefs.audio {
             session.audio_config = audio.clone();
         }
-        let mut engine = AudioEngine::new(&session);
-        let devices = AudioEngine::list_devices();
-        let midi_ports = MidiManager::list_input_ports();
-        let mut midi = MidiManager::new();
-        midi.connect(session.audio_config.midi_input_port.as_deref(), &engine.midi_tx);
-
-        // UI-only mode for layout work: no audio device, no plugin loading, no auto scan.
-        let ui_only = std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_some();
-        let status = if ui_only {
-            "UI only".to_string()
-        } else {
-            match engine.start(&session.audio_config) {
-            Ok(()) => format!(
-                "Ready · {} ({} Hz)",
-                engine.active_output_name, engine.actual_sample_rate
-            ),
-            Err(e) => format!("Audio 未起動: {}", e),
-            }
-        };
-
         let mut app = Self {
             selected_track_id: session.tracks.first().map(|t| t.id).unwrap_or(0),
             arm_follows: (None, None),
+            engine: AudioEngine::new(&session),
             session,
-            engine,
-            midi,
-            devices,
-            midi_ports,
+            midi: MidiManager::new(),
+            devices: AudioDeviceLists::default(),
+            midi_ports: Vec::new(),
             plugin_cache,
             show_browser: true,
             show_settings: false,
@@ -293,7 +273,7 @@ impl LightningDawApp {
             had_focus: false,
             dragging_plugin: None,
             new_scan_path_input: String::new(),
-            status_message: status,
+            status_message: String::new(),
             scan_rx: None,
             scan_quiet: false,
             test_note_off_at: None,
@@ -302,7 +282,6 @@ impl LightningDawApp {
             open_editors: HashMap::new(),
             editor_tabs: HashMap::new(),
             pending_drops: Vec::new(),
-            prefs,
             audio_alert: None,
             dragging_file: None,
             finder: None,
@@ -333,16 +312,45 @@ impl LightningDawApp {
             group_held: HashMap::new(),
             key_window: 0,
             preset_at: HashMap::new(),
-            defaults: PluginDefaults::of_app(),
+            defaults,
             song_window: None,
             saved: String::new(),
             last_pad: None,
             plugin_latency: HashMap::new(),
             melodyne: Default::default(),
-            look,
+            look: prefs.look(),
+            prefs,
         };
         app.editor.note_colors = app.prefs.note_colors;
         app.editor.pen.velocity = app.prefs.pen_velocity;
+        app
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Ctrl++ / Ctrl+- zoom the timeline, not the whole window
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+
+        let plugin_cache = PluginCache::load_from_disk();
+
+        let prefs = Prefs::load();
+        // UI-only mode for layout work: no audio device, no plugin loading, no auto scan.
+        let ui_only = std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_some();
+        let mut app = Self::initial_state(prefs, plugin_cache, PluginDefaults::of_app(), ui_only);
+        set_look(&cc.egui_ctx, &app.look);
+        app.devices = AudioEngine::list_devices();
+        app.midi_ports = MidiManager::list_input_ports();
+        app.midi.connect(app.session.audio_config.midi_input_port.as_deref(), &app.engine.midi_tx);
+        app.status_message = if ui_only {
+            "UI only".to_string()
+        } else {
+            match app.engine.start(&app.session.audio_config) {
+                Ok(()) => format!(
+                    "Ready · {} ({} Hz)",
+                    app.engine.active_output_name, app.engine.actual_sample_rate
+                ),
+                Err(e) => format!("Audio 未起動: {}", e),
+            }
+        };
 
         // A session file given on the command line (e.g. opened from Explorer)
         if let Some(path) = std::env::args_os()
@@ -1103,21 +1111,32 @@ impl LightningDawApp {
             self.status_message = format!("同じ名前のソングがあります: {}", path.display());
             return false;
         }
-        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.status_message = format!("保存エラー: {}", e);
-            return false;
-        }
-        // Audio recorded before the song had a folder goes into it
-        match gather_media(&mut self.session, &unsaved_folder(), &dir) {
-            Ok(0) => {}
-            Ok(_) => self.engine.sync_session(&self.session),
-            Err(e) => {
-                self.status_message = format!("保存エラー: {}", e);
-                return false;
+        self.save_as_path(path, &unsaved_folder())
+    }
+
+    fn save_as_path(&mut self, path: PathBuf, unsaved: &Path) -> bool {
+        let result = self.write_with_media(path, unsaved);
+        self.save_result(result)
+    }
+
+    fn write_with_media(&mut self, path: PathBuf, unsaved: &Path) -> Result<(), String> {
+        let dir = path.parent().unwrap_or(Path::new(""));
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        // Keep the original links until the song itself has been written.
+        let mut song = self.session.clone();
+        let moved = gather_media(&mut song, unsaved, dir)?;
+        song.save_to_file(path)?;
+        self.session = song;
+        if !moved.is_empty() {
+            // A new file location isn't an edit. Keep both sides of undo in sync.
+            for snapshot in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
+                relink_media(snapshot, &moved);
             }
+            relink_media(&mut self.committed, &moved);
+            self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
+            self.engine.sync_session(&self.session);
         }
-        self.write_song(path)
+        Ok(())
     }
 
     /// Saves to the song's own file, asking for one the first time.
@@ -1126,11 +1145,12 @@ impl LightningDawApp {
             return self.save_session_as();
         };
         self.capture_all_plugin_states();
-        self.write_song(path)
+        let result = self.session.save_to_file(path);
+        self.save_result(result)
     }
 
-    fn write_song(&mut self, path: PathBuf) -> bool {
-        match self.session.save_to_file(path) {
+    fn save_result(&mut self, result: Result<(), String>) -> bool {
+        match result {
             Ok(()) => {
                 self.mark_saved();
                 self.status_message = "セッションを保存しました".to_string();
@@ -1170,14 +1190,23 @@ impl LightningDawApp {
         true
     }
 
-    /// Replaces the current session with a file (keeps the audio settings).
-    /// A take still being recorded belongs to the current song.
+    /// A take belongs to this song until poll_recording has committed it.
     fn song_switch_blocked(&mut self) -> bool {
         if self.recorder.is_some() {
-            self.status_message = "録音中は曲を切り替えられません".to_string();
+            self.status_message = "録音が完了するまで曲を閉じられません".to_string();
             return true;
         }
         false
+    }
+
+    /// Closing the window asks about unsaved changes like Ctrl+Q.
+    fn window_close_requested(&mut self, ctx: &egui::Context) {
+        if self.song_switch_blocked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if !self.quit_confirmed && self.song_changed() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leave_song(Leave::Quit);
+        }
     }
 
     /// Windows and choices that belong to the song that is being closed.
@@ -1844,6 +1873,13 @@ impl LightningDawApp {
     fn toggle_record(&mut self) {
         if self.engine.transport_recording() {
             self.engine.end_recording();
+            return;
+        }
+        if self.recorder.is_some() {
+            self.status_message = "録音を確定中です".to_string();
+            return;
+        }
+        if self.quit_confirmed {
             return;
         }
         if !self.engine.is_running() {
@@ -2616,10 +2652,8 @@ impl eframe::App for LightningDawApp {
         if std::mem::take(&mut self.quit_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Closing the window asks about unsaved changes like Ctrl+Q
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed && self.song_changed() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.leave_song(Leave::Quit);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.window_close_requested(ctx);
         }
         // Until `automation_end` the faders show what the envelopes play
         self.automation_begin();

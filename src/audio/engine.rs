@@ -1856,6 +1856,13 @@ impl AudioEngine {
         self.plugins_version.fetch_add(1, Ordering::Release);
     }
 
+    /// Simulate a live input for recording tests, without opening a device.
+    #[cfg(test)]
+    pub(crate) fn simulate_input(&mut self) {
+        self.input_sample_rate = Some(self.actual_sample_rate);
+        self.running.store(true, Ordering::Relaxed);
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
     }

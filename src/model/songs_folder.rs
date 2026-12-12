@@ -27,10 +27,17 @@ pub fn unsaved_folder() -> PathBuf {
 /// Copies the audio the song recorded or bounced before it had a folder
 /// (`unsaved`) into the song's folder ("Recordings", "Bounces" as there) and
 /// points the song at the copies. The files in `unsaved` stay, other songs may
-/// play them. Returns how many files were copied.
-pub fn gather_media(song: &mut Session, unsaved: &Path, song_dir: &Path) -> Result<usize, String> {
-    let mut moved: HashMap<PathBuf, PathBuf> = HashMap::new();
-    for (file, _) in song.pool() {
+/// play them. Return the same links for the undo/redo snapshots.
+pub fn gather_media(
+    song: &mut Session,
+    unsaved: &Path,
+    song_dir: &Path,
+) -> Result<HashMap<PathBuf, PathBuf>, String> {
+    let mut moved = HashMap::new();
+    for file in audio_paths(song) {
+        if moved.contains_key(file) {
+            continue;
+        }
         let Ok(inside) = file.strip_prefix(unsaved) else {
             continue;
         };
@@ -44,25 +51,36 @@ pub fn gather_media(song: &mut Session, unsaved: &Path, song_dir: &Path) -> Resu
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("wav");
         let copy = free_path(&dir, &name.to_string_lossy(), ext, "Audio");
-        std::fs::copy(&file, &copy).map_err(|e| e.to_string())?;
-        moved.insert(file, copy);
+        std::fs::copy(&*file, &copy).map_err(|e| e.to_string())?;
+        moved.insert(file.clone(), copy);
     }
+    relink_media(song, &moved);
+    Ok(moved)
+}
+
+/// Include the parked arrangement when a scratch pad is shown, and vice versa.
+fn audio_paths(song: &mut Session) -> impl Iterator<Item = &mut PathBuf> {
+    let tracks = song.tracks.iter_mut().flat_map(|track| {
+        track.clips.iter_mut().chain(track.layers.iter_mut().flat_map(|l| &mut l.clips))
+    });
+    let parked = song.scratch_pads.iter_mut().flat_map(|pad| {
+        pad.parked.iter_mut().flat_map(|(_, clips)| clips)
+    });
+    tracks.chain(parked).filter_map(|clip| match &mut clip.content {
+        ClipContent::Audio { path, .. } => Some(path),
+        _ => None,
+    })
+}
+
+pub fn relink_media(song: &mut Session, moved: &HashMap<PathBuf, PathBuf>) {
     let relink = |path: &mut PathBuf| {
         if let Some(copy) = moved.get(path) {
             *path = copy.clone();
         }
     };
-    for track in &mut song.tracks {
-        let clips = track.clips.iter_mut().chain(track.layers.iter_mut().flat_map(|l| &mut l.clips));
-        for clip in clips {
-            if let ClipContent::Audio { path, .. } = &mut clip.content {
-                relink(path);
-            }
-        }
-    }
+    audio_paths(song).for_each(relink);
     song.bends.iter_mut().for_each(|b| relink(&mut b.path));
     song.melodyne.iter_mut().for_each(|m| relink(&mut m.path));
-    Ok(moved.len())
 }
 
 /// Where a song picked in the save window goes: saved straight into the songs
@@ -165,13 +183,24 @@ mod tests {
         song.tracks.push(t);
         song.bends.push(Bend { path: take.clone(), markers: Vec::new() });
 
-        assert_eq!(gather_media(&mut song, &unsaved, &song_dir), Ok(1));
+        assert_eq!(gather_media(&mut song, &unsaved, &song_dir).unwrap().len(), 1);
         let copy = song_dir.join("Recordings").join("Vocal (2).wav");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "RIFF");
         assert!(take.exists(), "the original stays for other songs");
         let paths: Vec<PathBuf> = song.pool().into_iter().map(|(p, _)| p).collect();
         assert!(paths.contains(&copy) && paths.contains(&elsewhere) && !paths.contains(&take));
         assert_eq!(song.bends[0].path, copy);
+
+        // The recording may only be in the main arrangement while a scratch pad is open.
+        song.tracks[0].clips[0].content = audio(&take);
+        song.tracks[0].clips[0].length = 1.0;
+        let (pad, _) = song.copy_to_pad(0.0, 1.0, None).unwrap();
+        song.show_pad(Some(pad));
+        song.tracks[0].clips.clear();
+        let other = root.join("Other");
+        gather_media(&mut song, &unsaved, &other).unwrap();
+        song.show_pad(None);
+        assert!(song.pool().iter().any(|(p, _)| p == &other.join("Recordings/Vocal.wav")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
