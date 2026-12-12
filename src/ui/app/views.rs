@@ -99,9 +99,23 @@ impl LightningDawApp {
         }
     }
 
-    /// The piano roll is on screen (lower zone or its own window).
+    /// The editor (piano roll or pattern) is on screen, docked or detached.
     pub(super) fn editor_shown(&self) -> bool {
         self.is_shown(LowerView::Editor)
+    }
+
+    fn editing_pattern(&self) -> bool {
+        self.editor
+            .clip
+            .and_then(|id| self.session.find_clip(id))
+            .is_some_and(|(_, c)| c.pattern.is_some())
+    }
+
+    pub(super) fn step_input_active(&self) -> bool {
+        self.editor.step.is_some()
+            && self.editor_shown()
+            && self.editor.track.is_some_and(|id| self.session.find_track(id).is_some())
+            && !self.editing_pattern()
     }
 
     pub(super) fn console_shown(&self) -> bool {
@@ -434,11 +448,11 @@ impl LightningDawApp {
     ) {
         // One tool for the whole app: the editor draws with it and hands back a change
         self.editor.tool = self.tool;
-        let pattern = self
-            .editor
-            .clip
-            .and_then(|id| self.session.find_clip(id))
-            .is_some_and(|(_, c)| c.pattern.is_some());
+        let pattern = self.editing_pattern();
+        // F12 can hide a detached editor after keys were read, yet it still draws.
+        if pattern || !self.editor_shown() {
+            self.editor.pause_step_input();
+        }
         if pattern {
             let tool = self.editor.tool;
             draw_pattern_editor(

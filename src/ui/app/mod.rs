@@ -1961,8 +1961,17 @@ impl LightningDawApp {
         self.engine.sync_session(&self.session);
     }
 
+    /// MIDI and QWERTY share this gate. Only step entry pauses, not live MIDI.
+    fn route_step_input(&mut self, events: &[MidiEvent]) {
+        if self.step_input_active() {
+            self.editor.step_played(events);
+        } else {
+            self.editor.pause_step_input();
+        }
+    }
+
     fn send_midi(&mut self, events: Vec<MidiEvent>) {
-        self.editor.step_played(&events);
+        self.route_step_input(&events);
         for ev in events {
             let _ = self.engine.midi_tx.try_send(ev);
         }
@@ -2649,9 +2658,10 @@ impl eframe::App for LightningDawApp {
             self.editor.focused = false;
         }
         let typing = ctx.wants_keyboard_input() || self.detached_typing;
-        // Keys of the MIDI keyboard also go to the step input
+        // Always drain the keyboard, even while the roll is hidden. An empty
+        // frame also lets a hidden roll finish a chord held when it disappeared.
         let played = self.midi.notes();
-        self.editor.step_played(&played);
+        self.route_step_input(&played);
         let ran_key = self.handle_keys(typing, &mut actions);
         self.take_tab_clicks(&mut actions);
         if std::mem::take(&mut self.fullscreen_requested) {

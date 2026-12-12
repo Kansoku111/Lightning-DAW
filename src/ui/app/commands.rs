@@ -51,7 +51,7 @@ impl LightningDawApp {
             }
             // Step input: ← → step back and on
             let plain = !press.mods.ctrl && !press.mods.shift && !press.mods.alt;
-            if !typing && plain && self.editor_shown() && self.editor.step_key(press.vk) {
+            if !typing && plain && self.step_input_active() && self.editor.step_key(press.vk) {
                 ran = true;
                 continue;
             }

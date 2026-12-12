@@ -398,8 +398,14 @@ impl EditorState {
         self.held = to;
     }
 
-    /// Arrow keys while a note is held (Domino): left / right its length, up / down
-    /// its velocity (Shift: by 10). False when no note is held.
+    /// Discard keys that never reached the roll, keeping the mode and cursor.
+    pub(super) fn pause_step_input(&mut self) {
+        self.step_events.clear();
+        if let Some(step) = &mut self.step {
+            step.release_all();
+        }
+    }
+
     /// Keys played (MIDI or the QWERTY keyboard) go to the step input when it is on.
     pub fn step_played(&mut self, events: &[MidiEvent]) {
         if self.step.is_none() {
@@ -428,6 +434,8 @@ impl EditorState {
         true
     }
 
+    /// Arrow keys while a note is held (Domino): left / right its length, up / down
+    /// its velocity (Shift: by 10). False when no note is held.
     pub fn drag_key(&mut self, vk: u16, shift: bool) -> bool {
         if self.drag.is_none() {
             return false;

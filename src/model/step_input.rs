@@ -30,6 +30,15 @@ impl StepInput {
         Self { at: at.max(0.0), held: Vec::new(), chord: Vec::new(), next: at.max(0.0) }
     }
 
+    /// Finish a chord already written, including its ties, as if every key came up.
+    pub fn release_all(&mut self) {
+        if !self.held.is_empty() {
+            self.held.clear();
+            self.chord.clear();
+            self.at = self.next;
+        }
+    }
+
     /// Applies one step to `notes`, `length` beats a step. Returns the note
     /// put down, if any.
     pub fn feed(&mut self, notes: &mut Vec<MidiNote>, step: Step, length: f64) -> Option<usize> {

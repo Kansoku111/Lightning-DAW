@@ -199,25 +199,103 @@ fn undoing_a_track_skips_hidden_tracks_when_selecting_a_replacement() {
     assert_eq!(app.selected_track_id, 2);
 }
 
-#[test]
-fn opening_song_drops_step_input_queued_while_hidden() {
+fn step_song() -> LightningDawApp {
     let mut app = first_song();
     app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
-    app.editor.step = Some(crate::model::step_input::StepInput::new(0.0));
-    app.toggle_view(LowerView::Editor); // F2
-    assert!(!app.editor_shown());
-    app.send_midi(vec![
-        MidiEvent::NoteOn { channel: 0, note: 60, velocity: 0.8 },
-        MidiEvent::NoteOff { channel: 0, note: 60, velocity: 0.0 },
-    ]);
-    open_next_song(&mut app, "step", &[]);
-    app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
+    app.editor.step = Some(crate::model::step_input::StepInput::new(1.0));
+    app.editor.pen.length = 0.5;
+    app
+}
+
+fn down(note: u8) -> MidiEvent {
+    MidiEvent::NoteOn { channel: 0, note, velocity: 0.8 }
+}
+
+fn up(note: u8) -> MidiEvent {
+    MidiEvent::NoteOff { channel: 0, note, velocity: 0.0 }
+}
+
+fn editor_frame(app: &mut LightningDawApp) -> Vec<(u8, f64)> {
     let _ = egui::Context::default().run(Default::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| app.draw_editor_view(ui, 0.0, &mut Vec::new()));
     });
     let notes = crate::model::track_notes::gather(&app.session.tracks[0].clips).notes;
-    assert_eq!(notes.len(), 0);
+    notes.iter().map(|n| (n.pitch, n.start)).collect()
+}
+
+#[test]
+fn opening_song_clears_pending_step_input_and_mode() {
+    let mut app = step_song();
+    app.send_midi(vec![down(60), up(60)]);
+    app.toggle_view(LowerView::Editor); // Hide before the next editor frame.
+    open_next_song(&mut app, "step", &[]);
+    app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
+    assert!(editor_frame(&mut app).is_empty());
     assert!(app.editor.step.is_none());
+}
+
+#[test]
+fn step_input_pauses_for_f2_and_console() {
+    for view in [LowerView::Editor, LowerView::Console] {
+        let mut app = step_song();
+        assert!(app.editor.step_key(0x27)); // Rest before hiding the roll.
+        assert!(editor_frame(&mut app).is_empty());
+        app.toggle_view(view);
+        assert!(!app.editor_shown());
+        let sent = app.engine.midi_tx.len();
+        app.send_midi(vec![down(60), up(60)]);
+        assert_eq!(app.engine.midi_tx.len(), sent + 2); // Live playing is unaffected.
+        app.toggle_view(LowerView::Editor);
+        assert!(editor_frame(&mut app).is_empty());
+        assert_eq!(app.editor.step.as_ref().unwrap().at, 1.5);
+        app.send_midi(vec![down(64), up(64)]);
+        assert_eq!(editor_frame(&mut app), [(64, 1.5)]);
+        assert_eq!(app.editor.step.as_ref().unwrap().at, 2.0);
+    }
+}
+
+#[test]
+fn step_input_finishes_only_the_chord_already_entered() {
+    let mut app = step_song();
+    app.send_midi(vec![down(60), down(64)]);
+    assert!(app.editor.step_key(0x27)); // Tie the chord one step longer.
+    assert_eq!(editor_frame(&mut app), [(60, 1.0), (64, 1.0)]);
+    app.send_midi(vec![down(67)]); // Still waiting for the next frame.
+    app.toggle_view(LowerView::Editor);
+    app.route_step_input(&[]); // One hidden frame, no key releases yet.
+    assert_eq!(app.editor.step.as_ref().unwrap().at, 2.0);
+    app.send_midi(vec![up(60), up(64), up(67)]);
+    app.toggle_view(LowerView::Editor);
+    app.send_midi(vec![down(72), up(72)]);
+    assert_eq!(editor_frame(&mut app), [(60, 1.0), (64, 1.0), (72, 2.0)]);
+    assert_eq!(app.editor.step.as_ref().unwrap().at, 2.5);
+}
+
+#[test]
+fn step_input_pauses_in_hidden_detached_window() {
+    let mut app = step_song();
+    app.toggle_detached(LowerView::Editor);
+    app.send_midi(vec![down(60), up(60)]); // F12 before these reach the roll.
+    app.toggle_floating();
+    assert!(!app.editor_shown());
+    assert!(editor_frame(&mut app).is_empty()); // Hidden windows still draw.
+    app.send_midi(vec![down(64), up(64)]);
+    assert!(editor_frame(&mut app).is_empty());
+    app.toggle_floating();
+    app.send_midi(vec![down(67), up(67)]);
+    assert_eq!(editor_frame(&mut app), [(67, 1.0)]);
+}
+
+#[test]
+fn step_input_pauses_while_editing_a_pattern() {
+    let mut app = step_song();
+    app.create_pattern(1, 4.0);
+    assert!(app.editor_shown());
+    assert!(!app.step_input_active()); // Left/right must not queue step commands.
+    app.send_midi(vec![down(60), up(60)]);
+    app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
+    assert!(editor_frame(&mut app).is_empty());
+    assert_eq!(app.editor.step.as_ref().unwrap().at, 1.0);
 }
 
 #[test]
