@@ -12,8 +12,10 @@
 
 use crate::audio::media::AudioPool;
 use crate::audio::{AudioEngine, MeterLevels};
+use crate::model::lyrics::Lyric;
 use crate::model::markers::Marker;
 use crate::model::range::TimeRange;
+use crate::model::takes::Layer;
 use crate::model::session::{
     Clip, ClipContent, InsertId, MidiNote, Session, Track, TrackId, TrackKind,
 };
@@ -206,6 +208,7 @@ struct ArrangeDemo {
     tracks: Selection<TrackId>,
     dragging: Option<crate::model::plugin::PluginDescriptor>,
     open_editors: HashSet<InsertId>,
+    recording_from: Option<f64>,
     actions: Vec<UiAction>,
 }
 
@@ -249,8 +252,35 @@ fn arrange_state() -> ArrangeDemo {
         tracks,
         dragging: None,
         open_editors: HashSet::new(),
+        recording_from: None,
         actions: Vec::new(),
     }
+}
+
+/// Everything the arrangement can show at once: taller tracks scrolled a little, a
+/// layer open under the bass, the lyric lane, the song's start and end, the play
+/// start flag, envelopes, and a recording running on the vocal track.
+fn busy_arrange_state() -> ArrangeDemo {
+    let mut s = arrange_state();
+    let take = s.session.tracks[1].clips[0].clone();
+    s.session.tracks[1].layers.push(Layer { id: 1, name: "Take 1".into(), clips: vec![Clip { id: 90, start: 6.0, ..take }] });
+    s.session.tracks[2].arm = true;
+    s.session.show_lyrics = true;
+    for (id, beat, text) in [(1, 4.0, "ひかり"), (2, 9.0, "のなか")] {
+        s.session.lyrics.push(Lyric { id, beat, text: text.into() });
+    }
+    s.session.song_start = Some(2.0);
+    s.session.song_end = Some(20.0);
+    s.session.play_start = Some(5.0);
+    s.session.play_start_enabled = true;
+    s.st.ranges.clear();
+    s.st.events.set_all(vec![2]);
+    s.st.show_layers(2);
+    s.st.lane.show = true;
+    s.st.row_h = 80.0;
+    s.st.scroll_beats = 1.5;
+    s.recording_from = Some(3.0);
+    s
 }
 
 fn draw_arrange_demo(ui: &mut egui::Ui, s: &mut ArrangeDemo, tool: Tool) {
@@ -263,7 +293,7 @@ fn draw_arrange_demo(ui: &mut egui::Ui, s: &mut ArrangeDemo, tool: Tool) {
         dragging_plugin: &mut s.dragging,
         file_hover: false,
         allow_drop: false,
-        recording_from: None,
+        recording_from: s.recording_from,
         open_editor_ids: &s.open_editors,
         parameters: &|_| Vec::new(),
     };
@@ -285,6 +315,12 @@ fn arrange_snapshot() {
     s.st.events.set_all(vec![1, 2]);
     let selected = render(&mut h);
     save(&selected, "arrange_selected.png");
+
+    let mut h = harness(Vec2::new(1400.0, 500.0), busy_arrange_state(), |ui, s: &mut ArrangeDemo| {
+        draw_arrange_demo(ui, s, Tool::Arrow);
+    });
+    let busy = render(&mut h);
+    save(&busy, "arrange_busy.png");
 }
 
 // ---- Mixer ----

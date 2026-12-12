@@ -1,7 +1,7 @@
 //! The arrangement driven through egui frames: what the mouse does to events, ranges and the ruler.
 
 use super::*;
-use crate::model::session::{MidiNote, Track};
+use crate::model::session::{ClipContent, MidiNote, Track};
 use egui::{Event, Frame, Modifiers, PointerButton};
 
 const WIN_W: f32 = 1000.0;

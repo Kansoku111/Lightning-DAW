@@ -1,8 +1,10 @@
 //! A track's header left of its lane.
 
-use super::{track_color, TWO_LINE_H};
+use super::paint::{bottom_corners, dashed_outline};
+use super::view::View;
+use super::{track_color, ArrangeCtx, ArrangeState, TRACK_HEAD_W, TWO_LINE_H};
 use crate::model::mixer::GroupBadge;
-use crate::model::session::{InsertId, TrackId, TrackKind};
+use crate::model::session::{InsertId, Session, Track, TrackId, TrackKind};
 use crate::theme::{mix_color, s1_frame, s1_icon_button, s1_toggle_button, S1Colors, S1Icon};
 use crate::ui::command::{self, Cmd};
 use crate::ui::{group_menu, track_color_swatches, UiAction};
@@ -12,27 +14,34 @@ use egui::{
 use std::collections::HashSet;
 
 /// What a track header shows about its group.
-pub(super) struct HeaderGroup {
-    pub(super) badge: Option<GroupBadge>,
+struct HeaderGroup {
+    badge: Option<GroupBadge>,
     /// The track is one of several selected ones
-    pub(super) can_group: bool,
+    can_group: bool,
 }
 
-pub(super) fn draw_track_header(
-    ui: &mut Ui,
+/// Where a track header is and what it shows besides the track itself.
+struct Header {
+    /// Its box, and the area it may paint in
     r: Rect,
     clip: Rect,
     number: usize,
-    track: &mut crate::model::session::Track,
     selected: bool,
+    /// The automation choosers sit at the right of the box
+    choosers: bool,
+    group: HeaderGroup,
+}
+
+fn draw_track_header(
+    ui: &mut Ui,
+    header: &Header,
+    track: &mut Track,
     renaming: &mut Option<TrackId>,
     open_layers: &mut HashSet<TrackId>,
-    // The automation choosers sit at the right of the box
-    choosers: bool,
     open_editor_ids: &HashSet<InsertId>,
-    group: &HeaderGroup,
     actions: &mut Vec<UiAction>,
 ) {
+    let &Header { r, clip, number, selected, choosers, ref group } = header;
     let resp = ui.interact(
         r.intersect(clip),
         Id::new(("arr_head", track.id)),
@@ -250,6 +259,76 @@ pub(super) fn draw_track_header(
             if let Some(i) = inst {
                 actions.push(UiAction::OpenPluginEditor { insert_id: i.id });
             }
+        }
+    }
+}
+
+/// The track headers left of the lanes, each with the names of its open layers under it.
+pub(super) fn headers(
+    ui: &mut Ui,
+    session: &mut Session,
+    st: &mut ArrangeState,
+    view: View,
+    heads: Rect,
+    cx: &ArrangeCtx,
+    actions: &mut Vec<UiAction>,
+) {
+    let View { rows, row_h, layer_h, layers: shown, .. } = view;
+    let selected = cx.tracks;
+    let hp = ui.painter_at(heads);
+    hp.rect_filled(heads, bottom_corners(), S1Colors::BG_PANEL());
+    for (ri, &ti) in rows.iter().enumerate() {
+        let y0 = view.row_top(ri);
+        let r = Rect::from_min_size(Pos2::new(heads.left(), y0), Vec2::new(TRACK_HEAD_W, row_h));
+        let all = r.with_max_y(view.row_top(ri + 1));
+        if all.bottom() < heads.top() || all.top() > heads.bottom() {
+            continue;
+        }
+        for (k, layer) in session.tracks[ti].layers.iter().enumerate().take(shown[ri]) {
+            let top = y0 + row_h + k as f32 * layer_h;
+            let lane = Rect::from_min_size(
+                Pos2::new(heads.left(), top),
+                Vec2::new(TRACK_HEAD_W, layer_h),
+            );
+            hp.rect_filled(
+                lane.shrink2(Vec2::new(0.0, 0.5)),
+                CornerRadius::ZERO,
+                S1Colors::BG_DEEP(),
+            );
+            hp.text(
+                Pos2::new(lane.left() + 28.0, lane.center().y),
+                Align2::LEFT_CENTER,
+                &layer.name,
+                FontId::proportional(10.5),
+                S1Colors::TEXT_SECONDARY(),
+            );
+        }
+        let badge = session.group_badge(session.tracks[ti].id);
+        let track = &mut session.tracks[ti];
+        let track_selected = selected.contains(&track.id);
+        let header = Header {
+            r,
+            clip: heads,
+            number: ri + 1,
+            selected: track_selected,
+            choosers: st.lane.show,
+            group: HeaderGroup {
+                badge,
+                can_group: track_selected && selected.items().len() > 1,
+            },
+        };
+        let focus_only = selected.focus() == Some(track.id) && !track_selected;
+        draw_track_header(
+            ui,
+            &header,
+            track,
+            &mut st.renaming,
+            &mut st.open_layers,
+            cx.open_editor_ids,
+            actions,
+        );
+        if focus_only {
+            dashed_outline(&ui.painter_at(heads), r.shrink(1.0));
         }
     }
 }

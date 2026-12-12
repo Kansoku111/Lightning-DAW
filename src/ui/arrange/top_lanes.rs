@@ -1,5 +1,6 @@
 //! The lanes between the ruler and the tracks: markers and lyrics, and the play start flag.
 
+use super::view::{Snap, View};
 use super::{ArrangeState, LOOP_BAND_H};
 use crate::model::session::Session;
 use crate::theme::S1Colors;
@@ -17,15 +18,13 @@ pub(super) enum MarkerRef {
 
 /// Markers and the song start / end under the ruler: click to go there, drag to
 /// move, double-click to rename.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn marker_lane(
     ui: &mut Ui,
     session: &mut Session,
     st: &mut ArrangeState,
     lane: Rect,
-    x_of: &impl Fn(f64) -> f32,
-    beat_at: &impl Fn(f32) -> f64,
-    snap: &impl Fn(f64) -> f64,
+    view: &View,
+    snap: Snap,
     actions: &mut Vec<UiAction>,
 ) {
     let p = ui.painter_at(lane);
@@ -42,7 +41,7 @@ pub(super) fn marker_lane(
 
     let pointer = ui.input(|i| i.pointer.interact_pos());
     for (what, beat, label) in flags {
-        let x = x_of(beat);
+        let x = view.x_of(beat);
         let text = p.layout_no_wrap(label, FontId::proportional(10.0), Color32::BLACK);
         let r = Rect::from_min_size(
             Pos2::new(x, lane.top() + 1.0),
@@ -72,7 +71,7 @@ pub(super) fn marker_lane(
             st.marker_drag = Some(what);
         }
         if let (true, Some(pos)) = (resp.dragged(), pointer) {
-            move_marker(session, what, snap(beat_at(pos.x)).max(0.0));
+            move_marker(session, what, snap.event(view.beat_at(pos.x)).max(0.0));
         }
         if resp.drag_stopped() {
             st.marker_drag = None;
@@ -123,9 +122,8 @@ pub(super) fn lyric_lane(
     st: &mut ArrangeState,
     lane: Rect,
     singing: Option<u32>,
-    x_of: &impl Fn(f64) -> f32,
-    beat_at: &impl Fn(f32) -> f64,
-    snap: &impl Fn(f64) -> f64,
+    view: &View,
+    snap: Snap,
     actions: &mut Vec<UiAction>,
 ) {
     let p = ui.painter_at(lane);
@@ -137,7 +135,7 @@ pub(super) fn lyric_lane(
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let back = ui.interact(lane, Id::new("lyric_lane"), Sense::click());
     if let Some(pos) = pointer {
-        let beat = snap(beat_at(pos.x)).max(0.0);
+        let beat = snap.event(view.beat_at(pos.x)).max(0.0);
         if back.double_clicked() {
             actions.push(UiAction::NewLyric(beat));
         }
@@ -160,7 +158,7 @@ pub(super) fn lyric_lane(
     let lyrics = session.lyrics.clone();
     let mut remove = None;
     for (i, lyric) in lyrics.iter().enumerate() {
-        let x = x_of(lyric.beat);
+        let x = view.x_of(lyric.beat);
         let text = p.layout_no_wrap(
             lyric.text.clone(),
             FontId::proportional(10.5),
@@ -169,7 +167,7 @@ pub(super) fn lyric_lane(
         // Up to the next lyric
         let room = lyrics
             .get(i + 1)
-            .map_or(f32::MAX, |n| (x_of(n.beat) - x - 1.0).max(6.0));
+            .map_or(f32::MAX, |n| (view.x_of(n.beat) - x - 1.0).max(6.0));
         let r = Rect::from_min_size(
             Pos2::new(x, lane.top() + 1.0),
             Vec2::new((text.size().x + 8.0).min(room), lane.height() - 3.0),
@@ -185,7 +183,7 @@ pub(super) fn lyric_lane(
         }
         if let (true, Some(pos)) = (resp.dragged(), pointer) {
             if let Some(l) = session.lyrics.iter_mut().find(|l| l.id == lyric.id) {
-                l.beat = snap(beat_at(pos.x)).max(0.0);
+                l.beat = snap.event(view.beat_at(pos.x)).max(0.0);
             }
         }
         if resp.drag_stopped() {
@@ -242,14 +240,13 @@ pub(super) fn play_start_flag(
     session: &mut Session,
     st: &mut ArrangeState,
     ruler: Rect,
-    x_of: &impl Fn(f64) -> f32,
-    beat_at: &impl Fn(f32) -> f64,
-    snap: &impl Fn(f64) -> f64,
+    view: &View,
+    snap: Snap,
 ) {
     let Some(beat) = session.play_start else {
         return;
     };
-    let x = x_of(beat);
+    let x = view.x_of(beat);
     let r = Rect::from_min_max(
         Pos2::new(x, ruler.top() + LOOP_BAND_H),
         Pos2::new(x + 10.0, ruler.bottom()),
@@ -263,7 +260,7 @@ pub(super) fn play_start_flag(
         st.marker_drag = Some(MarkerRef::PlayStart);
     }
     if let (true, Some(pos)) = (resp.dragged(), ui.input(|i| i.pointer.interact_pos())) {
-        move_marker(session, MarkerRef::PlayStart, snap(beat_at(pos.x)).max(0.0));
+        move_marker(session, MarkerRef::PlayStart, snap.event(view.beat_at(pos.x)).max(0.0));
     }
     if resp.drag_stopped() {
         st.marker_drag = None;
