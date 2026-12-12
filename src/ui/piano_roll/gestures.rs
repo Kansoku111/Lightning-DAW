@@ -196,8 +196,14 @@ pub(super) fn tool_in_effect(tool: Tool, alt: bool) -> Tool {
 
 /// The cursor over the notes. Returns where the pen would put a note (Domino's
 /// placement frame).
-pub(super) fn hover(ui: &Ui, st: &EditorState, na: NoteArea, notes: &[MidiNote]) -> Option<MidiNote> {
-    let NoteArea { view, resp: gresp, tool, snap: grid_snap, .. } = na;
+pub(super) fn hover(
+    ui: &Ui,
+    st: &EditorState,
+    na: NoteArea,
+    gresp: &Response,
+    notes: &[MidiNote],
+) -> Option<MidiNote> {
+    let NoteArea { view, tool, snap: grid_snap, .. } = na;
     let pen = tool == Tool::Pen;
     let mut placing = None;
     if let Some(h) = gresp
@@ -219,9 +225,9 @@ pub(super) fn hover(ui: &Ui, st: &EditorState, na: NoteArea, notes: &[MidiNote])
 }
 
 /// A press with the pen or the select tool holds notes until the release.
-pub(super) fn press(st: &mut EditorState, na: NoteArea, notes: &mut Vec<MidiNote>) {
-    let NoteArea { ptr, resp, tool, .. } = na;
-    if !(ptr.primary_pressed && st.drag.is_none() && resp.is_pointer_button_down_on()) {
+pub(super) fn press(st: &mut EditorState, na: NoteArea, gresp: &Response, notes: &mut Vec<MidiNote>) {
+    let NoteArea { ptr, tool, .. } = na;
+    if !(ptr.primary_pressed && st.drag.is_none() && gresp.is_pointer_button_down_on()) {
         return;
     }
     let Some(p) = ptr.pos else {
@@ -386,8 +392,14 @@ pub(super) fn drag_held(st: &mut EditorState, na: NoteArea, notes: &mut Vec<Midi
 /// Clicks that hold nothing. Pen: a double click deletes the note, the right button
 /// picks a note up (the dropper) or sounds the row of an empty place. Select tool: a
 /// right click selects the note under it, for the menu.
-pub(super) fn clicks(st: &mut EditorState, na: NoteArea, notes: &mut Vec<MidiNote>, right_double: bool) {
-    let NoteArea { view, ptr, resp: gresp, tool, .. } = na;
+pub(super) fn clicks(
+    st: &mut EditorState,
+    na: NoteArea,
+    gresp: &Response,
+    notes: &mut Vec<MidiNote>,
+    right_double: bool,
+) {
+    let NoteArea { view, ptr, tool, .. } = na;
     let pen = tool == Tool::Pen;
     if pen && gresp.double_clicked() {
         if let Some((i, _)) = gresp.interact_pointer_pos().and_then(|p| view.hit(notes, p)) {
@@ -437,17 +449,18 @@ pub(super) fn sound_held(
 pub(super) fn tools(
     st: &mut EditorState,
     na: NoteArea,
+    gresp: &Response,
     notes: &mut Vec<MidiNote>,
     onion: &[OnionNote],
     track_id: TrackId,
     actions: &mut Vec<UiAction>,
 ) -> Option<f64> {
-    let NoteArea { view, ptr, resp: gresp, tool, .. } = na;
+    let NoteArea { view, ptr, tool, .. } = na;
     let mut split_mark = None;
     match tool {
-        Tool::Arrow => select_tool(st, na, notes, onion, actions),
-        Tool::Split => split_mark = split_tool(st, na, notes),
-        Tool::Eraser => eraser_tool(st, na, notes),
+        Tool::Arrow => select_tool(st, na, gresp, notes, onion, actions),
+        Tool::Split => split_mark = split_tool(st, na, gresp, notes),
+        Tool::Eraser => eraser_tool(st, na, gresp, notes),
         Tool::Listen => {
             if gresp.hovered() && ptr.primary_pressed {
                 if let Some(p) = gresp.hover_pos() {
@@ -474,11 +487,12 @@ pub(super) fn tools(
 fn select_tool(
     st: &mut EditorState,
     na: NoteArea,
+    gresp: &Response,
     notes: &mut Vec<MidiNote>,
     onion: &[OnionNote],
     actions: &mut Vec<UiAction>,
 ) {
-    let NoteArea { view, ptr, resp: gresp, snap: grid_snap, .. } = na;
+    let NoteArea { view, ptr, snap: grid_snap, .. } = na;
     if gresp.drag_started() && st.drag.is_none() {
         if !ptr.modifiers.shift {
             st.selected.clear();
@@ -533,8 +547,8 @@ fn select_tool(
 
 /// Split tool: a click cuts the note under it (all the selected ones, if it is one of
 /// them). Returns where it would cut.
-fn split_tool(st: &EditorState, na: NoteArea, notes: &mut Vec<MidiNote>) -> Option<f64> {
-    let NoteArea { view, resp: gresp, .. } = na;
+fn split_tool(st: &EditorState, na: NoteArea, gresp: &Response, notes: &mut Vec<MidiNote>) -> Option<f64> {
+    let view = na.view;
     let split_mark = gresp.hover_pos().map(|p| na.on_grid(view.beat_at(p.x)));
     if gresp.clicked() {
         let at = gresp.interact_pointer_pos();
@@ -551,8 +565,8 @@ fn split_tool(st: &EditorState, na: NoteArea, notes: &mut Vec<MidiNote>) -> Opti
 }
 
 /// Eraser: the notes it touches go when the button is let go.
-fn eraser_tool(st: &mut EditorState, na: NoteArea, notes: &[MidiNote]) {
-    let NoteArea { view, ptr, resp: gresp, .. } = na;
+fn eraser_tool(st: &mut EditorState, na: NoteArea, gresp: &Response, notes: &[MidiNote]) {
+    let NoteArea { view, ptr, .. } = na;
     // From an empty place a rectangle: what it holds goes (Domino)
     let origin = ptr.press_origin;
     if gresp.drag_started() && origin.is_some_and(|o| view.hit(notes, o).is_none()) {
@@ -581,8 +595,13 @@ fn eraser_tool(st: &mut EditorState, na: NoteArea, notes: &[MidiNote]) {
 }
 
 /// The right-click menu of the select tool. Returns what it asks of the notes.
-pub(super) fn menu(st: &mut EditorState, na: NoteArea, notes: &mut Vec<MidiNote>, onion: &[OnionNote]) -> Asked {
-    let NoteArea { resp: gresp, tool, .. } = na;
+pub(super) fn menu(
+    st: &mut EditorState,
+    tool: Tool,
+    gresp: &Response,
+    notes: &mut Vec<MidiNote>,
+    onion: &[OnionNote],
+) -> Asked {
     let mut asked = Asked::default();
     let mut take_onion = false;
     // The menu belongs to the select tool (Domino); one left open by it is closed

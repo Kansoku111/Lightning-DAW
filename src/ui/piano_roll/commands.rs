@@ -137,29 +137,29 @@ fn duplicate_selected(
     if sel.is_empty() {
         return;
     }
-        let first = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
-        let last = sel
-            .iter()
-            .map(|&j| notes[j].start + notes[j].length)
-            .fold(f64::MIN, f64::max);
-        // Shift by the selection span rounded up to the grid
-        let span = ((last - first) / grid_len).ceil().max(1.0) * grid_len;
-        if insert {
-            for (j, n) in notes.iter_mut().enumerate() {
-                if !sel.contains(&j) && n.start >= first + span - 1e-9 {
-                    n.start += span;
-                }
+    let first = sel.iter().map(|&j| notes[j].start).fold(f64::MAX, f64::min);
+    let last = sel
+        .iter()
+        .map(|&j| notes[j].start + notes[j].length)
+        .fold(f64::MIN, f64::max);
+    // Shift by the selection span rounded up to the grid
+    let span = ((last - first) / grid_len).ceil().max(1.0) * grid_len;
+    if insert {
+        for (j, n) in notes.iter_mut().enumerate() {
+            if !sel.contains(&j) && n.start >= first + span - 1e-9 {
+                n.start += span;
             }
         }
-        st.selected.clear();
-        for j in sel {
-            let n = notes[j];
-            notes.push(MidiNote {
-                start: n.start + span,
-                ..n
-            });
-            st.selected.insert(notes.len() - 1);
-        }
+    }
+    st.selected.clear();
+    for j in sel {
+        let n = notes[j];
+        notes.push(MidiNote {
+            start: n.start + span,
+            ..n
+        });
+        st.selected.insert(notes.len() - 1);
+    }
 }
 
 /// The arrow keys: the selection goes to the note before / after, in time order.

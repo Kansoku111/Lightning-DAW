@@ -7,7 +7,7 @@ use crate::model::pen::Grab;
 use crate::model::session::MidiNote;
 use crate::ui::control_lane::{self, LaneView};
 use crate::ui::Tool;
-use egui::{Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Modifiers, Pos2, Rect, Ui};
 
 /// The pointer and the keys held, read once a frame.
 #[derive(Clone, Copy)]
@@ -256,13 +256,12 @@ impl RollView {
     }
 }
 
-/// The note area this frame: where its beats and pitches are, what the pointer does on
-/// it, the tool in effect and the grid.
+/// The note area this frame: where its beats and pitches are, where the pointer is,
+/// the tool in effect and the grid.
 #[derive(Clone, Copy)]
-pub(super) struct NoteArea<'a> {
+pub(super) struct NoteArea {
     pub view: RollView,
     pub ptr: Pointer,
-    pub resp: &'a Response,
     /// The tool in effect (Alt swaps select and pen for a moment)
     pub tool: Tool,
     /// The grid step, beats
@@ -273,7 +272,7 @@ pub(super) struct NoteArea<'a> {
     pub snap_on: bool,
 }
 
-impl NoteArea<'_> {
+impl NoteArea {
     /// `beat` on the grid line next to it while snap is on
     pub fn on_grid(&self, beat: f64) -> f64 {
         if self.snap_on {

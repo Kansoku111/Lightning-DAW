@@ -1,6 +1,5 @@
 //! Painting the editor: the note area, the keys, the lanes' chrome, the ruler and the cursors.
 
-use super::lanes::lane_menu;
 use super::view::{NoteArea, Panes, RollView};
 use super::{is_black, note_name, EditorState, OnionNote, RollPalette, VelStroke, LANE_GAP};
 use crate::model::session::{MidiNote, BEATS_PER_BAR};
@@ -8,10 +7,7 @@ use crate::model::track_notes::PartSpan;
 use crate::theme::{mix_color, octave_tint, velocity_color, NoteColors, S1Colors};
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::Tool;
-use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, Painter, Pos2, Rect, RichText, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2,
-};
+use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 
 /// How the notes are colored: by their velocity, or in the track's color.
 #[derive(Clone, Copy)]
@@ -323,38 +319,6 @@ pub(super) fn velocity_lane(
             })
             .collect();
         vp.add(egui::Shape::line(points, Stroke::new(1.0_f32, Color32::WHITE)));
-    }
-}
-
-/// Left of the lanes: what each lane shows, picked from a menu.
-pub(super) fn lane_heads(ui: &mut Ui, painter: &Painter, st: &mut EditorState, panes: &Panes, pal: &RollPalette) {
-    let Panes { full, keys, lanes_top, .. } = *panes;
-    let side = keys.left();
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(side, lanes_top),
-            Pos2::new(keys.right(), full.bottom()),
-        ),
-        CornerRadius::ZERO,
-        pal.chrome,
-    );
-    for (k, (shown, r)) in panes.lanes.iter().enumerate() {
-        let head = Rect::from_min_max(Pos2::new(side, r.top()), Pos2::new(keys.right(), r.bottom()))
-            .shrink(3.0);
-        // A lane too short for its button has nothing to pick
-        if !head.is_positive() {
-            continue;
-        }
-        let mut hu = ui.new_child(
-            UiBuilder::new()
-                .max_rect(head)
-                .layout(Layout::top_down(Align::Center)),
-        );
-        egui::menu::menu_custom_button(
-            &mut hu,
-            egui::Button::new(RichText::new(shown.short()).size(10.0)).min_size(Vec2::new(38.0, 16.0)),
-            |ui| lane_menu(ui, &mut st.lanes, &mut st.lane_heights, k),
-        );
     }
 }
 

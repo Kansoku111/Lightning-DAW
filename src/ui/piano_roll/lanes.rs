@@ -1,9 +1,11 @@
-//! The lanes under the notes: how tall they are drawn, and what dragging a border does.
+//! The lanes under the notes: how tall they are drawn, what dragging a border does, and
+//! the heads that pick what each lane shows.
 
-use super::{MIN_GRID_H, MIN_LANE_H, LANE_GAP, VEL_H};
+use super::view::Panes;
+use super::{EditorState, RollPalette, LANE_GAP, MIN_GRID_H, MIN_LANE_H, VEL_H};
 use crate::model::controls::Lane;
 use crate::ui::control_lane::LaneView;
-use egui::Ui;
+use egui::{Align, CornerRadius, Layout, Painter, Pos2, Rect, RichText, Ui, UiBuilder, Vec2};
 
 /// A line between the note area and the lanes, or between the first two lanes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -25,7 +27,7 @@ pub(super) struct LaneDrag {
 
 /// Picks what lane `k` shows; a second lane can be opened or closed. `heights` are the
 /// lanes' heights, in the same order.
-pub(super) fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, heights: &mut Vec<f32>, k: usize) {
+fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, heights: &mut Vec<f32>, k: usize) {
     let pick = |ui: &mut Ui, lanes: &mut Vec<LaneView>, view: LaneView, text: String| {
         if ui.selectable_label(lanes[k] == view, text).clicked() {
             // Shown in the other lane already: they change places
@@ -67,6 +69,38 @@ pub(super) fn lane_menu(ui: &mut Ui, lanes: &mut Vec<LaneView>, heights: &mut Ve
             heights.remove(k);
         }
         ui.close_menu();
+    }
+}
+
+/// Left of the lanes: what each lane shows, picked from a menu.
+pub(super) fn lane_heads(ui: &mut Ui, painter: &Painter, st: &mut EditorState, panes: &Panes, pal: &RollPalette) {
+    let Panes { full, keys, lanes_top, .. } = *panes;
+    let side = keys.left();
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(side, lanes_top),
+            Pos2::new(keys.right(), full.bottom()),
+        ),
+        CornerRadius::ZERO,
+        pal.chrome,
+    );
+    for (k, (shown, r)) in panes.lanes.iter().enumerate() {
+        let head = Rect::from_min_max(Pos2::new(side, r.top()), Pos2::new(keys.right(), r.bottom()))
+            .shrink(3.0);
+        // A lane too short for its button has nothing to pick
+        if !head.is_positive() {
+            continue;
+        }
+        let mut hu = ui.new_child(
+            UiBuilder::new()
+                .max_rect(head)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        egui::menu::menu_custom_button(
+            &mut hu,
+            egui::Button::new(RichText::new(shown.short()).size(10.0)).min_size(Vec2::new(38.0, 16.0)),
+            |ui| lane_menu(ui, &mut st.lanes, &mut st.lane_heights, k),
+        );
     }
 }
 

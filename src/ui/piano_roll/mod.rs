@@ -768,19 +768,18 @@ pub fn draw_piano_roll(
     let na = NoteArea {
         view,
         ptr,
-        resp: &gresp,
         tool: gestures::tool_in_effect(st.tool, ptr.modifiers.alt),
         grid_len,
         snap: (!free).then_some(grid_len),
         snap_on: st.snap,
     };
-    let placing = gestures::hover(ui, st, na, &work.notes);
-    gestures::press(st, na, &mut work.notes);
+    let placing = gestures::hover(ui, st, na, &gresp, &work.notes);
+    gestures::press(st, na, &gresp, &mut work.notes);
     gestures::drag_held(st, na, &mut work.notes);
-    gestures::clicks(st, na, &mut work.notes, right_double);
+    gestures::clicks(st, na, &gresp, &mut work.notes, right_double);
     gestures::sound_held(st, engine, &view, &ptr, &work.notes, track_id);
-    let split_mark = gestures::tools(st, na, &mut work.notes, &onion, track_id, actions);
-    let mut asked = gestures::menu(st, na, &mut work.notes, &onion);
+    let split_mark = gestures::tools(st, na, &gresp, &mut work.notes, &onion, track_id, actions);
+    let mut asked = gestures::menu(st, na.tool, &gresp, &mut work.notes, &onion);
 
     // ---------- Keys and menus ----------
     commands::run_commands(st, &mut work, &view, grid_len, playhead, &mut asked);
@@ -816,7 +815,7 @@ pub fn draw_piano_roll(
     paint::note_area(ui, st, na, &pal, tint, &work.notes, &over);
     paint::keys(ui, st, &view, panes.keys, &pal);
     paint::velocity_lane(ui, st, &view, velocity, &pal, tint, &work.notes);
-    paint::lane_heads(ui, &painter, st, &panes, &pal);
+    lanes::lane_heads(ui, &painter, st, &panes, &pal);
     paint::border_lines(&painter, &panes, &border_lines, &pal);
     paint::ruler(ui, st, &view, panes.ruler, &pal, color, &work.parts);
     painter.rect_filled(panes.corner, CornerRadius::ZERO, pal.chrome);
