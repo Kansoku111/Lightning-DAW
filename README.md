@@ -38,6 +38,6 @@ cargo test
 
 [MIT License](LICENSE)
 
-同梱フォント DotGothic16 は [SIL Open Font License 1.1](assets/fonts/DotGothic16-OFL.txt) です。依存クレートはそれぞれのライセンスに従います（音声デコードの Symphonia は MPL-2.0）。
+同梱フォント DotGothic16 は [SIL Open Font License 1.1](assets/fonts/DotGothic16-OFL.txt) です。ARA の定義（`src/vst3_host/ara_api.rs`）は Celemony Software GmbH のヘッダをもとにしており、[Apache License 2.0](licenses/ARA_API-LICENSE.txt) です。依存クレートはそれぞれのライセンスに従います（音声デコードの Symphonia は MPL-2.0）。
 
 VST と ASIO は Steinberg Media Technologies GmbH の商標です。Studio One、Melodyne、Domino は各権利者の商標または製品名で、本プロジェクトはいずれとも関係ありません。

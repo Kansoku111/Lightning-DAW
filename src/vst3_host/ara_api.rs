@@ -1,5 +1,7 @@
 //! The parts of the ARA 2 C interface that the host uses, written down from
 //! Celemony's `ARAInterface.h` and `ARAVST3.h` (Apache License 2.0).
+//! Copyright (c) 2012-2025, Celemony Software GmbH. Rewritten in Rust from
+//! those headers; see `licenses/ARA_API-LICENSE.txt`.
 //! On x86_64 every struct of that interface is packed to 1 byte.
 
 use std::ffi::{c_char, c_void};

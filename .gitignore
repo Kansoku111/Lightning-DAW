@@ -2,3 +2,5 @@
 # The user's songs, recordings and bounces
 /song-file/
 generated-images/
+# Research notes on third-party software, kept local
+/docs/domino-spec.md
