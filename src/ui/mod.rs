@@ -439,11 +439,15 @@ pub fn plugin_pick_menu(
     }
     let id = egui::Id::new("plugin_pick_query");
     let mut query: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    ui.add(
+    let search = ui.add(
         egui::TextEdit::singleline(&mut query)
             .hint_text("🔍")
             .desired_width(f32::INFINITY),
     );
+    if !ui.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+        search.request_focus();
+        prompt::select_all(ui.ctx(), search.id, query.chars().count());
+    }
     let needle = query.trim().to_lowercase();
     let mut picked = None;
     egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
@@ -745,4 +749,38 @@ pub fn instrument_slot(
             ui.close_menu();
         }
     });
+}
+
+#[test]
+fn insert_plus_accepts_typing_on_open_and_reopen() {
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    let plugins = ["Reverb", "Delay"].map(|name| PluginDescriptor {
+        name: name.into(),
+        vendor: String::new(),
+        category: PluginCategory::Effect,
+        subcategories: String::new(),
+        cid_hex: String::new(),
+        path: PathBuf::new(),
+        binary_path: PathBuf::new(),
+        format: Default::default(),
+    });
+    let mut h = Harness::new_ui(|ui| {
+        rack_header(ui, "Inserts", |ui| {
+            if plugin_pick_menu(ui, &plugins, PickKind::Effects).is_some() {
+                ui.close_menu();
+            }
+        });
+    });
+
+    for (key, shown, hidden) in [("v", "Reverb", "Delay"), ("d", "Delay", "Reverb")] {
+        h.get_by_label("+").click();
+        h.step();
+        h.input_mut().events.push(egui::Event::Text(key.into()));
+        h.run_steps(3);
+        assert!(h.query_by_label(hidden).is_none());
+        h.get_by_label(shown).click();
+        h.run_steps(3);
+        assert!(h.query_by_label(shown).is_none());
+    }
 }

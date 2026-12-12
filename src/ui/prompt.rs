@@ -86,7 +86,7 @@ pub fn draw_prompt(ctx: &Context, prompt: &mut Option<Prompt>) -> Option<(Prompt
     None
 }
 
-fn select_all(ctx: &Context, id: egui::Id, len: usize) {
+pub(super) fn select_all(ctx: &Context, id: egui::Id, len: usize) {
     use egui::text::{CCursor, CCursorRange};
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state
