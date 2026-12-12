@@ -226,6 +226,31 @@ impl Zoomable for ArrangeState {
 }
 
 impl ArrangeState {
+    /// Drop the old song's selections and unfinished gestures. Unlike Esc, this
+    /// must not restore the objects held at the start of a drag into the new song.
+    pub(super) fn forget_song(&mut self) {
+        self.events.clear();
+        self.ranges.clear();
+        self.layer_range = None;
+        self.selected_marker = None;
+        self.selected_lyric = None;
+        self.open_layers.clear();
+        self.lane = LaneState::default();
+        self.reveal_track = None;
+        self.renaming = None;
+        self.erasing.clear();
+        self.pen_clip = None;
+        self.rubber = None;
+        self.drag = None;
+        self.range_drag = None;
+        self.layer_drag = None;
+        self.marker_drag = None;
+        self.loop_drag = None;
+        self.scrubbing = false;
+        self.bend_drag = None;
+        self.bend_menu = None;
+    }
+
     /// Grid events snap to: a beat, or a bar when zoomed far out.
     pub fn snap_unit(&self) -> f64 {
         if self.px_per_beat >= 9.0 {

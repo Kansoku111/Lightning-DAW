@@ -593,7 +593,28 @@ impl EditorState {
         }
     }
 
-    /// Nothing open (another song).
+    /// Clear edits waiting for a later frame only when changing songs, not
+    /// when hiding the editor or moving to another part of the same song.
+    pub(super) fn forget_song(&mut self) {
+        self.close();
+        self.step = None;
+        self.step_events.clear();
+        self.pending.clear();
+        self.ops.clear();
+        self.op_window = None;
+        self.switch_to = None;
+        self.grid = PatternGrid::default();
+        self.events = EventList::default();
+        self.span = None;
+        self.area = None;
+        self.on_ruler = false;
+        self.ruler_from = None;
+        self.erasing.clear();
+        self.vel_drag = None;
+        self.drag_keys.clear();
+    }
+
+    /// Nothing open.
     pub fn close(&mut self) {
         self.ctl.reset();
         self.track = None;

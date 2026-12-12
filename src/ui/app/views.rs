@@ -313,8 +313,7 @@ impl LightningDawApp {
         });
         self.track_sel.retain(|id| !session.is_hidden(*id));
         if session.is_hidden(self.selected_track_id) {
-            let shown = session.tracks.iter().find(|t| !session.is_hidden(t.id));
-            self.selected_track_id = shown.map_or(0, |t| t.id);
+            self.selected_track_id = self.first_visible_track();
         }
     }
 

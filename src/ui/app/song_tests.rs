@@ -1,13 +1,17 @@
 //! Song lifecycle without user preferences, hardware, plugins or a file picker.
 use super::*;
 
-fn armed_song() -> LightningDawApp {
-    let mut app = LightningDawApp::initial_state(
+fn empty_app() -> LightningDawApp {
+    LightningDawApp::initial_state(
         Prefs::default(),
         PluginCache::default(),
         PluginDefaults::new(None),
         true,
-    );
+    )
+}
+
+fn armed_song() -> LightningDawApp {
+    let mut app = empty_app();
     let mut track = app.session.create_track("Vocal", TrackKind::Audio);
     track.arm = true;
     app.session.tracks.push(track);
@@ -67,6 +71,153 @@ impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn part_song() -> Session {
+    let mut song = Session::new_song();
+    for name in ["Lead", "Bass", "Keys"] {
+        let track = song.create_track(name, TrackKind::Instrument);
+        song.tracks.push(track);
+    }
+    let mut part = Clip::new(song.alloc_clip_id(), "Part", ClipContent::Midi { notes: vec![] });
+    part.length = 4.0;
+    song.tracks[0].clips.push(part);
+    song
+}
+
+fn first_song() -> LightningDawApp {
+    let mut app = empty_app();
+    app.session = part_song();
+    app.select_track(1);
+    app.mark_saved();
+    app
+}
+
+// Open a different file with the same track and part IDs, as after Ctrl+O.
+fn open_next_song(app: &mut LightningDawApp, case: &str, hidden: &[TrackId]) {
+    let root = std::env::temp_dir().join(format!("ldaw_switch_{case}_{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("Next.ldaw");
+    let _temp = Temp(root);
+    let mut next = part_song();
+    next.hidden_tracks.extend_from_slice(hidden);
+    next.save_to_file(path.clone()).unwrap();
+    app.handle_actions(vec![UiAction::OpenSongFile(path.clone())]);
+    app.sync_track_selection();
+    assert_eq!(app.session.file_path, Some(path));
+}
+
+#[test]
+fn opening_song_does_not_delete_previous_track_selection() {
+    let mut app = first_song();
+    app.modifiers.command = true;
+    app.handle_actions(vec![UiAction::ClickTrack(2), UiAction::ClickTrack(3)]);
+    app.modifiers.command = false;
+    assert_eq!(app.track_sel.items(), &[1, 2, 3]);
+    open_next_song(&mut app, "tracks", &[2]);
+    // Right-click the first header, then choose Delete Track.
+    app.handle_actions(vec![UiAction::SelectTrack(1), UiAction::DeleteTrack(1)]);
+    assert!(app.session.find_track(1).is_none());
+    assert!(app.session.find_track(2).is_some()); // Hidden in this song.
+    assert!(app.session.find_track(3).is_some());
+}
+
+#[test]
+fn opening_song_selects_first_visible_track() {
+    let mut app = first_song();
+    open_next_song(&mut app, "hidden", &[1]);
+    assert_eq!(app.selected_track_id, 2);
+    assert_eq!(app.track_sel.items(), &[2]);
+}
+
+#[test]
+fn opening_song_drops_previous_arrange_range() {
+    let mut app = first_song();
+    app.arrange.events.only(1);
+    app.run(crate::ui::command::Cmd::CreateRanges, Some(EditArea::Arrange), &mut Vec::new());
+    assert_eq!(app.arrange.ranges.len(), 1);
+    open_next_song(&mut app, "range", &[]);
+    app.handle_actions(vec![UiAction::Edit(EditCmd::Delete, Some(EditArea::Arrange))]);
+    assert!(app.session.find_clip(1).is_some());
+    assert!(app.arrange.ranges.is_empty());
+}
+
+#[test]
+fn new_song_drops_queued_edits_but_keeps_copied_parts() {
+    let mut app = first_song();
+    app.arrange.events.only(1);
+    app.apply_edit(EditCmd::Copy, EditArea::Arrange);
+    app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
+    app.apply_edit(EditCmd::Paste, EditArea::Editor);
+    assert_eq!(app.editor.pending.len(), 1);
+    assert!(app.new_song());
+    assert!(app.editor.pending.is_empty());
+    assert!(app.arrange.events.is_empty());
+    app.handle_actions(vec![UiAction::AddTrack(TrackKind::Instrument)]);
+    app.apply_edit(EditCmd::Paste, EditArea::Arrange);
+    assert_eq!(app.session.tracks[0].clips.len(), 1);
+}
+
+#[test]
+fn switching_song_drops_retrospective_midi_for_reused_track_ids() {
+    let mut app = first_song();
+    app.retro.push(RetroEvent {
+        track: 1,
+        run: 0,
+        playing: false,
+        beat: 0.0,
+        seconds: 0.0,
+        event: MidiEvent::NoteOn { channel: 0, note: 60, velocity: 0.8 },
+    });
+    assert!(app.new_song());
+    app.handle_actions(vec![UiAction::AddTrack(TrackKind::Audio)]);
+    app.recall_retrospective();
+    assert!(app.session.tracks[0].clips.is_empty());
+    assert!(app.retro.is_empty());
+}
+
+#[test]
+fn deleting_a_track_skips_hidden_tracks_when_selecting_a_replacement() {
+    let mut app = first_song();
+    app.change_visibility(vec![1]);
+    app.handle_actions(vec![UiAction::DeleteTrack(2)]);
+    app.sync_track_selection();
+    assert_eq!(app.selected_track_id, 3);
+    app.handle_actions(vec![UiAction::DeleteTrack(3)]);
+    app.sync_track_selection();
+    assert_eq!(app.selected_track_id, 0);
+}
+
+#[test]
+fn undoing_a_track_skips_hidden_tracks_when_selecting_a_replacement() {
+    let mut app = first_song();
+    app.change_visibility(vec![1]);
+    app.handle_actions(vec![UiAction::AddTrack(TrackKind::Audio)]);
+    app.sync_track_selection();
+    app.undo();
+    app.sync_track_selection();
+    assert_eq!(app.selected_track_id, 2);
+}
+
+#[test]
+fn opening_song_drops_step_input_queued_while_hidden() {
+    let mut app = first_song();
+    app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
+    app.editor.step = Some(crate::model::step_input::StepInput::new(0.0));
+    app.toggle_view(LowerView::Editor); // F2
+    assert!(!app.editor_shown());
+    app.send_midi(vec![
+        MidiEvent::NoteOn { channel: 0, note: 60, velocity: 0.8 },
+        MidiEvent::NoteOff { channel: 0, note: 60, velocity: 0.0 },
+    ]);
+    open_next_song(&mut app, "step", &[]);
+    app.handle_actions(vec![UiAction::OpenClipEditor(1)]);
+    let _ = egui::Context::default().run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| app.draw_editor_view(ui, 0.0, &mut Vec::new()));
+    });
+    let notes = crate::model::track_notes::gather(&app.session.tracks[0].clips).notes;
+    assert_eq!(notes.len(), 0);
+    assert!(app.editor.step.is_none());
 }
 
 #[test]

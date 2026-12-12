@@ -499,7 +499,7 @@ impl LightningDawApp {
 
         self.match_plugins_to_song();
         if self.session.find_track(self.selected_track_id).is_none() {
-            self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+            self.selected_track_id = self.first_visible_track();
         }
     }
 
@@ -1176,12 +1176,8 @@ impl LightningDawApp {
         self.editor.follow_grid(self.session.quantize.grid());
         self.engine.sync_session(&self.session);
         self.retire_all_plugins();
-        self.test_note_off_at = None;
-        self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+        self.forget_previous_song();
         self.instantiate_all_session_plugins();
-        self.editor.close();
-        self.arrange.events.clear();
-        self.forget_song_windows();
         self.engine.transport_stop();
         self.engine.transport_locate(0.0);
         self.reset_history();
@@ -1209,15 +1205,27 @@ impl LightningDawApp {
         }
     }
 
-    /// Windows and choices that belong to the song that is being closed.
-    fn forget_song_windows(&mut self) {
+    /// Only after a successful switch: IDs in the new song can match unrelated
+    /// tracks and events in the old one. Keep the clipboards and view settings.
+    fn forget_previous_song(&mut self) {
+        self.select_track(self.first_visible_track());
+        self.arm_follows = (None, None);
+        self.loop_selection.clear();
+        self.arrange.forget_song();
+        self.editor.forget_song();
+        self.listening = None;
+        self.test_note_off_at = None;
+        self.retro.clear();
+        let _ = self.engine.drain_retro();
+        self.renaming_track = None;
+        self.console_reveal = None;
+        self.prompt = None;
         self.export = None;
         self.export_memory = [None, None];
         self.event_fx = None;
         self.event_fx_ids.clear();
         self.automation.reset();
         self.engine.held_params.clear();
-        self.arrange.lane = Default::default();
         self.channel_editor = false;
         self.scenes = None;
         self.console_page = 0;
@@ -1240,8 +1248,6 @@ impl LightningDawApp {
                 self.editor.follow_grid(self.session.quantize.grid());
                 self.engine.sync_session(&self.session);
                 self.retire_all_plugins();
-                self.test_note_off_at = None;
-                self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
                 // Only the selected instrument track listens to the keyboard
                 for tr in &mut self.session.tracks {
                     if tr.kind == TrackKind::Instrument {
@@ -1249,10 +1255,7 @@ impl LightningDawApp {
                         tr.monitor = false;
                     }
                 }
-                self.arm_follows = (None, None);
-                self.arrange.events.clear();
-                self.editor.close();
-                self.forget_song_windows();
+                self.forget_previous_song();
                 self.engine.transport_locate(0.0);
                 if instantiate {
                     self.instantiate_all_session_plugins();
@@ -1788,8 +1791,17 @@ impl LightningDawApp {
         self.retire_plugins(&retired_ids);
 
         if self.selected_track_id == id {
-            self.selected_track_id = self.session.tracks.first().map(|t| t.id).unwrap_or(0);
+            self.selected_track_id = self.first_visible_track();
         }
+    }
+
+    /// Fall back to Main when the song has no visible tracks.
+    fn first_visible_track(&self) -> TrackId {
+        self.session
+            .tracks
+            .iter()
+            .find(|t| !self.session.is_hidden(t.id))
+            .map_or(self.session.master.id, |t| t.id)
     }
 
     /// Selects one track (with the rest of its group).
