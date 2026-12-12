@@ -190,7 +190,7 @@ impl LightningDawApp {
     }
 
     /// Settings of a live plugin, to carry into a copy.
-    pub(super) fn plugin_state(&self, id: InsertId) -> Option<String> {
+    fn plugin_state(&self, id: InsertId) -> Option<String> {
         let inst = self.engine.plugins.lock().get(&id).cloned();
         inst.and_then(|i| i.lock().save_state_hex())
     }

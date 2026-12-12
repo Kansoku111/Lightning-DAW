@@ -194,6 +194,8 @@ impl LightningDawApp {
             .copied()
             .filter(|id| !wanted.contains(id))
             .collect();
+        // A deleted event's plugin can still be loaded, with no capture above
+        self.keep_states(&stale);
         self.retire_plugins(&stale);
         for (id, state) in states {
             let inst = self.engine.plugins.lock().get(&id).cloned();

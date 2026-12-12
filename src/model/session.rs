@@ -11,7 +11,7 @@ use crate::model::quantize::Quantize;
 use crate::model::scratch::ScratchPad;
 use crate::model::takes::{Layer, RecordSettings};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub type TrackId = u64;
@@ -601,6 +601,31 @@ impl Session {
             events.extend(t.clips.iter_mut().flat_map(|c| c.fx.iter_mut()));
         }
         channels.into_iter().chain(events)
+    }
+
+    /// Writes the settings of plugins about to be unloaded into this song (or
+    /// undo step), wherever their slots are, also off the timeline. `states`
+    /// holds (class id, settings) by slot: undo can hand a slot id out again, so
+    /// only a slot that holds the same plugin takes them.
+    pub fn keep_plugin_states(&mut self, states: &HashMap<InsertId, (String, String)>) {
+        let keep = |slot: &mut InsertSlot| {
+            if let Some((cid, state)) = states.get(&slot.id) {
+                if *cid == slot.plugin.cid_hex {
+                    slot.state_hex = Some(state.clone());
+                }
+            }
+        };
+        for t in self.tracks.iter_mut().chain(std::iter::once(&mut self.master)) {
+            t.instrument.iter_mut().chain(t.inserts.iter_mut()).for_each(&keep);
+            let layered = t.layers.iter_mut().flat_map(|l| &mut l.clips);
+            t.clips.iter_mut().chain(layered).flat_map(|c| &mut c.fx).for_each(&keep);
+        }
+        self.scratch_pads
+            .iter_mut()
+            .flat_map(|p| &mut p.parked)
+            .flat_map(|(_, clips)| clips)
+            .flat_map(|c| &mut c.fx)
+            .for_each(keep);
     }
 
     /// Copied events carry the plugins of their original; each needs its own.
@@ -1194,6 +1219,56 @@ mod tests {
         assert_eq!(order(&session), [4, 2, 3, 1]);
         session.move_insert(3, 5);
         assert_eq!(order(&session), [4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn unloaded_plugin_settings_reach_every_place_that_holds_the_plugin() {
+        use std::collections::HashMap;
+        let with = |id: InsertId, cid: &str| {
+            let mut s = slot(id, PluginCategory::Effect);
+            s.plugin.cid_hex = cid.to_string();
+            s
+        };
+        let event = |id: ClipId, fx: InsertSlot| {
+            let mut c = Clip::new(id, "e", ClipContent::Midi { notes: Vec::new() });
+            c.fx = vec![fx];
+            c
+        };
+        let mut session = Session::new_song();
+        let mut track = session.create_track("t", TrackKind::Instrument);
+        track.instrument = Some(with(1, "aa"));
+        track.inserts = vec![with(2, "aa"), with(3, "aa")];
+        track.clips = vec![event(10, with(4, "aa"))];
+        track.layers = vec![Layer {
+            id: 1,
+            name: "take".into(),
+            clips: vec![event(11, with(5, "aa"))],
+        }];
+        let id = track.id;
+        session.tracks.push(track);
+        session.master.inserts = vec![with(6, "aa")];
+        session.scratch_pads.push(ScratchPad {
+            id: 1,
+            name: "pad".into(),
+            parked: vec![(id, vec![event(12, with(7, "aa"))])],
+        });
+        let mut states: HashMap<InsertId, (String, String)> = [1, 2, 4, 5, 6, 7]
+            .map(|i| (i, ("aa".to_string(), format!("0{i}"))))
+            .into();
+        // Undo handed id 3 out again: it was another plugin's
+        states.insert(3, ("bb".to_string(), "03".to_string()));
+        session.keep_plugin_states(&states);
+
+        let t = &session.tracks[0];
+        let state = |s: &InsertSlot| s.state_hex.clone();
+        assert_eq!(state(t.instrument.as_ref().unwrap()).as_deref(), Some("01"));
+        assert_eq!(state(&t.inserts[0]).as_deref(), Some("02"));
+        assert_eq!(state(&t.inserts[1]), None);
+        assert_eq!(state(&t.clips[0].fx[0]).as_deref(), Some("04"));
+        assert_eq!(state(&t.layers[0].clips[0].fx[0]).as_deref(), Some("05"));
+        assert_eq!(state(&session.master.inserts[0]).as_deref(), Some("06"));
+        let parked = &session.scratch_pads[0].parked[0].1[0];
+        assert_eq!(state(&parked.fx[0]).as_deref(), Some("07"));
     }
 
     #[test]

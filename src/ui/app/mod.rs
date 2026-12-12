@@ -513,6 +513,7 @@ impl LightningDawApp {
             .copied()
             .filter(|id| !wanted.contains(id))
             .collect();
+        self.keep_states(&stale);
         self.retire_plugins(&stale);
         self.instantiate_all_session_plugins();
     }
@@ -565,6 +566,30 @@ impl LightningDawApp {
         std::thread::spawn(move || {
             let _ = tx.send(scan_plugins(&paths, &cached, &failed));
         });
+    }
+
+    /// Plugin settings are not edits: what is about to be unloaded leaves its live
+    /// settings in the song and in every undo and redo step that holds it, so
+    /// whatever brings it back finds them. Call before `retire_plugins`, except
+    /// when the song is replaced (its ids mean other plugins in the next one).
+    fn keep_states(&mut self, ids: &[InsertId]) {
+        let states: HashMap<InsertId, (String, String)> = ids
+            .iter()
+            .filter_map(|&id| {
+                let plugin = self.engine.plugins.lock().get(&id).cloned()?;
+                let plugin = plugin.lock();
+                let state = plugin.save_state_hex()?;
+                Some((id, (plugin.descriptor().cid_hex.clone(), state)))
+            })
+            .collect();
+        if states.is_empty() {
+            return;
+        }
+        let history = self.undo_stack.iter_mut().chain(&mut self.redo_stack);
+        for song in history.chain([&mut self.committed, &mut self.session]) {
+            song.keep_plugin_states(&states);
+        }
+        self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
     }
 
     fn retire_plugins(&mut self, ids: &[InsertId]) {
@@ -877,21 +902,6 @@ impl LightningDawApp {
         self.sync_editor_tabs();
     }
 
-    /// Puts the plugin's live settings into the song and the last undo step, so
-    /// that undoing its removal brings it back as it was.
-    fn keep_state_for_undo(&mut self, insert_id: InsertId) {
-        self.commit_history();
-        let Some(state) = self.plugin_state(insert_id) else {
-            return;
-        };
-        for song in [&mut self.session, &mut self.committed] {
-            if let Some(slot) = song.all_slots_mut().find(|i| i.id == insert_id) {
-                slot.state_hex = Some(state.clone());
-            }
-        }
-        self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
-    }
-
     fn close_plugin_editor(&mut self, insert_id: InsertId) {
         self.open_editors.remove(&insert_id);
         self.editor_tabs.remove(&insert_id);
@@ -1061,6 +1071,7 @@ impl LightningDawApp {
                 }
                 if let Some(old) = replaced {
                     self.engine.sync_session(&self.session);
+                    self.keep_states(&[old]);
                     self.retire_plugins(&[old]);
                 }
                 Some(ins_id)
@@ -1744,6 +1755,7 @@ impl LightningDawApp {
             .chain(event_fx)
             .map(|i| i.id)
             .collect();
+        self.keep_states(&retired_ids);
         self.retire_plugins(&retired_ids);
 
         if self.selected_track_id == id {
@@ -2140,9 +2152,9 @@ impl LightningDawApp {
                 UiAction::SavePluginDefault { insert_id } => self.save_plugin_default(insert_id),
                 UiAction::ResetPluginDefault { insert_id } => self.reset_plugin_default(insert_id),
                 UiAction::RemoveInsert { insert_id } => {
-                    self.keep_state_for_undo(insert_id);
                     self.session.remove_slot(insert_id);
                     self.engine.sync_session(&self.session);
+                    self.keep_states(&[insert_id]);
                     self.retire_plugins(&[insert_id]);
                 }
                 UiAction::MoveInsert { insert_id, delta } => {

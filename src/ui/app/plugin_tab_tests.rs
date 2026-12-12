@@ -1,5 +1,5 @@
-//! The plugin tabs' menu and saved defaults, end to end: a real app (no audio
-//! device), a real plugin window, the native menu driven by the keyboard.
+//! Plugins end to end in a real app (no audio device): the tabs' menu and saved
+//! defaults, and unsaved settings surviving undo and redo.
 
 use super::*;
 use windows_sys::Win32::Foundation::HWND;
@@ -87,18 +87,16 @@ fn rack(app: &LightningDawApp, track: TrackId) -> Vec<InsertId> {
     app.session.find_track(track).unwrap().inserts.iter().map(|s| s.id).collect()
 }
 
-#[test]
-#[ignore = "needs ValhallaPlate installed; opens its window"]
-fn tab_menu_saves_the_default_and_deletes() {
+/// The app as it starts, loading plugins but never starting the audio engine,
+/// and the plugin the tests put in it.
+fn start() -> (LightningDawApp, PluginDescriptor) {
     if std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_none() {
         std::env::set_var("LIGHTNING_DAW_UI_ONLY", "1");
     }
-    let dir = std::env::temp_dir().join(format!("ldaw-tab-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
     let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
     let mut app = LightningDawApp::new(&cc);
-    app.defaults = PluginDefaults::new(Some(dir.clone()));
-    // Plugins load as in the app; the audio engine stays unstarted
+    // The user's own defaults stay out of it
+    app.defaults = PluginDefaults::new(None);
     app.ui_only = false;
     let desc = app
         .plugin_cache
@@ -107,6 +105,16 @@ fn tab_menu_saves_the_default_and_deletes() {
         .find(|p| p.name == "ValhallaPlate")
         .cloned()
         .expect("ValhallaPlate in the plugin cache");
+    (app, desc)
+}
+
+#[test]
+#[ignore = "needs ValhallaPlate installed; opens its window"]
+fn tab_menu_saves_the_default_and_deletes() {
+    let dir = std::env::temp_dir().join(format!("ldaw-tab-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut app, desc) = start();
+    app.defaults = PluginDefaults::new(Some(dir.clone()));
     let mut track = app.session.create_track("t", TrackKind::Audio);
     track.inserts.clear();
     let track_id = track.id;
@@ -183,4 +191,195 @@ fn tab_menu_saves_the_default_and_deletes() {
 
     app.retire_all_plugins();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn settle(app: &mut LightningDawApp) {
+    assert!(app.wait_retired_released());
+    if app.instantiate_pending {
+        app.instantiate_all_session_plugins();
+    }
+}
+
+/// What a frame does after an edit.
+fn step(app: &mut LightningDawApp) {
+    app.adopt_event_fx();
+    app.engine.sync_session(&app.session);
+    app.history_dirty = true;
+    app.commit_history();
+    settle(app);
+}
+
+fn act(app: &mut LightningDawApp, action: UiAction) {
+    app.handle_actions(vec![action]);
+    step(app);
+}
+
+fn undo(app: &mut LightningDawApp) {
+    app.undo();
+    settle(app);
+}
+
+fn redo(app: &mut LightningDawApp) {
+    app.redo();
+    settle(app);
+}
+
+/// An empty song with one track of `kind`.
+fn fresh(app: &mut LightningDawApp, kind: TrackKind) -> TrackId {
+    app.retire_all_plugins();
+    settle(app);
+    app.session = Session::new_song();
+    let track = app.session.create_track("t", kind);
+    let id = track.id;
+    app.session.tracks.push(track);
+    app.event_fx_ids.clear();
+    app.engine.sync_session(&app.session);
+    app.reset_history();
+    id
+}
+
+/// An event on the track with one Event FX.
+fn add_event_fx(app: &mut LightningDawApp, track: TrackId, desc: &PluginDescriptor) -> (ClipId, InsertId) {
+    let clip = app.session.alloc_clip_id();
+    let mut event = Clip::new(clip, "e", ClipContent::Midi { notes: Vec::new() });
+    event.length = 4.0;
+    app.session.find_track_mut(track).unwrap().clips.push(event);
+    act(app, UiAction::InsertEventFx { clip, plugin: desc.clone() });
+    let fx = app.session.find_clip(clip).unwrap().1.fx[0].id;
+    (clip, fx)
+}
+
+fn add_insert(app: &mut LightningDawApp, track: TrackId, desc: &PluginDescriptor) -> InsertId {
+    act(app, UiAction::InsertPlugin { track_id: track, plugin: desc.clone() });
+    app.session.find_track(track).unwrap().inserts.last().unwrap().id
+}
+
+fn instrument_of(app: &LightningDawApp, track: TrackId) -> InsertId {
+    app.session.find_track(track).unwrap().instrument.as_ref().unwrap().id
+}
+
+/// Notes `what` when the plugin does not have the setting it should.
+fn check(failed: &mut Vec<String>, app: &LightningDawApp, what: &str, id: InsertId, param: u32, want: f32) {
+    let got = app
+        .engine
+        .plugins
+        .lock()
+        .get(&id)
+        .cloned()
+        .and_then(|i| i.lock().param_value(param));
+    if !got.is_some_and(|v| (v - want).abs() < 1e-3) {
+        failed.push(format!("{what}: {got:?}, not {want}"));
+    }
+}
+
+#[test]
+#[ignore = "needs ValhallaPlate installed"]
+fn unsaved_plugin_settings_survive_undo_and_redo() {
+    let (mut app, desc) = start();
+    // The same plugin stands in for an instrument: the slot is what matters here
+    let synth = PluginDescriptor { category: PluginCategory::Instrument, ..desc.clone() };
+    let mut failed = Vec::new();
+
+    let t = fresh(&mut app, TrackKind::Instrument);
+    let i = add_insert(&mut app, t, &desc);
+    act(&mut app, UiAction::InsertPlugin { track_id: t, plugin: synth.clone() });
+    let s = instrument_of(&app, t);
+    let (_, e) = add_event_fx(&mut app, t, &desc);
+    let param = plugin(&app, i)
+        .lock()
+        .parameters()
+        .into_iter()
+        .find(|(_, name)| name == "Mix")
+        .expect("a Mix parameter")
+        .0;
+    set_mix(&app, i, param, 0.2);
+    set_mix(&app, s, param, 0.3);
+    set_mix(&app, e, param, 0.4);
+    act(&mut app, UiAction::DeleteTrack(t));
+    assert!(app.session.tracks.is_empty() && app.engine.plugins.lock().is_empty());
+    undo(&mut app);
+    check(&mut failed, &app, "delete track, undo: insert", i, param, 0.2);
+    check(&mut failed, &app, "delete track, undo: instrument", s, param, 0.3);
+    check(&mut failed, &app, "delete track, undo: event FX", e, param, 0.4);
+
+    let t = fresh(&mut app, TrackKind::Instrument);
+    act(&mut app, UiAction::InsertPlugin { track_id: t, plugin: synth.clone() });
+    let old = instrument_of(&app, t);
+    set_mix(&app, old, param, 0.3);
+    act(&mut app, UiAction::InsertPlugin { track_id: t, plugin: synth.clone() });
+    let new = instrument_of(&app, t);
+    set_mix(&app, new, param, 0.6);
+    undo(&mut app);
+    check(&mut failed, &app, "change instrument, undo", old, param, 0.3);
+    redo(&mut app);
+    check(&mut failed, &app, "change instrument, redo", new, param, 0.6);
+
+    let t = fresh(&mut app, TrackKind::Audio);
+    let i = add_insert(&mut app, t, &desc);
+    set_mix(&app, i, param, 0.7);
+    undo(&mut app);
+    redo(&mut app);
+    check(&mut failed, &app, "add insert, undo, redo", i, param, 0.7);
+
+    let t = fresh(&mut app, TrackKind::Audio);
+    let (clip, e) = add_event_fx(&mut app, t, &desc);
+    set_mix(&app, e, param, 0.4);
+    app.session.take_clip(clip);
+    step(&mut app);
+    act(&mut app, UiAction::AddTrack(TrackKind::Audio));
+    undo(&mut app);
+    undo(&mut app);
+    check(&mut failed, &app, "delete event, other edit, undo twice", e, param, 0.4);
+
+    let t = fresh(&mut app, TrackKind::Audio);
+    let i = add_insert(&mut app, t, &desc);
+    act(&mut app, UiAction::ToggleInsertActive { insert_id: i });
+    act(&mut app, UiAction::ToggleInsertActive { insert_id: i });
+    set_mix(&app, i, param, 0.9);
+    undo(&mut app);
+    redo(&mut app);
+    check(&mut failed, &app, "activate, undo, redo", i, param, 0.9);
+
+    let t = fresh(&mut app, TrackKind::Audio);
+    let (_, e) = add_event_fx(&mut app, t, &desc);
+    set_mix(&app, e, param, 0.5);
+    app.session.scratch_pads.push(crate::model::scratch::ScratchPad {
+        id: 1,
+        name: "pad".into(),
+        parked: Vec::new(),
+    });
+    app.show_pad(Some(1));
+    settle(&mut app);
+    app.show_pad(None);
+    settle(&mut app);
+    check(&mut failed, &app, "scratch pad and back", e, param, 0.5);
+
+    let t = fresh(&mut app, TrackKind::Audio);
+    app.session.scene_recall.inserts = true;
+    app.scene_action(crate::ui::SceneAction::Add);
+    step(&mut app);
+    let i = add_insert(&mut app, t, &desc);
+    set_mix(&app, i, param, 0.5);
+    app.scene_action(crate::ui::SceneAction::Recall(0));
+    step(&mut app);
+    assert!(app.session.find_track(t).unwrap().inserts.is_empty());
+    undo(&mut app);
+    check(&mut failed, &app, "scene recall removes an insert, undo", i, param, 0.5);
+
+    // The deleted event's plugin is still loaded, until the recall unloads it
+    let t = fresh(&mut app, TrackKind::Audio);
+    let (clip, e) = add_event_fx(&mut app, t, &desc);
+    app.scene_action(crate::ui::SceneAction::Add);
+    step(&mut app);
+    set_mix(&app, e, param, 0.4);
+    app.session.take_clip(clip);
+    step(&mut app);
+    app.scene_action(crate::ui::SceneAction::Recall(0));
+    step(&mut app);
+    undo(&mut app);
+    undo(&mut app);
+    check(&mut failed, &app, "delete event, scene recall, undo", e, param, 0.4);
+
+    app.retire_all_plugins();
+    assert!(failed.is_empty(), "{failed:#?}");
 }
