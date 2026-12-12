@@ -19,6 +19,9 @@ use std::path::PathBuf;
 fn fingerprint(session: &Session) -> String {
     let mut s = session.clone();
     s.audio_config = AudioConfig::default();
+    // These counters only move forward, even when an insertion is undone.
+    s.next_track_id = 0;
+    s.next_insert_id = 0;
     // Compared on its own (`melodyne_unsaved`)
     s.melodyne_data = None;
     for t in &mut s.tracks {
@@ -395,6 +398,8 @@ mod tests {
         let saved = fingerprint(&s);
         s.find_track_mut(id).unwrap().arm = true;
         s.audio_config.buffer_size += 1;
+        s.next_track_id += 1;
+        s.next_insert_id += 1;
         assert_eq!(fingerprint(&s), saved);
         s.bpm += 1.0;
         assert_ne!(fingerprint(&s), saved);

@@ -831,8 +831,13 @@ impl Session {
             || self.return_on_stop != from.return_on_stop
             || self.loop_follows_selection != from.loop_follows_selection
             || self.melodyne_data != from.melodyne_data
+            || self.next_track_id < from.next_track_id
+            || self.next_insert_id < from.next_insert_id
             || self.next_melodyne_id < from.next_melodyne_id;
         if differs {
+            // Visibility and CC links survive undo. Never give their IDs to new objects.
+            self.next_track_id = self.next_track_id.max(from.next_track_id);
+            self.next_insert_id = self.next_insert_id.max(from.next_insert_id);
             self.melodyne_data = from.melodyne_data.clone();
             self.next_melodyne_id = self.next_melodyne_id.max(from.next_melodyne_id);
             self.hidden_tracks = from.hidden_tracks.clone();
@@ -1204,6 +1209,35 @@ mod tests {
             state_hex: None,
             deactivated: false,
         }
+    }
+
+    #[test]
+    fn undo_does_not_reuse_ids_referenced_by_settings() {
+        let mut before = Session::new_song();
+        let mut after = before.clone();
+        let mut track = after.create_track("Original", TrackKind::Audio);
+        let insert = after.alloc_insert_id();
+        track.inserts.push(slot(insert, PluginCategory::Effect));
+        let link = CcLink {
+            channel: 0,
+            cc: 7,
+            track: track.id,
+            target: ParamTarget::Plugin { insert, param: 1 },
+        };
+        after.tracks.push(track);
+        after.hidden_tracks.push(link.track);
+        after.cc_links.push(link);
+
+        before.keep_settings(&after); // Undo
+        after.keep_settings(&before); // Redo
+        assert!(after.is_hidden(link.track));
+        assert_eq!(after.cc_links, [link]);
+
+        // Branch from the undone song instead of redoing.
+        let new_track = before.create_track("Other", TrackKind::Audio);
+        assert_ne!(new_track.id, link.track);
+        assert!(!before.is_hidden(new_track.id));
+        assert_ne!(before.alloc_insert_id(), insert);
     }
 
     #[test]

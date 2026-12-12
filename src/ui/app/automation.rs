@@ -118,6 +118,38 @@ fn automated(t: &Track, target: ParamTarget) -> bool {
     t.auto_mode != AutoMode::Off && t.envelope(target).is_some_and(|e| !e.points.is_empty())
 }
 
+/// Links survive removal for undo, but only the owning track can use the target.
+fn target_track(session: &Session, (id, target): Key) -> Option<&Track> {
+    let t = session.find_track(id)?;
+    match target {
+        ParamTarget::Plugin { insert, .. } if !t.plugin_slots().any(|i| i.id == insert) => None,
+        _ => Some(t),
+    }
+}
+
+fn linked_controls(session: &Session) -> Vec<(u8, u8)> {
+    session
+        .cc_links
+        .iter()
+        .filter(|l| target_track(session, (l.track, l.target)).is_some())
+        .map(|l| (l.channel, l.cc))
+        .collect()
+}
+
+fn controller_links(session: &Session, channel: u8, cc: u8) -> Vec<CcLink> {
+    session
+        .cc_links
+        .iter()
+        .filter(|l| l.channel == channel && l.cc == cc)
+        .filter(|l| target_track(session, (l.track, l.target)).is_some())
+        .copied()
+        .collect()
+}
+
+fn held_write_track(session: &Session, key: Key) -> Option<&Track> {
+    target_track(session, key).filter(|t| t.auto_mode.writes())
+}
+
 fn put(session: &mut Session, key: Key, points: Vec<Point>) {
     if let Some(e) = session
         .find_track_mut(key.0)
@@ -131,6 +163,12 @@ impl LightningDawApp {
     /// Before the frame is drawn: takes in plugin editors and controllers, and
     /// moves the faders to what their envelopes play.
     pub(super) fn automation_begin(&mut self) {
+        // Removing a plugin can interrupt a gesture before it sends its end event.
+        let a = &mut self.automation;
+        let session = &self.session;
+        a.held.retain(|&key, _| target_track(session, key).is_some());
+        a.writers.retain(|&key, _| target_track(session, key).is_some());
+        a.current = a.current.filter(|&key| target_track(session, key).is_some());
         self.plugin_touches();
         self.controller_input();
         let pos = self.engine.transport_position();
@@ -196,12 +234,7 @@ impl LightningDawApp {
             self.engine.held_params = live;
             a.changed = true;
         }
-        let linked: Vec<(u8, u8)> = session
-            .cc_links
-            .iter()
-            .filter(|l| session.find_track(l.track).is_some())
-            .map(|l| (l.channel, l.cc))
-            .collect();
+        let linked = linked_controls(session);
         if linked != a.linked {
             self.midi.set_linked(linked.iter().copied());
             a.linked = linked;
@@ -292,14 +325,7 @@ impl LightningDawApp {
         let until = Instant::now() + HOLD;
         for (channel, cc, value) in self.midi.controls() {
             self.automation.last_cc = Some((channel, cc));
-            let links: Vec<CcLink> = self
-                .session
-                .cc_links
-                .iter()
-                .filter(|l| l.channel == channel && l.cc == cc)
-                .copied()
-                .collect();
-            for link in links {
+            for link in controller_links(&self.session, channel, cc) {
                 let key = (link.track, link.target);
                 let mut before = value;
                 match link.target {
@@ -364,10 +390,10 @@ impl LightningDawApp {
         // Passes that start now: (control, value to write, value before)
         let mut starting = Vec::new();
         for (&key, hold) in &self.automation.held {
-            let Some(t) = self.session.find_track(key.0) else {
+            let Some(t) = held_write_track(&self.session, key) else {
                 continue;
             };
-            if !t.auto_mode.writes() || self.automation.writers.contains_key(&key) {
+            if self.automation.writers.contains_key(&key) {
                 continue;
             }
             let (value, before) = match t.lane_value(key.1) {
@@ -387,6 +413,7 @@ impl LightningDawApp {
                 let key = (t.id, e.target);
                 if self.automation.writers.contains_key(&key)
                     || self.automation.held.contains_key(&key)
+                    || target_track(&self.session, key).is_none()
                 {
                     continue;
                 }
@@ -505,6 +532,9 @@ impl LightningDawApp {
     /// knob stands.
     pub(super) fn add_automation(&mut self, track: TrackId, insert: InsertId, param: u32) {
         let target = ParamTarget::Plugin { insert, param };
+        if target_track(&self.session, (track, target)).is_none() {
+            return;
+        }
         let name = self.parameter_name(target);
         let value = self.plugin_value(insert, param);
         let Some(t) = self.session.find_track_mut(track) else {
@@ -596,7 +626,7 @@ impl LightningDawApp {
         let Some((track, target)) = self
             .automation
             .current
-            .filter(|k| self.session.find_track(k.0).is_some_and(|t| t.has_timeline()))
+            .filter(|&key| target_track(&self.session, key).is_some_and(Track::has_timeline))
         else {
             self.status_message = "先にフェーダーかつまみを動かしてください".to_string();
             return;
@@ -615,7 +645,11 @@ impl LightningDawApp {
     /// Links the controller moved last to the control touched last; the same
     /// pair again takes the link away.
     fn assign_parameter(&mut self) {
-        let Some((track, target)) = self.automation.current else {
+        let Some((track, target)) = self
+            .automation
+            .current
+            .filter(|&key| target_track(&self.session, key).is_some())
+        else {
             self.status_message = "先に割り当てたいつまみを動かしてください".to_string();
             return;
         };
@@ -649,4 +683,68 @@ impl LightningDawApp {
             self.status_message = format!("CC {} → {} / {}", cc, track, name);
         }
     }
+}
+
+#[test]
+fn removed_insert_stops_intercepting_cc_and_writing_held_input() {
+    use crate::model::plugin::{PluginCategory, PluginDescriptor};
+    use crate::model::session::{InsertSlot, TrackKind};
+
+    let mut song = Session::new_song();
+    let mut track = song.create_track("Audio", TrackKind::Audio);
+    track.auto_mode = AutoMode::Touch;
+    let insert = song.alloc_insert_id();
+    track.inserts.push(InsertSlot {
+        id: insert,
+        plugin: PluginDescriptor {
+            name: "FX".into(),
+            category: PluginCategory::Effect,
+            vendor: String::new(),
+            subcategories: String::new(),
+            cid_hex: String::new(),
+            path: Default::default(),
+            binary_path: Default::default(),
+            format: Default::default(),
+        },
+        enabled: true,
+        state_hex: None,
+        deactivated: false,
+    });
+    let target = ParamTarget::Plugin { insert, param: 1 };
+    let key = (track.id, target);
+    song.cc_links.push(CcLink {
+        channel: 0,
+        cc: 7,
+        track: track.id,
+        target,
+    });
+    song.tracks.push(track);
+    let mut undo = song.clone();
+
+    let active = |s: &Session| {
+        (
+            linked_controls(s).contains(&(0, 7)),
+            !controller_links(s, 0, 7).is_empty(),
+            held_write_track(s, key).is_some(),
+        )
+    };
+    assert_eq!(active(&song), (true, true, true));
+    song.remove_slot(insert);
+    assert_eq!(active(&song), (false, false, false));
+    undo.keep_settings(&song);
+    assert_eq!(active(&undo), (true, true, true));
+
+    // An insert on another track is not the target either.
+    let mut other = song.create_track("Other", TrackKind::Audio);
+    other.inserts = undo.tracks[0].inserts.clone();
+    song.tracks.push(other);
+    assert_eq!(active(&song), (false, false, false));
+    for target in [ParamTarget::Volume, ParamTarget::Pan] {
+        song.cc_links[0].target = target;
+        assert_eq!(linked_controls(&song), [(0, 7)]);
+        assert_eq!(controller_links(&song, 0, 7), song.cc_links);
+        assert!(held_write_track(&song, (key.0, target)).is_some());
+    }
+    song.tracks.clear();
+    assert_eq!(active(&song), (false, false, false));
 }
