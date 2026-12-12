@@ -1,13 +1,20 @@
 //! Painting the editor: the note area, the keys, the lanes' chrome, the ruler and the cursors.
 
 use super::view::{NoteArea, Panes, RollView};
-use super::{is_black, note_name, EditorState, OnionNote, RollPalette, VelStroke, LANE_GAP};
+use super::{is_black, note_name, pitch_class_name, EditorState, OnionNote, RollPalette, VelStroke, LANE_GAP};
 use crate::model::session::{MidiNote, BEATS_PER_BAR};
 use crate::model::track_notes::PartSpan;
 use crate::theme::{mix_color, octave_tint, velocity_color, NoteColors, S1Colors};
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::Tool;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
+
+/// The least height of a note that has its name written in it, px
+const NAME_MIN_H: f32 = 8.0;
+/// The largest font of the names in the notes
+const NAME_MAX_FONT: f32 = 11.0;
+/// Px kept free left and right of a name, inside the note
+const NAME_PAD: f32 = 2.5;
 
 /// How the notes are colored: by their velocity, or in the track's color.
 #[derive(Clone, Copy)]
@@ -181,6 +188,7 @@ fn own_and_onion_notes(
             },
             StrokeKind::Inside,
         );
+        note_label(gp, r, n.pitch, fill);
         if st.erasing.contains(&i) {
             gp.rect_filled(
                 r,
@@ -192,6 +200,41 @@ fn own_and_onion_notes(
         if !selected && st.selected.focus() == Some(i) {
             dashed_outline(gp, r.expand(1.0));
         }
+    }
+}
+
+/// The pitch name at the left end of a note; nothing when the note is too small for it.
+fn note_label(gp: &Painter, r: Rect, pitch: u8, fill: Color32) {
+    // The height comes out of float positions: a hair under still counts
+    if r.height() < NAME_MIN_H - 0.01 {
+        return;
+    }
+    let color = name_color(fill);
+    let font = FontId::proportional(r.height().min(NAME_MAX_FONT));
+    let galley = gp.layout_no_wrap(pitch_class_name(pitch).to_owned(), font, color);
+    // The box of the glyphs themselves (with a little margin around them): the line box has
+    // much more room above and below. A capital is lower than the font size, so the height
+    // is settled by NAME_MIN_H
+    let ink = galley.mesh_bounds;
+    if ink.width() + 2.0 * NAME_PAD > r.width() {
+        return;
+    }
+    let pos = Pos2::new(r.left() + NAME_PAD - ink.left(), r.center().y - ink.center().y);
+    gp.with_clip_rect(r).galley(pos, galley, color);
+}
+
+/// Dark or light text, whichever stands out more from a note of this fill.
+pub(super) fn name_color(fill: Color32) -> Color32 {
+    let luminance = |c: Color32| {
+        let c = egui::Rgba::from(c);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    };
+    let (dark, light) = (Color32::from_rgb(22, 24, 30), Color32::from_rgb(240, 242, 246));
+    let l = luminance(fill) + 0.05;
+    if l / (luminance(dark) + 0.05) >= (luminance(light) + 0.05) / l {
+        dark
+    } else {
+        light
     }
 }
 

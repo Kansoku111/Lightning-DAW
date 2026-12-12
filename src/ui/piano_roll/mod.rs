@@ -643,12 +643,17 @@ impl EditorState {
     }
 }
 
-/// Studio One numbering: middle C (60) is C3.
-pub fn note_name(pitch: u8) -> String {
+/// The name of a pitch without its octave, sharps only.
+fn pitch_class_name(pitch: u8) -> &'static str {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
-    format!("{}{}", NAMES[(pitch % 12) as usize], pitch as i32 / 12 - 2)
+    NAMES[(pitch % 12) as usize]
+}
+
+/// Studio One numbering: middle C (60) is C3.
+pub fn note_name(pitch: u8) -> String {
+    format!("{}{}", pitch_class_name(pitch), pitch as i32 / 12 - 2)
 }
 
 fn is_black(pitch: u8) -> bool {

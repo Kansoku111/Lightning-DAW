@@ -1,4 +1,5 @@
 use super::lanes::*;
+use super::paint::name_color;
 use super::*;
 use crate::model::controls::Lane;
 use crate::model::pen;
@@ -768,4 +769,24 @@ fn cancelling_a_range_dragged_on_the_ruler_stops_it_following_the_pointer() {
     ed.step(vec![pointer_at(further)]);
     ed.step(vec![button(further, false)]);
     assert_eq!(ed.st.area.map(|a| (a.start, a.end)), Some((1.0, 3.0)));
+}
+
+#[test]
+fn pitch_class_names_are_sharps_without_an_octave() {
+    let cases = [(60, "C"), (61, "C#"), (63, "D#"), (66, "F#"), (70, "A#"), (71, "B"), (72, "C"), (0, "C"), (127, "G")];
+    for (pitch, name) in cases {
+        assert_eq!(pitch_class_name(pitch), name, "pitch {pitch}");
+    }
+    // The names with an octave are unchanged
+    assert_eq!((note_name(0), note_name(60), note_name(127)), ("C-2".into(), "C3".into(), "G8".into()));
+}
+
+#[test]
+fn note_names_are_dark_on_light_notes_and_light_on_dark_ones() {
+    let is_dark = |fill: Color32| name_color(fill).r() < 128;
+    assert!((1..=127u8).all(|v| is_dark(crate::theme::velocity_color(v))));
+    assert!(is_dark(Color32::WHITE));
+    assert!(!is_dark(Color32::BLACK));
+    // A soft note in the track's color, or one left outside its part
+    assert!(!is_dark(Color32::from_rgb(100, 72, 52)));
 }

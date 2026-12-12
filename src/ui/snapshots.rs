@@ -197,6 +197,39 @@ fn piano_roll_snapshots() {
     h.state_mut().st.note_colors = NoteColors::Track;
     let track = render(&mut h);
     save(&track, "piano_roll_track.png");
+
+    // The names in the notes: sixteenths and thirty-seconds beside soft and loud notes, then
+    // with lower rows and zoomed out
+    let lead = h.state_mut().session.tracks.iter_mut().find(|t| t.id == 1).expect("the lead");
+    let ClipContent::Midi { notes: part } = &mut lead.clips[0].content else { panic!("a MIDI part") };
+    part.extend(notes(&[
+        (68, 0.0, 0.25, 100),
+        (70, 0.25, 0.25, 100),
+        (71, 0.5, 0.125, 100),
+        (69, 0.75, 0.125, 100),
+        (67, 1.0, 1.0, 1),
+        (66, 2.0, 1.0, 24),
+        (68, 3.0, 1.0, 127),
+    ]));
+    let names = render(&mut h);
+    save(&names, "piano_roll_names.png");
+
+    for (row_h, ppb, name) in [(12.0, 76.0, "default"), (10.0, 40.0, "low"), (7.0, 24.0, "small")] {
+        let st = &mut h.state_mut().st;
+        st.row_h = row_h;
+        st.px_per_beat = ppb;
+        st.center_on_pitch(72);
+        let image = render(&mut h);
+        save(&image, &format!("piano_roll_names_{name}.png"));
+    }
+
+    h.state_mut().st.note_colors = NoteColors::Velocity;
+    let st = &mut h.state_mut().st;
+    st.row_h = 12.0;
+    st.px_per_beat = 76.0;
+    st.center_on_pitch(72);
+    let image = render(&mut h);
+    save(&image, "piano_roll_names_default_velocity.png");
 }
 
 // ---- Arrangement ----

@@ -576,14 +576,14 @@ pub enum NoteColors {
 /// Lightness and chroma of the velocity colors (OKLCH): bright enough for the roll's gray
 /// rows and calm; only the hue moves with the velocity.
 const VELOCITY_L: f32 = 0.74;
-const VELOCITY_C: f32 = 0.10;
+const VELOCITY_C: f32 = 0.085;
 /// Hue (degrees) of the softest and of the loudest note: blue .. red through green and yellow
 const VELOCITY_HUE_SOFT: f32 = 255.0;
 const VELOCITY_HUE_LOUD: f32 = 30.0;
 
 /// How much color the roll's background rows take, and where the octaves' hues start and how
 /// far they step (11 octaves, MIDI 0..=127, go once around the wheel)
-const OCTAVE_TINT_C: f32 = 0.05;
+const OCTAVE_TINT_C: f32 = 0.0375;
 const OCTAVE_HUE0: f32 = 40.0;
 const OCTAVE_HUE_STEP: f32 = 360.0 / 11.0;
 
@@ -1777,7 +1777,7 @@ mod note_color_tests {
             let c = velocity_color(v);
             let (l, chroma, _) = oklch(c);
             assert!((l - VELOCITY_L).abs() <= 0.02, "{v}: L {l}");
-            assert!((0.07..=VELOCITY_C + 0.01).contains(&chroma), "{v}: C {chroma}");
+            assert!((0.06..=VELOCITY_C + 0.01).contains(&chroma), "{v}: C {chroma}");
             // Far lighter than the roll's gray rows (about 50-70 of 255)
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
             assert!(luma >= 120.0, "{v}: {luma}");
@@ -1793,7 +1793,7 @@ mod note_color_tests {
             for pitch in 0..=127u8 {
                 let (l, c, _) = oklch(octave_tint(row, pitch));
                 assert!((l - l0).abs() <= 0.006, "{row:?} {pitch}: L {l} vs {l0}");
-                assert!((0.035..=0.065).contains(&c), "{pitch}: C {c}");
+                assert!((0.028..=0.048).contains(&c), "{pitch}: C {c}");
             }
         }
     }
