@@ -119,7 +119,7 @@ pub struct CcLink {
     pub target: ParamTarget,
 }
 
-/// The envelope at `beat`; None without points.
+/// The envelope at `beat` (the right side of a step); None without points.
 pub fn value_at(points: &[Point], beat: f64) -> Option<f32> {
     let after = points.partition_point(|p| p.beat <= beat);
     match (after.checked_sub(1).map(|i| points[i]), points.get(after)) {
@@ -130,6 +130,15 @@ pub fn value_at(points: &[Point], beat: f64) -> Option<f32> {
             let t = ((beat - a.beat) / (b.beat - a.beat)) as f32;
             Some(a.value + (b.value - a.value) * t)
         }
+    }
+}
+
+/// The value approaching `beat` from the left, before any step there.
+fn value_before(points: &[Point], beat: f64) -> Option<f32> {
+    let first = points.partition_point(|p| p.beat < beat);
+    match points.get(first) {
+        Some(p) if p.beat == beat => Some(p.value),
+        _ => value_at(points, beat),
     }
 }
 
@@ -199,7 +208,7 @@ impl Writer {
             .filter(|p| p.beat < self.from)
             .copied()
             .collect();
-        if let Some(v) = value_at(&self.original, self.from) {
+        if let Some(v) = value_before(&self.original, self.from) {
             out.push(point(self.from, v));
         }
         out.extend_from_slice(&self.trail);
@@ -241,7 +250,7 @@ impl Transform {
     }
 
     pub fn apply(&self, base: &[Point]) -> Vec<Point> {
-        let (Some(first), Some(last)) = (value_at(base, self.start), value_at(base, self.end))
+        let (Some(first), Some(last)) = (value_at(base, self.start), value_before(base, self.end))
         else {
             return base.to_vec();
         };
@@ -260,11 +269,11 @@ impl Transform {
         let until = self.end.max(self.new_end);
         let mut out: Vec<Point> = base.iter().filter(|p| p.beat < from).copied().collect();
         // Outside the box the envelope stays as it was, up to its edges
-        if let Some(v) = value_at(base, from) {
+        if let Some(v) = value_before(base, from) {
             out.push(point(from, v));
-        }
-        if self.new_start > from {
-            out.push(point(self.new_start, first));
+            if self.new_start > from {
+                out.push(point(self.new_start, v));
+            }
         }
         out.push(map(self.start, first));
         out.extend(
@@ -273,10 +282,10 @@ impl Transform {
                 .map(|p| map(p.beat, p.value)),
         );
         out.push(map(self.end, last));
-        if self.new_end < until {
-            out.push(point(self.new_end, last));
-        }
         if let Some(v) = value_at(base, until) {
+            if self.new_end < until {
+                out.push(point(self.new_end, v));
+            }
             out.push(point(until, v));
         }
         out.extend(base.iter().filter(|p| p.beat > until));
@@ -286,7 +295,7 @@ impl Transform {
 
 /// Removes the time `start..end`; what follows moves left.
 fn delete_time(points: &mut Vec<Point>, start: f64, end: f64) {
-    let (Some(before), Some(after)) = (value_at(points, start), value_at(points, end)) else {
+    let (Some(before), Some(after)) = (value_before(points, start), value_at(points, end)) else {
         return;
     };
     let mut out: Vec<Point> = points.iter().filter(|p| p.beat < start).copied().collect();
@@ -305,10 +314,13 @@ fn delete_time(points: &mut Vec<Point>, start: f64, end: f64) {
 
 /// Inserts empty time at `at`, holding the value over it.
 fn insert_time(points: &mut Vec<Point>, at: f64, length: f64) {
-    let Some(value) = value_at(points, at) else {
+    let (Some(before), Some(value)) = (value_before(points, at), value_at(points, at)) else {
         return;
     };
     let mut out: Vec<Point> = points.iter().filter(|p| p.beat < at).copied().collect();
+    if before != value {
+        out.push(point(at, before));
+    }
     out.push(point(at, value));
     out.push(point(at + length, value));
     out.extend(
@@ -586,6 +598,34 @@ mod tests {
         delete_time(&mut e, 4.0, 8.0);
         assert_eq!(value_at(&e, 2.0), Some(0.5));
         assert_eq!(value_at(&e, 6.0), Some(0.5));
+    }
+
+    #[test]
+    fn time_edits_at_a_step_preserve_the_envelope_before_it() {
+        let mut e = line(&[(0.0, 0.0), (4.0, 0.0), (8.0, 1.0), (12.0, 1.0)]);
+        delete_time(&mut e, 4.0, 8.0); // A step at beat 4
+        assert_eq!(value_at(&e, 2.0), Some(0.0));
+        let mut inserted = e.clone();
+        insert_time(&mut inserted, 4.0, 4.0);
+        delete_time(&mut e, 4.0, 8.0);
+        assert_eq!((value_at(&inserted, 2.0), value_at(&e, 2.0)), (Some(0.0), Some(0.0)));
+        assert_eq!(value_at(&inserted, 6.0), Some(1.0));
+        assert_eq!(value_at(&e, 4.0), Some(1.0));
+    }
+
+    #[test]
+    fn writing_or_transforming_at_a_step_preserves_its_left_side() {
+        let e = line(&[(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (8.0, 1.0)]);
+        let mut writer = Writer::new(&e, 4.0);
+        writer.push(4.0, 0.25);
+        // The line is flat before beat 4, including when either edge of the box is on the step.
+        let edited = [
+            writer.points(None),
+            Transform::new(4.0, 8.0).apply(&e),
+            Transform::new(0.0, 4.0).apply(&e),
+        ];
+        assert_eq!(edited.each_ref().map(|p| value_at(p, 2.0)), [Some(0.0); 3]);
+        assert_eq!(edited.map(|p| value_at(&p, 4.0)), [Some(0.25), Some(1.0), Some(1.0)]);
     }
 
     #[test]

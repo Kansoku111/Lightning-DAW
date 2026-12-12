@@ -216,6 +216,7 @@ impl Session {
             .filter_map(|id| self.take_clip(*id))
             .collect();
         let mut sources: Vec<TrackId> = from.iter().map(|o| o.1).collect();
+        sources.sort_unstable();
         sources.dedup();
         for track in sources {
             let gaps: Vec<(f64, f64)> = from
@@ -299,6 +300,20 @@ mod tests {
         s.find_clip_mut(ids[1]).unwrap().length = 5.0;
         s.ripple_trim(&[(ids[0], 4.0), (ids[1], 9.0)]);
         assert_eq!(layout(&s), [(0.0, 6.0), (7.0, 5.0), (14.0, 2.0)]);
+    }
+
+    #[test]
+    fn ripple_move_closes_each_source_track_once_in_any_selection_order() {
+        let (mut s, ids) = song(&[(0.0, 4.0), (0.0, 4.0), (4.0, 4.0), (8.0, 4.0), (12.0, 4.0)]);
+        let mut other = s.create_track("b", TrackKind::Instrument);
+        let (a, b) = (s.tracks[0].id, other.id);
+        other.clips.push(s.take_clip(ids[1]).unwrap().1);
+        s.tracks.push(other);
+
+        // Ctrl-click A, B, A and move the selection to beat 16.
+        s.shift_events(&ids[..3], 16.0);
+        s.ripple_drop(&[(ids[0], a, 0.0), (ids[1], b, 0.0), (ids[2], a, 4.0)]);
+        assert_eq!(layout(&s), [(0.0, 4.0), (4.0, 4.0), (16.0, 4.0), (20.0, 4.0)]);
     }
 
     #[test]
