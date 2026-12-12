@@ -61,13 +61,18 @@ impl Session {
             };
             copy.id = self.alloc_clip_id();
             copy.start += last - first;
-            copy.shared = None;
             if shared && copy.is_midi() {
-                let group = self.find_clip(id).and_then(|(_, c)| c.shared).unwrap_or(id);
+                let group = copy.shared.unwrap_or_else(|| {
+                    // After separation or a split, the old copies may still use this id.
+                    let taken = self.tracks.iter().flat_map(|t| &t.clips).any(|c| c.shared == Some(id));
+                    if taken { copy.id } else { id }
+                });
                 copy.shared = Some(group);
                 if let Some(c) = self.find_clip_mut(id) {
                     c.shared = Some(group);
                 }
+            } else {
+                copy.shared = None;
             }
             made.push(copy.id);
             if let Some(t) = self.find_track_mut(tid) {
@@ -491,6 +496,34 @@ mod tests {
         s.separate_shared(&copies);
         assert!(s.find_clip(ids[0]).unwrap().1.shared.is_none());
         assert!(s.find_clip(copies[0]).unwrap().1.shared.is_none());
+    }
+
+    #[test]
+    fn resharing_the_original_keeps_the_old_copies_independent() {
+        let (mut s, ids) = song();
+        let a = ids[1];
+        let note = MidiNote::new(60, 0.0, 1.0, 90);
+        let cc = Control { lane: controls::Lane::Cc(1), beat: 0.5, value: 80 };
+        let part = s.find_clip_mut(a).unwrap();
+        part.content = ClipContent::Midi { notes: vec![note] };
+        part.controls.push(cc);
+        let b = s.duplicate_events(&[a], true)[0];
+        let c = s.duplicate_events(&[b], true)[0];
+        s.separate_shared(&[a]);
+        s.shift_events(&[a], 8.0);
+        let d = s.duplicate_events(&[a], true)[0];
+
+        let edited = s.find_clip_mut(d).unwrap();
+        edited.content = ClipContent::Midi { notes: Vec::new() };
+        edited.controls.clear();
+        s.sync_shared(d);
+        let original = s.find_clip(a).unwrap().1;
+        assert!(original.played_notes().is_empty() && original.controls.is_empty());
+        for id in [b, c] {
+            let old = s.find_clip(id).unwrap().1;
+            assert_eq!(old.played_notes(), [note]);
+            assert_eq!(old.controls, [cc]);
+        }
     }
 
     #[test]

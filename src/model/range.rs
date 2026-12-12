@@ -73,20 +73,28 @@ impl Session {
     /// Copies of what is inside the ranges; the song stays as it is.
     pub fn copy_ranges(&self, ranges: &[TimeRange]) -> Vec<(TrackId, Clip)> {
         let mut out = Vec::new();
-        for r in ranges {
-            for id in self.events_across(r.track, r.start, r.end) {
-                let Some((_, clip)) = self.find_clip(id) else {
-                    continue;
-                };
-                let mut piece = clip.clone();
-                // The ids of the pieces are given when they are pasted
-                if let Some((_, right)) = piece.split(r.start, self.bpm, id) {
-                    piece = right;
+        for track in &self.tracks {
+            let spans = joined(
+                ranges
+                    .iter()
+                    .filter(|r| r.track == track.id)
+                    .map(|r| (r.start, r.end)),
+            );
+            for (start, end) in spans.into_iter().rev() {
+                for clip in &track.clips {
+                    if clip.start >= end - EPS || clip.end() <= start + EPS {
+                        continue;
+                    }
+                    let mut piece = clip.clone();
+                    // The ids of the pieces are given when they are pasted
+                    if let Some((_, right)) = piece.split(start, self.bpm, clip.id) {
+                        piece = right;
+                    }
+                    if let Some((left, _)) = piece.split(end, self.bpm, clip.id) {
+                        piece = left;
+                    }
+                    out.push((track.id, piece));
                 }
-                if let Some((left, _)) = piece.split(r.end, self.bpm, id) {
-                    piece = left;
-                }
-                out.push((r.track, piece));
             }
         }
         out
@@ -290,6 +298,36 @@ mod tests {
         assert_eq!(s.split_ranges(&r).len(), 2);
         assert_eq!(layout(&s, a), [(0.0, 2.0), (2.0, 2.0), (4.0, 2.0), (6.0, 2.0)]);
         assert_eq!(layout(&s, b).len(), 2);
+    }
+
+    #[test]
+    fn copying_overlapping_ranges_counts_each_note_once_per_track() {
+        let (s, [a, b]) = song();
+        let copied = s.copy_ranges(&[
+            range(a, 0.0, 3.0),
+            range(b, 2.0, 3.0),
+            range(a, 2.0, 4.0),
+            range(a, 6.0, 7.0),
+        ]);
+        let beats = |track| {
+            let mut beats = Vec::new();
+            for (t, clip) in &copied {
+                if *t == track {
+                    beats.extend(clip.played_notes().iter().map(|n| clip.start + n.start));
+                }
+            }
+            beats.sort_by(f64::total_cmp);
+            beats
+        };
+        assert_eq!(beats(a), [0.0, 1.0, 2.0, 3.0, 6.0]);
+        assert_eq!(beats(b), [2.0]);
+    }
+
+    #[test]
+    fn duplicating_overlapping_ranges_does_not_stack_events() {
+        let (mut s, [a, _]) = song();
+        s.duplicate_ranges(&[range(a, 0.0, 5.0), range(a, 3.0, 8.0)], false);
+        assert_eq!(layout(&s, a), [(0.0, 4.0), (4.0, 4.0), (8.0, 4.0), (12.0, 4.0)]);
     }
 
     #[test]
