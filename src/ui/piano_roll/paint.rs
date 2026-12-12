@@ -7,7 +7,8 @@ use crate::model::track_notes::PartSpan;
 use crate::theme::{mix_color, octave_tint, velocity_color, NoteColors, S1Colors};
 use crate::ui::arrange::{dashed_outline, paint_ruler_numbers};
 use crate::ui::Tool;
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
+use egui::emath::GuiRounding;
+use egui::{Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 
 /// The least height of a note that has its name written in it, px
 const NAME_MIN_H: f32 = 8.0;
@@ -15,6 +16,11 @@ const NAME_MIN_H: f32 = 8.0;
 const NAME_MAX_FONT: f32 = 11.0;
 /// Px kept free left and right of a name, inside the note
 const NAME_PAD: f32 = 2.5;
+/// The smallest note that gets bevel edges and a shadow, px
+const BEVEL_MIN_W: f32 = 6.0;
+const BEVEL_MIN_H: f32 = 7.0;
+/// How dark the shadow under a note is
+const SHADOW_ALPHA: u8 = 90;
 
 /// How the notes are colored: by their velocity, or in the track's color.
 #[derive(Clone, Copy)]
@@ -154,6 +160,10 @@ fn own_and_onion_notes(
             gp.rect_stroke(r, crate::theme::rad(1), Stroke::new(1.0_f32, *color), egui::StrokeKind::Inside);
         }
     }
+    // All shadows first, so none of them falls on top of a neighboring note
+    for r in notes.iter().map(|n| view.note_rect(n)).filter(|r| r.intersects(grid)) {
+        note_shadow(gp, r);
+    }
     for (i, n) in notes.iter().enumerate() {
         let r = view.note_rect(n);
         if !r.intersects(grid) {
@@ -177,17 +187,8 @@ fn own_and_onion_notes(
         if selected {
             fill = mix_color(fill, Color32::WHITE, 0.35);
         }
-        gp.rect_filled(r, crate::theme::rad(1), fill);
-        gp.rect_stroke(
-            r,
-            crate::theme::rad(1),
-            if selected {
-                Stroke::new(1.0_f32, Color32::WHITE)
-            } else {
-                Stroke::new(1.0_f32, mix_color(fill, Color32::BLACK, 0.45))
-            },
-            StrokeKind::Inside,
-        );
+        let outline = if selected { Color32::WHITE } else { mix_color(fill, Color32::BLACK, 0.45) };
+        note_body(gp, r, fill, outline);
         note_label(gp, r, n.pitch, fill);
         if st.erasing.contains(&i) {
             gp.rect_filled(
@@ -201,6 +202,62 @@ fn own_and_onion_notes(
             dashed_outline(gp, r.expand(1.0));
         }
     }
+}
+
+/// Whether a note is large enough to be raised off the roll; a smaller one stays flat, the
+/// edges and the shadow would crowd it out.
+fn is_raised(r: Rect) -> bool {
+    // The size comes out of float positions: a hair under still counts
+    r.width() >= BEVEL_MIN_W - 0.01 && r.height() >= BEVEL_MIN_H - 0.01
+}
+
+/// The faint shadow under a raised note, 1 px down and to the right.
+fn note_shadow(gp: &Painter, r: Rect) {
+    if is_raised(r) {
+        gp.rect_filled(r.translate(Vec2::splat(1.0)), crate::theme::rad(1), Color32::from_black_alpha(SHADOW_ALPHA));
+    }
+}
+
+/// A note's fill and outline; a raised one is a little lighter at the top than at the bottom,
+/// with a lit edge at the top and left and a shaded one at the bottom and right.
+fn note_body(gp: &Painter, r: Rect, fill: Color32, outline: Color32) {
+    let z = CornerRadius::ZERO;
+    // The gradient's mesh is not snapped to pixels by egui, so the whole note is snapped here
+    let raised = is_raised(r);
+    let r = if raised { r.round_to_pixels(gp.pixels_per_point()) } else { r };
+    gp.rect_filled(r, crate::theme::rad(1), fill);
+    if raised {
+        let inner = r.shrink(1.0);
+        let mut mesh = Mesh::default();
+        let (top, bottom) = (mix_color(fill, Color32::WHITE, 0.08), mix_color(fill, Color32::BLACK, 0.08));
+        for (pos, color) in [
+            (inner.left_top(), top),
+            (inner.right_top(), top),
+            (inner.right_bottom(), bottom),
+            (inner.left_bottom(), bottom),
+        ] {
+            mesh.colored_vertex(pos, color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        gp.add(mesh);
+
+        let edge = |min: Pos2, max: Pos2, color: Color32| {
+            gp.rect_filled(Rect::from_min_max(min, max), z, color);
+        };
+        // Top, then left
+        edge(inner.min, Pos2::new(inner.right() - 1.0, inner.top() + 1.0), mix_color(fill, Color32::WHITE, 0.4));
+        edge(
+            Pos2::new(inner.left(), inner.top() + 1.0),
+            Pos2::new(inner.left() + 1.0, inner.bottom() - 1.0),
+            mix_color(fill, Color32::WHITE, 0.2),
+        );
+        // Bottom, then right
+        let shade = mix_color(fill, Color32::BLACK, 0.25);
+        edge(Pos2::new(inner.left(), inner.bottom() - 1.0), inner.max, shade);
+        edge(Pos2::new(inner.right() - 1.0, inner.top()), Pos2::new(inner.right(), inner.bottom() - 1.0), shade);
+    }
+    gp.rect_stroke(r, crate::theme::rad(1), Stroke::new(1.0_f32, outline), StrokeKind::Inside);
 }
 
 /// The pitch name at the left end of a note; nothing when the note is too small for it.
