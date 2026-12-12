@@ -10,16 +10,20 @@
 //! PNGs go to `LIGHTNING_DAW_SNAPSHOT_DIR`, or `target/ui-snapshots` when it is not set.
 //! Add a new picture by building a state, calling `Shot::render` and `save`.
 
+use crate::audio::media::AudioPool;
 use crate::audio::{AudioEngine, MeterLevels};
+use crate::model::markers::Marker;
+use crate::model::range::TimeRange;
 use crate::model::session::{
     Clip, ClipContent, InsertId, MidiNote, Session, Track, TrackId, TrackKind,
 };
 use crate::model::track_notes::NoteRef;
 use crate::theme::{set_look, Look, NoteColors, Skin, UiFont};
+use crate::ui::arrange::{draw_arrange, ArrangeCtx, ArrangeState};
 use crate::ui::console::{draw_console, ConsoleState};
 use crate::ui::piano_roll::{draw_piano_roll, EditorState};
 use crate::ui::selection::Selection;
-use crate::ui::UiAction;
+use crate::ui::{Tool, UiAction};
 use egui::{CentralPanel, Frame, Vec2};
 use egui_kittest::Harness;
 use std::collections::{HashMap, HashSet};
@@ -191,6 +195,96 @@ fn piano_roll_snapshots() {
     h.state_mut().st.note_colors = NoteColors::Track;
     let track = render(&mut h);
     save(&track, "piano_roll_track.png");
+}
+
+// ---- Arrangement ----
+
+struct ArrangeDemo {
+    session: Session,
+    st: ArrangeState,
+    pool: AudioPool,
+    tracks: Selection<TrackId>,
+    dragging: Option<crate::model::plugin::PluginDescriptor>,
+    open_editors: HashSet<InsertId>,
+    actions: Vec<UiAction>,
+}
+
+/// Three tracks with parts, one part selected, a time range on the bass, the loop on,
+/// a marker (so the marker lane shows) and an audio track without events.
+fn arrange_state() -> ArrangeDemo {
+    let mut session = Session::new_song();
+    let riff = notes(&[(48, 0.0, 0.5, 90), (52, 0.5, 0.5, 90), (55, 1.0, 1.0, 100), (60, 2.0, 2.0, 110)]);
+    for (id, name, color, starts) in [
+        (1, "Lead", [236, 146, 64], vec![0.0, 8.0]),
+        (2, "Bass", [70, 190, 170], vec![4.0]),
+    ] {
+        let mut track = midi_track(id, name, color, riff.clone());
+        track.clips[0].length = 4.0;
+        track.clips[0].start = starts[0];
+        for (k, &start) in starts.iter().enumerate().skip(1) {
+            let mut part = Clip::new(id * 10 + k as u64, "Part", ClipContent::Midi { notes: riff.clone() });
+            part.start = start;
+            part.length = 8.0;
+            track.clips.push(part);
+        }
+        session.tracks.push(track);
+    }
+    let mut vocal = Track::new(3, "Vocal", TrackKind::Audio);
+    vocal.color = [226, 100, 120];
+    session.tracks.push(vocal);
+    session.markers.push(Marker { id: 1, beat: 8.0, name: "Verse".into() });
+    session.loop_start = 4.0;
+    session.loop_end = 12.0;
+    session.loop_enabled = true;
+
+    let mut st = ArrangeState::default();
+    st.px_per_beat = 40.0;
+    st.ranges = vec![TimeRange { track: 2, start: 12.0, end: 16.0 }];
+    let mut tracks = Selection::default();
+    tracks.only(1);
+    ArrangeDemo {
+        session,
+        st,
+        pool: AudioPool::default(),
+        tracks,
+        dragging: None,
+        open_editors: HashSet::new(),
+        actions: Vec::new(),
+    }
+}
+
+fn draw_arrange_demo(ui: &mut egui::Ui, s: &mut ArrangeDemo, tool: Tool) {
+    let cx = ArrangeCtx {
+        tool,
+        pool: &s.pool,
+        playhead: 6.0,
+        playing: false,
+        tracks: &s.tracks,
+        dragging_plugin: &mut s.dragging,
+        file_hover: false,
+        allow_drop: false,
+        recording_from: None,
+        open_editor_ids: &s.open_editors,
+        parameters: &|_| Vec::new(),
+    };
+    draw_arrange(ui, &mut s.session, &mut s.st, cx, &mut s.actions);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored"]
+fn arrange_snapshot() {
+    let mut h = harness(Vec2::new(1400.0, 500.0), arrange_state(), |ui, s: &mut ArrangeDemo| {
+        draw_arrange_demo(ui, s, Tool::Arrow);
+    });
+    let image = render(&mut h);
+    save(&image, "arrange.png");
+
+    // Events selected instead of a range
+    let s = h.state_mut();
+    s.st.ranges.clear();
+    s.st.events.set_all(vec![1, 2]);
+    let selected = render(&mut h);
+    save(&selected, "arrange_selected.png");
 }
 
 // ---- Mixer ----
