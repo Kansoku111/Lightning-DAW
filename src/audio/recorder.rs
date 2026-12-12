@@ -173,6 +173,10 @@ impl Recorder {
         } = self.plan;
         let spb = self.samples_per_beat.max(1.0);
 
+        // Count a controller-only part too, without counting notes and controls twice.
+        for key in self.controls.keys() {
+            self.midi.entry(*key).or_default();
+        }
         // The rounds each track has, to tell a cut-off last one
         let mut rounds: HashMap<TrackId, usize> = HashMap::new();
         for &(track, _) in self.audio.keys().chain(self.midi.keys()) {
@@ -213,10 +217,6 @@ impl Recorder {
         }
 
         let mut parts = Vec::new();
-        // A take of only controller moves is a part too
-        for key in self.controls.keys() {
-            self.midi.entry(*key).or_default();
-        }
         for (&(track, pass), notes) in &self.midi {
             if cut_off(track, pass) {
                 continue;
@@ -408,6 +408,29 @@ mod tests {
         r.feed(ev(1.0, MidiEvent::PitchBend { channel: 0, value: 0.0 }));
         let (_, parts) = r.finish(2.0);
         assert_eq!((parts.len(), parts[0].controls[0].value), (1, -8192));
+    }
+
+    #[test]
+    fn loop_recording_keeps_a_bend_only_take() {
+        let mut p = plan(4.0);
+        p.loops = Some((4.0, 8.0));
+        let bend = |pass, beat| RecMsg::Midi {
+            track: 7,
+            pass,
+            beat,
+            event: MidiEvent::PitchBend { channel: 0, value: 1.0 },
+        };
+        let mut r = Recorder::new(p, 1.0);
+        r.feed(bend(0, 5.0));
+        let (_, parts) = r.finish(6.0);
+        assert_eq!(spans(&parts), [(4.0, 4.0, 0)]);
+        assert_eq!(parts[0].controls, [Control { lane: Lane::Bend, beat: 1.0, value: 8191 }]);
+
+        // That round counts when deciding whether to drop a short final round.
+        let mut r = Recorder::new(p, 1.0);
+        r.feed(bend(0, 5.0));
+        r.feed(note(1, 4.25, true, 60));
+        assert_eq!(spans(&r.finish(4.5).1), [(4.0, 4.0, 0)]);
     }
 
     #[test]

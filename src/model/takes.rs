@@ -1,7 +1,7 @@
 //! Takes (Studio One layers): material kept under a track that does not play,
 //! bringing parts of it back onto the track, and how a record pass is set up.
 
-use crate::model::session::{Clip, ClipContent, ClipId, Session, TrackId, BEATS_PER_BAR};
+use crate::model::session::{Clip, ClipContent, ClipId, InsertSlot, Session, TrackId, BEATS_PER_BAR};
 use serde::{Deserialize, Serialize};
 
 const EPS: f64 = 1e-6;
@@ -128,7 +128,20 @@ pub fn holds(clips: &[Clip], bpm: f32, piece: &Clip) -> bool {
     )
 }
 
-/// Whether both sound the same: names, ids and mutes aside.
+/// Copies can have fresh slot ids. Compare the plugins in order and their saved settings.
+fn same_event_fx(a: &[InsertSlot], b: &[InsertSlot]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.plugin.format == b.plugin.format
+                && a.plugin.cid_hex == b.plugin.cid_hex
+                && a.plugin.binary_path == b.plugin.binary_path
+                && a.enabled == b.enabled
+                && a.deactivated == b.deactivated
+                && a.state_hex == b.state_hex
+        })
+}
+
+/// Whether both sound the same: names, clip ids and mutes aside.
 pub fn same_material(a: &[Clip], b: &[Clip]) -> bool {
     let near = |x: f64, y: f64| (x - y).abs() < EPS;
     a.len() == b.len()
@@ -145,9 +158,19 @@ pub fn same_material(a: &[Clip], b: &[Clip]) -> bool {
                             path: p,
                             offset_sec: o,
                         },
-                    ) => path == p && near(*offset_sec, *o),
+                    ) => {
+                        path == p
+                            && near(*offset_sec, *o)
+                            && a.melodyne == b.melodyne
+                            && same_event_fx(&a.fx, &b.fx)
+                    }
                     (ClipContent::Midi { notes }, ClipContent::Midi { notes: other }) => {
-                        notes.len() == other.len()
+                        a.pattern == b.pattern
+                            && notes.len() == other.len()
+                            && a.controls.len() == b.controls.len()
+                            && a.controls.iter().zip(&b.controls).all(|(x, y)| {
+                                x.lane == y.lane && x.value == y.value && near(x.beat, y.beat)
+                            })
                             && notes.iter().zip(other).all(|(n, m)| {
                                 n.pitch == m.pitch
                                     && n.velocity == m.velocity
@@ -393,6 +416,95 @@ mod tests {
         assert_eq!(on_track(&s, t), [(4.0, 4.0, 64)]);
         // Nothing was added by switching
         assert_eq!(s.find_track(t).unwrap().layers.len(), 3);
+    }
+
+    #[test]
+    fn stepping_layers_preserves_controller_edits() {
+        use crate::model::controls::{Control, Lane};
+        let (mut s, t) = song();
+        let mut take = part(0.0, 4.0, 62);
+        take.controls.push(Control { lane: Lane::Cc(11), beat: 1.0, value: 32 });
+        s.add_takes(t, vec![part(0.0, 4.0, 60), take], true);
+
+        // Edit only expression, then switch away and back.
+        let clip = &mut s.find_track_mut(t).unwrap().clips[0];
+        clip.controls[0].value = 96;
+        let event = clip.id;
+        let next = s.step_layer(event, true).unwrap();
+        s.step_layer(next[0], false).unwrap();
+        assert_eq!(s.find_track(t).unwrap().clips[0].controls[0].value, 96);
+    }
+
+    #[test]
+    fn switching_layers_keeps_the_edited_pattern() {
+        let (mut s, t) = song();
+        let mut original = part(0.0, 4.0, 60);
+        original.pattern = Some(Default::default());
+        s.add_takes(t, vec![original], true);
+        s.add_takes(t, vec![part(0.0, 4.0, 62)], true);
+        let event = s.tracks[0].clips[0].id;
+        let pattern = s.step_layer(event, false).unwrap()[0];
+        s.find_clip_mut(pattern).unwrap().pattern.as_mut().unwrap().gate = 0.5;
+        let next = s.step_layer(pattern, true).unwrap();
+        s.step_layer(next[0], false).unwrap();
+        assert_eq!(s.tracks[0].clips[0].pattern.unwrap().gate, 0.5);
+    }
+
+    fn audio_take(name: &str) -> Clip {
+        let content = ClipContent::Audio { path: name.into(), offset_sec: 0.0 };
+        let mut c = Clip::new(0, name, content);
+        c.length = 4.0;
+        c
+    }
+
+    #[test]
+    fn different_melodyne_sources_can_use_the_same_file() {
+        let mut a = audio_take("take.wav");
+        let mut b = a.clone();
+        a.melodyne = Some(1);
+        b.melodyne = Some(2);
+        assert!(!same_material(&[a], &[b]));
+    }
+
+    #[test]
+    fn switching_layers_keeps_event_fx() {
+        use crate::model::plugin::{PluginCategory, PluginDescriptor};
+        let mut s = Session::new_song();
+        let track = s.create_track("Vocal", TrackKind::Audio);
+        let t = track.id;
+        s.tracks.push(track);
+        s.add_takes(t, vec![audio_take("1.wav"), audio_take("2.wav")], true);
+        let slot = InsertSlot {
+            id: s.alloc_insert_id(),
+            plugin: PluginDescriptor {
+                name: "EQ".into(),
+                vendor: String::new(),
+                category: PluginCategory::Effect,
+                subcategories: String::new(),
+                cid_hex: "1".into(),
+                path: Default::default(),
+                binary_path: Default::default(),
+                format: Default::default(),
+            },
+            enabled: true,
+            state_hex: None,
+            deactivated: false,
+        };
+        let c = &mut s.tracks[0].clips[0];
+        let event = c.id;
+        c.fx.push(slot);
+        let next = s.step_layer(event, true).unwrap();
+        s.step_layer(next[0], false).unwrap();
+        assert_eq!(s.tracks[0].clips[0].fx.len(), 1);
+
+        // A copied slot alone is not a new take, but a changed setting is.
+        let new_id = s.alloc_insert_id();
+        s.tracks[0].clips[0].fx[0].id = new_id;
+        s.keep_in_layers(t, 0.0, 4.0);
+        assert_eq!(s.tracks[0].layers.len(), 3);
+        s.tracks[0].clips[0].fx[0].state_hex = Some("01".into());
+        s.keep_in_layers(t, 0.0, 4.0);
+        assert_eq!(s.tracks[0].layers.len(), 4);
     }
 
     #[test]
