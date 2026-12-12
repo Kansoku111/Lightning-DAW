@@ -759,9 +759,10 @@ pub(super) fn ruler(
         };
         st.area = (area.end > area.start).then_some(area);
         st.selected.set_all(area.notes(notes, SONG_START));
-        if !st.on_ruler {
-            st.ruler_from = None;
-        }
+    }
+    // Also when the button was let go outside the window
+    if !st.on_ruler {
+        st.ruler_from = None;
     }
     if ui.interact(panes.corner, Id::new("pr_corner"), Sense::click()).clicked() {
         st.area = None;

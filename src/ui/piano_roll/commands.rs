@@ -191,7 +191,7 @@ fn navigate(
 
 /// Esc or the right button while notes are held: they go back to where they were.
 fn cancel_drag(st: &mut EditorState, notes: &mut Vec<MidiNote>) {
-    if let Some(drag) = st.drag.take().filter(|d| d.placed) {
+    if let Some(drag) = st.drag.take_if(|d| d.placed) {
         // A note the pen was about to put down goes away
         if drag.lead < notes.len() {
             notes.remove(drag.lead);
@@ -221,7 +221,9 @@ fn cancel_drag(st: &mut EditorState, notes: &mut Vec<MidiNote>) {
         st.area = drag.area;
     }
     st.rubber = None;
+    // The button is still down on the ruler: it must not start the range again
     st.ruler_from = None;
+    st.on_ruler = false;
 }
 
 /// What the right-click menu and the keys asked of the notes this frame.

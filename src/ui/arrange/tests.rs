@@ -314,3 +314,94 @@ fn the_wheel_scrolls_and_the_scroll_stays_inside_the_song() {
     }
     assert_eq!(a.st.scroll_beats, 0.0);
 }
+
+// ---- Right-click menus, through the names of their entries ----
+
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+
+/// The song of `Arrange` in a harness that finds widgets by their text.
+struct Song {
+    session: Session,
+    st: ArrangeState,
+    pool: AudioPool,
+    tracks: Selection<TrackId>,
+    tool: Tool,
+    actions: Vec<UiAction>,
+}
+
+fn song_harness(tool: Tool) -> Harness<'static, Song> {
+    let a = Arrange::new();
+    let song = Song { session: a.session, st: a.st, pool: a.pool, tracks: a.tracks, tool, actions: Vec::new() };
+    let mut h = Harness::builder().with_size(Vec2::new(WIN_W, WIN_H)).build_state(
+        |ctx, s: &mut Song| {
+            egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let cx = ArrangeCtx {
+                    tool: s.tool,
+                    pool: &s.pool,
+                    playhead: 0.0,
+                    playing: false,
+                    tracks: &s.tracks,
+                    dragging_plugin: &mut None,
+                    file_hover: false,
+                    allow_drop: false,
+                    recording_from: None,
+                    open_editor_ids: &HashSet::new(),
+                    parameters: &|_| Vec::new(),
+                };
+                draw_arrange(ui, &mut s.session, &mut s.st, cx, &mut s.actions);
+            });
+        },
+        song,
+    );
+    h.run_steps(3);
+    h
+}
+
+fn right_click(h: &mut Harness<'static, Song>, at: Pos2) {
+    let press = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.input_mut().events.extend([Event::PointerMoved(at), press(true)]);
+    h.step();
+    h.input_mut().events.push(press(false));
+    h.run_steps(3);
+}
+
+#[test]
+fn the_lane_menu_makes_the_part_in_the_bar_that_was_right_clicked() {
+    let mut h = song_harness(Tool::Arrow);
+    right_click(&mut h, at(13.3, 0));
+    h.get_by_label("インストゥルメントパートを作成").click();
+    h.run_steps(3);
+    let made = h.state().actions.iter().find_map(|x| match x {
+        UiAction::CreateMidiClip { track_id, beat } => Some((*track_id, *beat)),
+        _ => None,
+    });
+    assert_eq!(made, Some((1, 12.0)));
+}
+
+#[test]
+fn the_bend_tool_shows_its_menu_only_on_an_audio_event() {
+    let mut h = song_harness(Tool::Bend);
+    let path = PathBuf::from("take.wav");
+    let mut vocal = Track::new(3, "Vocal", TrackKind::Audio);
+    let mut take = Clip::new(3, "Take", ClipContent::Audio { path: path.clone(), offset_sec: 0.0 });
+    take.start = 2.0;
+    take.length = 4.0;
+    vocal.clips.push(take);
+    h.state_mut().session.tracks.push(vocal);
+    h.run_steps(3);
+
+    right_click(&mut h, at(3.0, 2));
+    assert!(h.query_by_label("すべてのマーカーを削除").is_some());
+    assert_eq!(h.state().st.bend_menu, Some((path, None)));
+
+    // On a MIDI part there is nothing to bend: no menu, and not the one of the take
+    right_click(&mut h, at(5.0, 0));
+    assert!(h.query_by_label("すべてのマーカーを削除").is_none());
+    assert_eq!(h.state().st.bend_menu, None);
+}

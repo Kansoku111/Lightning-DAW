@@ -677,3 +677,95 @@ fn a_right_double_click_switches_between_select_and_pen() {
     ed.right_click(at);
     assert_eq!(ed.st.tool, Tool::Arrow);
 }
+
+// ---- Cancelling what is held (Esc, or the right button) ----
+
+/// Presses at `from` and moves in a few frames to `to`, the button still down.
+fn hold(ed: &mut Editor, from: Pos2, to: Pos2) {
+    ed.step(vec![pointer_at(from), button(from, true)]);
+    for k in 1..=4 {
+        ed.step(vec![pointer_at(from + (to - from) * (k as f32 / 4.0))]);
+    }
+}
+
+/// The notes as they are while the button is down (they reach the song on the release).
+fn held(ed: &Editor) -> Vec<MidiNote> {
+    ed.st.work.as_ref().map(|w| w.notes.clone()).expect("a button is down")
+}
+
+/// Esc, as the app passes it on, and then the release at `at`.
+fn cancel_and_release(ed: &mut Editor, at: Pos2) {
+    ed.st.pending.push(EditCmd::CancelDrag);
+    ed.step(Vec::new());
+    ed.step(vec![button(at, false)]);
+    ed.step(Vec::new());
+}
+
+#[test]
+fn cancelling_a_move_puts_the_note_back_where_it_was() {
+    let mut ed = Editor::new();
+    let (from, to) = (ed.cell(0.5, 60), ed.cell(2.5, 62));
+    hold(&mut ed, from, to);
+    assert_eq!((held(&ed)[0].pitch, held(&ed)[0].start), (62, 2.0));
+    cancel_and_release(&mut ed, to);
+    let n = ed.notes();
+    assert_eq!(n.len(), 1);
+    assert_eq!((n[0].pitch, n[0].start, n[0].length), (60, 0.0, 1.0));
+}
+
+#[test]
+fn cancelling_a_resize_gives_the_note_its_length_back() {
+    let mut ed = Editor::new();
+    let end = ed.cell(1.0, 60) - Vec2::new(2.0, 0.0);
+    let to = end + Vec2::new(ed.st.px_per_beat * 2.0, 0.0);
+    hold(&mut ed, end, to);
+    assert_eq!(held(&ed)[0].length, 3.0);
+    cancel_and_release(&mut ed, to);
+    assert_eq!((ed.notes()[0].start, ed.notes()[0].length), (0.0, 1.0));
+}
+
+#[test]
+fn cancelling_a_ctrl_drag_removes_the_copy_and_selects_the_original_again() {
+    let mut ed = Editor::new();
+    let (from, to) = (ed.cell(0.5, 60), ed.cell(2.5, 62));
+    // Ctrl copies what is selected already
+    ed.click(from);
+    for _ in 0..40 {
+        ed.step(Vec::new());
+    }
+    ed.mods = Modifiers::COMMAND;
+    hold(&mut ed, from, to);
+    assert_eq!(held(&ed).len(), 2);
+    cancel_and_release(&mut ed, to);
+    let n = ed.notes();
+    assert_eq!(n.len(), 1);
+    assert_eq!((n[0].pitch, n[0].start), (60, 0.0));
+    assert_eq!(ed.st.selected.items(), &[0]);
+}
+
+#[test]
+fn cancelling_a_note_the_pen_holds_takes_it_away() {
+    let mut ed = Editor::new();
+    ed.st.tool = Tool::Pen;
+    let (from, to) = (ed.cell(2.0, 64), ed.cell(3.0, 65));
+    hold(&mut ed, from, to);
+    assert_eq!(held(&ed).len(), 2);
+    cancel_and_release(&mut ed, to);
+    assert_eq!(ed.notes().len(), 1);
+}
+
+#[test]
+fn cancelling_a_range_dragged_on_the_ruler_stops_it_following_the_pointer() {
+    let mut ed = Editor::new();
+    let on_ruler = |ed: &Editor, beat: f64| Pos2::new(ed.cell(beat, 60).x, TOOLBAR_H + RULER_H / 2.0);
+    let (from, to) = (on_ruler(&ed, 1.0), on_ruler(&ed, 3.0));
+    hold(&mut ed, from, to);
+    assert_eq!(ed.st.area.map(|a| (a.start, a.end)), Some((1.0, 3.0)));
+    ed.st.pending.push(EditCmd::CancelDrag);
+    ed.step(Vec::new());
+    // The button is still down: the pointer goes on, the range does not
+    let further = on_ruler(&ed, 4.0);
+    ed.step(vec![pointer_at(further)]);
+    ed.step(vec![button(further, false)]);
+    assert_eq!(ed.st.area.map(|a| (a.start, a.end)), Some((1.0, 3.0)));
+}

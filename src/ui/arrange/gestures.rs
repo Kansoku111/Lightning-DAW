@@ -111,8 +111,13 @@ pub(super) fn lanes(
             }
         }
         let (tid, kind) = (t.id, t.kind);
+        // The menu's entries are clicked somewhere else: keep where it was opened
+        if resp.secondary_clicked() {
+            ui.data_mut(|d| d.insert_temp(resp.id, at));
+        }
         resp.context_menu(|ui| {
             if kind == TrackKind::Instrument {
+                let at: f64 = ui.data(|d| d.get_temp(resp.id)).unwrap_or(0.0);
                 let beat = (at / BEATS_PER_BAR).floor() * BEATS_PER_BAR;
                 if ui.button("インストゥルメントパートを作成").clicked() {
                     actions.push(UiAction::CreateMidiClip {
@@ -609,13 +614,20 @@ fn bend_tool(
                 session.add_bend(&path, time, duration);
             }
         }
-        if resp.secondary_clicked() {
-            st.bend_menu = Some((path, marker));
-        }
+    }
+    // The menu is the one of the audio event that was right-clicked; anywhere else
+    // there is none, and one left open is closed
+    if resp.secondary_clicked() {
+        let at = resp.interact_pointer_pos().and_then(|p| near(p, session));
+        st.bend_menu = at.map(|(_, _, path, _, marker)| (path, marker));
     }
     let menu = st.bend_menu.clone();
+    if menu.is_none() && !resp.context_menu_opened() {
+        return;
+    }
     resp.context_menu(|ui| {
         let Some((path, marker)) = menu else {
+            ui.close_menu();
             return;
         };
         let duration = pool.get(&path).map_or(0.0, |d| d.duration_sec());
