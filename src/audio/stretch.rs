@@ -38,17 +38,18 @@ pub fn warp(data: &AudioData, anchors: &[(f64, f64)]) -> AudioData {
         let centre = (start + hop as isize) as f64 / sr;
         let segment = anchors.windows(2).find(|s| centre < s[1].0);
         // Past the last anchor the audio is where it was
-        let (source, stretched) = segment.map_or((centre, false), |s| {
+        let (ideal, can_slide) = segment.map_or((start, false), |s| {
+            // Pin overlapping windows to the same attack, not their separate centres.
+            let (time, original) = if centre - s[0].0 <= s[1].0 - centre { s[0] } else { s[1] };
+            if (time - centre).abs() < hop as f64 / sr {
+                return (start + ((original - time) * sr).round() as isize, false);
+            }
             let slope = (s[1].1 - s[0].1) / (s[1].0 - s[0].0).max(1e-9);
-            (s[0].1 + (centre - s[0].0) * slope, (slope - 1.0).abs() > 1e-6)
+            let source = s[0].1 + (centre - s[0].0) * slope;
+            ((source * sr).round() as isize - hop as isize, (slope - 1.0).abs() > 1e-6)
         });
-        let ideal = (source * sr).round() as isize - hop as isize;
-        // At an anchor the piece is taken exactly, which keeps attacks sharp
-        let anchored = anchors
-            .iter()
-            .any(|a| (a.0 - centre).abs() < hop as f64 / sr);
         let from = match previous {
-            Some(p) if stretched && !anchored => {
+            Some(p) if can_slide => {
                 // The piece that best continues the one before
                 let natural = p + hop as isize;
                 let score = |from: isize| {
@@ -101,7 +102,7 @@ mod tests {
     #[test]
     fn unmoved_audio_is_unchanged() {
         let a = audio(|i| ((i * 31 % 97) as f32 / 97.0) - 0.5);
-        let b = warp(&a, &[(0.0, 0.0), (1.0, 1.0)]);
+        let b = warp(&a, &[(0.0, 0.0), (0.25, 0.25), (1.0, 1.0)]);
         assert_eq!(b.frames(), a.frames());
         assert!(a.left.iter().zip(&b.left).all(|(x, y)| (x - y).abs() < 1e-5));
     }
@@ -117,6 +118,17 @@ mod tests {
         // and keeps its level
         let peak = part.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
         assert!((0.9..1.1).contains(&peak), "{peak}");
+    }
+
+    #[test]
+    fn compression_keeps_an_attack_at_a_marker_between_hops() {
+        let mut a = audio(|i| if (4000..4040).contains(&i) { 1.0 } else { 0.0 });
+        a.right[4000..4040].fill(-0.5);
+        // The attack moves to 250 ms, between the windows centred at 240 and 260 ms.
+        let anchors = [(0.0, 0.0), (0.125, 0.125), (0.25, 0.5), (0.375, 0.875), (1.0, 1.0)];
+        let b = warp(&a, &anchors);
+        assert!((b.left[2000] - 1.0).abs() < 1e-5);
+        assert!((b.right[2000] + 0.5).abs() < 1e-5);
     }
 
     #[test]

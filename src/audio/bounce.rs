@@ -1,12 +1,9 @@
 //! Making new audio from events, without waiting for playback.
 
+use crate::audio::engine::{render_audio_clips, RtAudioClip, Segment};
 use crate::audio::media::{write_wav_f32, AudioData, AudioPool};
-use crate::model::render::event_level;
-use crate::model::session::{Clip, ClipContent};
+use crate::model::session::{db_to_linear, Clip, ClipContent};
 use std::path::{Path, PathBuf};
-
-/// Frames faded at each edge of an event, as playback does it.
-const FADE: f64 = 64.0;
 
 /// What the audio events sound like on their own (no track volume or effects)
 /// between `start` and `end`, in beats.
@@ -17,7 +14,6 @@ pub fn mix_events(
     bpm: f32,
     pool: &mut AudioPool,
 ) -> Result<AudioData, String> {
-    let beat_sec = 60.0 / bpm.max(1.0) as f64;
     let mut sources = Vec::new();
     for c in clips {
         let ClipContent::Audio { path, offset_sec } = &c.content else {
@@ -26,32 +22,30 @@ pub fn mix_events(
         let data = pool
             .load(path)
             .map_err(|e| format!("{}: {}", c.name, e))?;
-        sources.push((c, *offset_sec, data));
+        sources.push(RtAudioClip {
+            start: c.start,
+            end: c.end(),
+            offset_sec: *offset_sec,
+            data,
+            gain: db_to_linear(c.gain_db),
+            fade_in: c.fade_in,
+            fade_out: c.fade_out,
+            fx: Vec::new(),
+            ara: None,
+        });
     }
     let rate = sources
         .iter()
-        .map(|(_, _, d)| d.sample_rate)
+        .map(|c| c.data.sample_rate)
         .max()
         .ok_or_else(|| "オーディオがありません".to_string())?;
-    let frames = ((end - start) * beat_sec * rate as f64).round().max(0.0) as usize;
+    let beat_frames = rate as f64 * 60.0 / bpm.max(1.0) as f64;
+    let frames = ((end - start) * beat_frames).round().max(0.0) as usize;
     let mut left = vec![0.0_f32; frames];
     let mut right = vec![0.0_f32; frames];
-    for (c, offset_sec, data) in sources {
-        let at = ((c.start - start) * beat_sec * rate as f64).round() as usize;
-        let len = (c.length * beat_sec * rate as f64).round() as usize;
-        let ratio = data.sample_rate as f64 / rate as f64;
-        let offset = offset_sec * data.sample_rate as f64;
-        let gain = 10.0_f32.powf(c.gain_db / 20.0);
-        let beat_frames = beat_sec * rate as f64;
-        for i in 0..len.min(frames.saturating_sub(at)) {
-            let (l, r) = data.sample_at(offset + i as f64 * ratio);
-            let fade = (i as f64 / FADE).min((len - i) as f64 / FADE).clamp(0.0, 1.0) as f32;
-            let beat = c.start + i as f64 / beat_frames;
-            let level = fade * event_level(gain, c.fade_in, c.fade_out, c.start, c.end(), beat);
-            left[at + i] += l * level;
-            right[at + i] += r * level;
-        }
-    }
+    // Use the playback offsets and fades even when a split falls between frames.
+    let segment = Segment { beat: start, len: frames, ..Default::default() };
+    render_audio_clips(&sources, &segment, beat_frames, rate as f64, &mut left, &mut right);
     Ok(AudioData::from_channels(rate, left, right))
 }
 
@@ -134,6 +128,25 @@ mod tests {
         assert_eq!(mix.frames(), 3000);
         assert_eq!((mix.left[250], mix.left[750], mix.left[1250]), (0.0, 1.0, 0.0));
         assert_eq!(mix.right[1750], 0.5);
+    }
+
+    #[test]
+    fn merging_a_split_between_frames_keeps_the_original_samples() {
+        let mut pool = AudioPool::default();
+        let path = PathBuf::from("click.wav");
+        let mut samples = vec![0.0; 22_050];
+        samples[6000] = 1.0;
+        pool.insert(path.clone(), AudioData::from_channels(44_100, samples, vec![1.0; 22_050]));
+        let mut clip = Clip::new(1, "a", ClipContent::Audio { path, offset_sec: 0.0 });
+        clip.length = 1.0;
+        // At 120 BPM a sixteenth ends at frame 5512.5. Only the first part changes.
+        let (mut first, second) = clip.split(0.25, 120.0, 2).unwrap();
+        first.gain_db = -6.0;
+        let mix = mix_events(&[first, second], 0.0, 1.0, 120.0, &mut pool).unwrap();
+        assert_eq!(&mix.left[5999..6002], &[0.0, 1.0, 0.0]);
+        // Both frames next to the cut are half a frame into the 64-frame ramps.
+        assert_eq!(mix.right[5512], db_to_linear(-6.0) * 0.5 / 64.0);
+        assert_eq!(mix.right[5513], 0.5 / 64.0);
     }
 
     #[test]
