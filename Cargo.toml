@@ -3,6 +3,8 @@ name = "lightning_daw"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight Rust VST3/VST2 DAW with a Studio One inspired UX"
+license = "MIT"
+repository = "https://github.com/Kansoku111/Lightning-DAW"
 
 [dependencies]
 # wgpu (Vulkan) backend only: GL plug-ins (Baseview) must not share the host's GL driver state
