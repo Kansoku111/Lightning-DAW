@@ -1051,6 +1051,43 @@ fn control_lane_draws_smoothly_with_the_default_tool_and_redraws_over_existing_c
     assert!(mid.iter().all(|&v| (15..=38).contains(&v)), "middle should be redrawn flat: {mid:?}");
 }
 
+fn selected_cc_and_bend(top: Lane, bottom: Lane) -> Editor {
+    let mut ed = Editor::new();
+    ed.st.lanes = vec![LaneView::Control(top), LaneView::Control(bottom)];
+    ed.session.tracks[0].clips[0].controls = vec![
+        Control { lane: Lane::Cc(1), beat: 1.0, value: 64 },
+        Control { lane: Lane::Bend, beat: 2.0, value: -4096 },
+    ];
+    ed.st.ctl.focused = true;
+    ed.st.pending.push(EditCmd::SelectAll);
+    ed.step(Vec::new());
+    assert_eq!(ed.st.ctl.selected.len(), 2);
+    ed
+}
+
+#[test]
+fn moving_cc_and_bend_horizontally_preserves_both_values() {
+    let mut ed = selected_cc_and_bend(Lane::Bend, Lane::Cc(1));
+    ed.drag(lane_at(&ed, 1.0, 0.5), lane_at(&ed, 1.5, 0.5));
+    assert_eq!(
+        ed.session.tracks[0].clips[0].controls,
+        vec![
+            Control { lane: Lane::Cc(1), beat: 1.5, value: 64 },
+            Control { lane: Lane::Bend, beat: 2.5, value: -4096 },
+        ]
+    );
+}
+
+#[test]
+fn moving_bend_vertically_keeps_selected_cc_in_range() {
+    let mut ed = selected_cc_and_bend(Lane::Cc(1), Lane::Bend);
+    ed.drag(lane_at(&ed, 2.0, 0.25), lane_at(&ed, 2.0, 0.75));
+    let ctls = &ed.session.tracks[0].clips[0].controls;
+    assert_eq!(ctls.len(), 2);
+    assert!(ctls[1].value > -4096);
+    assert!((0..=127).contains(&ctls[0].value), "CC out of range: {ctls:?}");
+}
+
 #[test]
 fn control_lane_with_selected_notes_applies_only_within_selected_note_spans() {
     let mut ed = Editor::new();

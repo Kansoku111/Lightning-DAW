@@ -289,7 +289,6 @@ pub fn control_lane(
                     }
                 }
                 Kind::Move => {
-                    let (lo, hi) = lane.range();
                     let db = if inp.modifiers.shift {
                         view.beat(p.x) - view.beat(g.origin.x)
                     } else {
@@ -298,6 +297,7 @@ pub fn control_lane(
                     let dv = y_value(lane, rect, p.y) - y_value(lane, rect, g.origin.y);
                     for &i in &st.selected {
                         if let (Some(c), Some(o)) = (ctls.get_mut(i), g.orig.get(i)) {
+                            let (lo, hi) = o.lane.range();
                             c.beat = (o.beat + db).max(0.0);
                             c.value = (o.value + dv as i32).clamp(lo, hi);
                         }
@@ -429,7 +429,6 @@ pub fn control_lane(
 pub fn edit(st: &mut CtlState, ctls: &mut Vec<Control>, cmd: EditCmd, lanes: &[Lane], at: f64, grid: f64) -> bool {
     st.selected.retain(|&i| i < ctls.len());
     let picked: Vec<Control> = st.selected.iter().map(|&i| ctls[i]).collect();
-    let first = picked.iter().map(|c| c.beat).fold(f64::INFINITY, f64::min);
     let remove = |ctls: &mut Vec<Control>, sel: &[usize]| {
         let mut k = 0;
         ctls.retain(|_| {
@@ -442,7 +441,7 @@ pub fn edit(st: &mut CtlState, ctls: &mut Vec<Control>, cmd: EditCmd, lanes: &[L
             if picked.is_empty() {
                 return true;
             }
-            st.clipboard = picked.iter().map(|c| Control { beat: c.beat - first, ..*c }).collect();
+            st.clipboard = picked;
             if cmd == EditCmd::Cut {
                 remove(ctls, &st.selected);
                 st.selected.clear();
@@ -450,14 +449,20 @@ pub fn edit(st: &mut CtlState, ctls: &mut Vec<Control>, cmd: EditCmd, lanes: &[L
         }
         EditCmd::Paste | EditCmd::PasteOriginal => {
             let base = ctls.len();
-            let at = (at / grid).round() * grid;
-            ctls.extend(st.clipboard.iter().map(|c| Control { beat: c.beat + at, ..*c }));
+            if cmd == EditCmd::PasteOriginal {
+                ctls.extend_from_slice(&st.clipboard);
+            } else {
+                let first = st.clipboard.iter().map(|c| c.beat).fold(f64::INFINITY, f64::min);
+                let at = (at / grid).round() * grid;
+                ctls.extend(st.clipboard.iter().map(|c| Control { beat: c.beat - first + at, ..*c }));
+            }
             st.selected = (base..ctls.len()).collect();
         }
         EditCmd::Duplicate | EditCmd::DuplicateShared | EditCmd::DuplicateInsert => {
             if picked.is_empty() {
                 return true;
             }
+            let first = picked.iter().map(|c| c.beat).fold(f64::INFINITY, f64::min);
             let last = picked.iter().map(|c| c.beat).fold(f64::NEG_INFINITY, f64::max);
             let span = ((last - first) / grid).floor().max(0.0) * grid + grid;
             let base = ctls.len();
@@ -518,6 +523,21 @@ mod tests {
         edit(&mut st, &mut ctls, EditCmd::Delete, &lanes, 0.0, 1.0);
         assert_eq!(ctls.len(), 5);
         assert!(!edit(&mut st, &mut ctls, EditCmd::Merge, &lanes, 0.0, 1.0));
+    }
+
+    #[test]
+    fn paste_original_restores_off_grid_control_points_after_cut() {
+        let mut st = CtlState::default();
+        let lanes = [Lane::Cc(1)];
+        let original = vec![c(lanes[0], 1.125, 10), c(lanes[0], 2.125, 20)];
+        let mut ctls = original.clone();
+        edit(&mut st, &mut ctls, EditCmd::SelectAll, &lanes, 8.1, 0.25);
+        edit(&mut st, &mut ctls, EditCmd::Cut, &lanes, 8.1, 0.25);
+        assert!(ctls.is_empty());
+        edit(&mut st, &mut ctls, EditCmd::PasteOriginal, &lanes, 8.1, 0.25);
+        assert_eq!(ctls, original);
+        edit(&mut st, &mut ctls, EditCmd::Paste, &lanes, 8.1, 0.25);
+        assert_eq!(&ctls[2..], &[c(lanes[0], 8.0, 10), c(lanes[0], 9.0, 20)]);
     }
 
     #[test]
