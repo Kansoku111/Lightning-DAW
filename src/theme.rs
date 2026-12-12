@@ -281,7 +281,8 @@ impl Skin {
 /// The UI font
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiFont {
-    /// Pixel font on the retro skins, the system font on navy
+    /// Meiryo with Consolas for the monospaced numbers; on a machine without Meiryo, the
+    /// pixel font on the retro skins and the system font on navy
     #[default]
     Auto,
     Dot,
@@ -296,7 +297,7 @@ impl UiFont {
 
     pub fn label(self) -> &'static str {
         match self {
-            UiFont::Auto => "スキンに合わせる",
+            UiFont::Auto => "標準",
             UiFont::Dot => "ドット",
             UiFont::YuGothic => "游ゴシック",
             UiFont::Meiryo => "メイリオ",
@@ -401,7 +402,15 @@ pub fn set_look(ctx: &egui::Context, look: &Look) {
     apply_studio_one_theme(ctx);
 }
 
-/// Bytes of a Windows font, read once
+/// Bytes of a file in the Windows font folder
+fn read_windows_font(file: &str) -> Option<Vec<u8>> {
+    std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok().or_else(|| {
+        let windir = std::env::var_os("WINDIR")?;
+        std::fs::read(std::path::Path::new(&windir).join("Fonts").join(file)).ok()
+    })
+}
+
+/// Bytes of a Windows font, read once (of a .ttc the first face is used)
 fn system_font(font: UiFont) -> Option<&'static [u8]> {
     static CACHE: [OnceLock<Option<Vec<u8>>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let (slot, file) = match font {
@@ -410,9 +419,25 @@ fn system_font(font: UiFont) -> Option<&'static [u8]> {
         UiFont::MsGothic => (2, "msgothic.ttc"),
         UiFont::Auto | UiFont::Dot => return None,
     };
-    CACHE[slot]
-        .get_or_init(|| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok())
-        .as_deref()
+    CACHE[slot].get_or_init(|| read_windows_font(file)).as_deref()
+}
+
+/// The monospaced face beside Meiryo, read once
+fn consolas() -> Option<&'static [u8]> {
+    static CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    CACHE.get_or_init(|| read_windows_font("consola.ttf")).as_deref()
+}
+
+/// Meiryo and Consolas draw their capitals and digits above the middle of the line box,
+/// so they are moved down by this share of the font size
+const MEIRYO_DROP: f32 = 0.06;
+const CONSOLAS_DROP: f32 = 0.14;
+
+fn dropped(bytes: &'static [u8], drop: f32) -> FontData {
+    FontData::from_static(bytes).tweak(FontTweak {
+        y_offset_factor: drop,
+        ..Default::default()
+    })
 }
 
 /// The chosen font first, then a Japanese system font for what it lacks.
@@ -424,6 +449,7 @@ fn install_fonts(ctx: &egui::Context, choice: UiFont) {
     };
 
     let first = match choice {
+        UiFont::Auto if system_font(UiFont::Meiryo).is_some() => Some(UiFont::Meiryo),
         UiFont::Auto if retro() => Some(UiFont::Dot),
         UiFont::Auto => None,
         other => Some(other),
@@ -438,8 +464,15 @@ fn install_fonts(ctx: &egui::Context, choice: UiFont) {
                     ..Default::default()
                 }),
         )),
+        Some(UiFont::Meiryo) => system_font(UiFont::Meiryo)
+            .map(|b| add(&mut fonts, "lead", dropped(b, MEIRYO_DROP))),
         Some(f) => system_font(f).map(|b| add(&mut fonts, "lead", FontData::from_static(b))),
         None => None,
+    };
+    // Meiryo's letters are proportional: numbers keep their columns in Consolas
+    let mono = match first {
+        Some(UiFont::Meiryo) => consolas().map(|b| add(&mut fonts, "mono", dropped(b, CONSOLAS_DROP))),
+        _ => None,
     };
     let fallback = [UiFont::YuGothic, UiFont::Meiryo, UiFont::MsGothic]
         .into_iter()
@@ -447,9 +480,13 @@ fn install_fonts(ctx: &egui::Context, choice: UiFont) {
         .map(|b| add(&mut fonts, "jp_font", FontData::from_static(b)));
 
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let monospace = family == FontFamily::Monospace;
         if let Some(fam) = fonts.families.get_mut(&family) {
             if let Some(lead) = &lead {
                 fam.insert(0, lead.clone());
+            }
+            if let Some(mono) = mono.as_ref().filter(|_| monospace) {
+                fam.insert(0, mono.clone());
             }
             fam.extend(fallback.iter().cloned());
         }

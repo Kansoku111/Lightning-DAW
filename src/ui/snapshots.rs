@@ -47,7 +47,7 @@ fn save(image: &image::RgbaImage, name: &str) -> PathBuf {
     path
 }
 
-/// The look the app starts with: the Night retro skin, its pixel font and the Japanese fallback
+/// The look the app starts with: the Night retro skin and the standard font (Meiryo)
 fn app_look() -> Look {
     Look { skin: Skin::Night, font: UiFont::Auto, custom: Skin::Night.base_colors().expect("retro skin") }
 }

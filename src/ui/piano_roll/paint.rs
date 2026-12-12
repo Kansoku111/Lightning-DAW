@@ -14,6 +14,8 @@ use egui::{Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Str
 const NAME_MIN_H: f32 = 8.0;
 /// The largest font of the names in the notes
 const NAME_MAX_FONT: f32 = 11.0;
+/// The size a name is set in when the note is too narrow for it at full size
+const NAME_NARROW_FONT: f32 = 9.0;
 /// Px kept free left and right of a name, inside the note
 const NAME_PAD: f32 = 2.5;
 /// The smallest note that gets bevel edges and a shadow, px
@@ -267,15 +269,19 @@ fn note_label(gp: &Painter, r: Rect, pitch: u8, fill: Color32) {
         return;
     }
     let color = name_color(fill);
-    let font = FontId::proportional(r.height().min(NAME_MAX_FONT));
-    let galley = gp.layout_no_wrap(pitch_class_name(pitch).to_owned(), font, color);
+    let full = r.height().min(NAME_MAX_FONT);
     // The box of the glyphs themselves (with a little margin around them): the line box has
     // much more room above and below. A capital is lower than the font size, so the height
     // is settled by NAME_MIN_H
-    let ink = galley.mesh_bounds;
-    if ink.width() + 2.0 * NAME_PAD > r.width() {
+    let fitting = [full, full.min(NAME_NARROW_FONT)].into_iter().find_map(|size| {
+        let font = FontId::proportional(size);
+        let galley = gp.layout_no_wrap(pitch_class_name(pitch).to_owned(), font, color);
+        let ink = galley.mesh_bounds;
+        (ink.width() + 2.0 * NAME_PAD <= r.width()).then_some((galley, ink))
+    });
+    let Some((galley, ink)) = fitting else {
         return;
-    }
+    };
     let pos = Pos2::new(r.left() + NAME_PAD - ink.left(), r.center().y - ink.center().y);
     gp.with_clip_rect(r).galley(pos, galley, color);
 }

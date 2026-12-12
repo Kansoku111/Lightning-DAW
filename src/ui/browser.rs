@@ -377,19 +377,22 @@ fn plugin_row(
 
         let text_right = star_rect.left() - 2.0;
         let name_right = if show_vendor && !plugin.vendor.is_empty() {
-            let vendor = p.text(
-                Pos2::new(text_right, rect.center().y),
-                Align2::RIGHT_CENTER,
-                &plugin.vendor,
-                FontId::proportional(9.5),
-                S1Colors::TEXT_MUTED(),
-            );
-            vendor.left().max(rect.left() + rect.width() * 0.55) - 6.0
+            // A long vendor stops short of the name's share of the row and is cut at its end
+            let color = S1Colors::TEXT_MUTED();
+            let galley = p.layout_no_wrap(plugin.vendor.clone(), FontId::proportional(9.5), color);
+            let left = (text_right - galley.size().x).max(rect.left() + rect.width() * 0.55);
+            let pos = Pos2::new(left, rect.center().y - galley.size().y / 2.0);
+            p.with_clip_rect(Rect::from_min_max(
+                Pos2::new(left, rect.top()),
+                Pos2::new(text_right, rect.bottom()),
+            ).intersect(p.clip_rect()))
+            .galley(pos, galley, color);
+            left - 6.0
         } else {
             text_right
         };
         let name_clip = Rect::from_min_max(rect.min, Pos2::new(name_right, rect.bottom()));
-        // Repaint the row background under the name so a long name never runs into the vendor.
+        // A long name is cut before the vendor
         let np = ui
             .painter()
             .with_clip_rect(name_clip.intersect(ui.clip_rect()));
