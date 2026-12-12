@@ -7,6 +7,7 @@ fn empty_app() -> LightningDawApp {
         PluginCache::default(),
         PluginDefaults::new(None),
         true,
+        bounded(1).0,
     )
 }
 
@@ -368,4 +369,36 @@ fn first_save_preserves_recording_undo_and_redo() {
     assert_eq!(app.session.tracks[0].clips[0].start, 0.0);
     assert!(app.save_current());
     assert_eq!(Session::load_from_file(path).unwrap().pool()[0].0, copy);
+}
+
+#[test]
+fn update_requires_a_clean_exit_and_never_replaces_a_normal_quit() {
+    let mut app = armed_song();
+    let (send, receive) = bounded(1);
+    app.send_update = send;
+    app.updates = crate::ui::updates::Updates::example(true);
+    app.session.name = "Edited".into();
+    app.leave_song(Leave::Update);
+    assert!(matches!(app.song_window, Some(SongWindow::Close(Leave::Update))));
+    assert!(!app.quit_requested && receive.is_empty());
+    app.song_window = None; // Cancel. A subsequent normal exit must not apply the download.
+    app.mark_saved();
+    app.leave_song(Leave::Quit);
+    assert!(app.quit_confirmed && receive.is_empty());
+
+    let mut app = recording();
+    let songs = tempfile::tempdir().unwrap();
+    app.session.file_path = Some(songs.path().join("Song.ldaw"));
+    app.updates = crate::ui::updates::Updates::example(true);
+    let (send, receive) = bounded(1);
+    app.send_update = send;
+    app.leave_song(Leave::Update);
+    assert!(!app.quit_requested && receive.is_empty());
+    app.engine.end_recording();
+    app.poll_recording();
+    app.mark_saved();
+    app.leave_song(Leave::Update);
+    assert!(app.quit_confirmed && app.quit_requested);
+    let staged = receive.try_recv().unwrap();
+    assert_eq!(std::fs::read(staged.path()).unwrap(), crate::update::tests::SAMPLE);
 }

@@ -7,13 +7,13 @@ use crate::model::song::free_path;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// `song-file` in the project folder. `LIGHTNING_DAW_SONGS` points UI checks at
-/// their own folder.
-pub fn songs_folder() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LIGHTNING_DAW_SONGS") {
-        return dir.into();
+/// A release must never save into the GitHub runner's checkout.
+pub fn default_folder() -> PathBuf {
+    if option_env!("LIGHTNING_DAW_RELEASE_VERSION").is_some() {
+        unsaved_folder().join("song-file")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("song-file")
     }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("song-file")
 }
 
 /// Where audio of a song not saved yet goes (Documents\Lightning DAW).

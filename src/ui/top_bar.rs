@@ -27,6 +27,8 @@ pub fn draw_top_bar(
     console_channel_list: &mut bool,
     console_instruments: &mut bool,
     show_settings: &mut bool,
+    prefs: &crate::model::prefs::Prefs,
+    updates: &mut crate::ui::updates::Updates,
     editor_shown: bool,
     console_shown: bool,
     can_undo: bool,
@@ -65,7 +67,7 @@ pub fn draw_top_bar(
                 // ones Studio One opened last
                 ui.menu_button("保存したソング", |ui| {
                     let songs = crate::model::songs_folder::list_songs(
-                        &crate::model::songs_folder::songs_folder(),
+                        &prefs.songs_folder(),
                     );
                     let studio_one = crate::model::studio_one::recent_songs();
                     if songs.is_empty() && studio_one.is_empty() {
@@ -139,6 +141,10 @@ pub fn draw_top_bar(
                 }
                 if ui.button(command::label("オプション…", Cmd::Options)).clicked() {
                     *show_settings = true;
+                    ui.close_menu();
+                }
+                if ui.button("アップデートを確認…").clicked() {
+                    updates.check_now();
                     ui.close_menu();
                 }
             });

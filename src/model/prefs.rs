@@ -8,6 +8,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Prefs {
+    /// Keep the local song library when switching to a GitHub build.
+    pub songs_folder: PathBuf,
     /// Class IDs of the plugins starred in the browser
     pub favorite_plugins: Vec<String>,
     /// Audio device and MIDI port last applied
@@ -31,6 +33,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            songs_folder: crate::model::songs_folder::default_folder(),
             favorite_plugins: Vec::new(),
             audio: None,
             skin: Default::default(),
@@ -59,6 +62,13 @@ where
 }
 
 impl Prefs {
+    /// Scripted checks always use their own folder without saving that override.
+    pub fn songs_folder(&self) -> PathBuf {
+        std::env::var_os("LIGHTNING_DAW_SONGS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.songs_folder.clone())
+    }
+
     pub fn look(&self) -> crate::theme::Look {
         crate::theme::Look {
             skin: self.skin,
@@ -104,6 +114,19 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_keeps_the_saved_song_library_across_builds() {
+        let local = Prefs { songs_folder: "F:/local/song-file".into(), ..Prefs::default() };
+        let json = serde_json::to_string(&local).unwrap();
+        let loaded: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.songs_folder, local.songs_folder);
+        let old: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.songs_folder, crate::model::songs_folder::default_folder());
+        if option_env!("LIGHTNING_DAW_RELEASE_VERSION").is_some() {
+            assert!(old.songs_folder.starts_with(crate::model::songs_folder::unsaved_folder()));
+        }
+    }
 
     #[test]
     fn the_pen_velocity_is_kept() {

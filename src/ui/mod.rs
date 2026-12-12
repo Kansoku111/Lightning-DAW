@@ -22,6 +22,7 @@ pub mod settings_modal;
 mod snapshots;
 pub mod song_windows;
 pub mod top_bar;
+pub mod updates;
 pub mod zoom;
 
 use crate::model::mixer::GroupBadge;

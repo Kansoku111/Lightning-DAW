@@ -372,6 +372,19 @@ fn arrange_snapshot() {
     save(&busy, "arrange_busy.png");
 }
 
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored"]
+fn update_notification_snapshot() {
+    for (ready, file) in [(false, "update.png"), (true, "update_ready.png")] {
+        let state = (arrange_state(), crate::ui::updates::Updates::example(ready));
+        let mut h = harness(Vec2::new(740.0, 284.0), state, |ui, (song, updates)| {
+            draw_arrange_demo(ui, song, Tool::Arrow);
+            updates.draw(ui.ctx(), false);
+        });
+        save(&render(&mut h), file);
+    }
+}
+
 // ---- Mixer ----
 
 struct ConsoleDemo {

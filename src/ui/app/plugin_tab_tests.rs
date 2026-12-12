@@ -94,7 +94,7 @@ fn start() -> (LightningDawApp, PluginDescriptor) {
         std::env::set_var("LIGHTNING_DAW_UI_ONLY", "1");
     }
     let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-    let mut app = LightningDawApp::new(&cc);
+    let mut app = LightningDawApp::new(&cc, bounded(1).0);
     // The user's own defaults stay out of it
     app.defaults = PluginDefaults::new(None);
     app.ui_only = false;

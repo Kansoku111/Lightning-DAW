@@ -4,6 +4,8 @@ mod audio;
 mod model;
 mod theme;
 mod ui;
+mod update;
+mod version;
 mod vst3_host;
 
 use crate::ui::app::LightningDawApp;
@@ -89,13 +91,25 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let (send_update, receive_update) = crossbeam_channel::bounded(1);
     eframe::run_native(
         "Lightning DAW",
         native_options,
-        Box::new(|cc| {
-            Ok(Box::new(LightningDawApp::new(cc)))
-        }),
-    )
+        Box::new(move |cc| Ok(Box::new(LightningDawApp::new(cc, send_update)))),
+    )?;
+    if let Ok(staged) = receive_update.try_recv() {
+        let result = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| update::install(&exe, staged));
+        if let Err(message) = result {
+            rfd::MessageDialog::new()
+                .set_title("Lightning DAW のアップデート")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(message)
+                .show();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

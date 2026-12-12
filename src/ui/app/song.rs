@@ -84,7 +84,21 @@ impl LightningDawApp {
                 self.new_song();
             }
             Leave::Open(path) => self.load_session(path, true),
-            Leave::Quit => {
+            Leave::Quit | Leave::Update => {
+                if matches!(next, Leave::Update) {
+                    if self.render_job.is_some() {
+                        self.status_message = "書き出し中は更新できません".into();
+                        return;
+                    }
+                    let Some(file) = self.updates.stage() else { return };
+                    if self.send_update.try_send(file).is_err() {
+                        return;
+                    }
+                    // Remember the local song library before changing builds.
+                    if !self.ui_only {
+                        self.prefs.save();
+                    }
+                }
                 self.quit_confirmed = true;
                 self.quit_requested = true;
             }
@@ -127,7 +141,7 @@ impl LightningDawApp {
     pub(super) fn pick_song_to_import(&mut self) {
         let picked = rfd::FileDialog::new()
             .add_filter("Song", &SONG_FILES)
-            .set_directory(crate::model::songs_folder::songs_folder())
+            .set_directory(self.prefs.songs_folder())
             .pick_file();
         if let Some(path) = picked {
             self.open_import(path);

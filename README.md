@@ -12,6 +12,20 @@ A lightweight VST3/VST2 DAW for Windows, written in Rust. The UI is in Japanese.
 - WAV / MP3 / FLAC / OGG / M4A などの読み込みと書き出し
 - Studio One の `.song` の読み込み
 
+## インストールと更新（Windows x64）
+
+初回は [GitHub Releases](https://github.com/Kansoku111/Lightning-DAW/releases) から `lightning_daw.exe` をダウンロードし、書き込み可能なフォルダに置いて起動します。更新機能がない旧版からの移行も初回のみ手動です。
+
+起動時と起動中の約1時間ごとに GitHub の最新の正式版を確認します。新しい版の EXE が配布可能になるとアプリ内に通知します。**ダウンロード → 更新して再起動** を選んだときだけ更新します。「後で」を選んだ場合は **File → アップデートを確認…** から再度開けます。
+
+録音中や書き出し中は更新を保留し、未保存の変更は終了前に確認します。GitHub の SHA-256 とサイズが一致した EXE だけを適用し、旧版は同じフォルダの `lightning_daw.exe.previous` に残します。
+
+### 配信する側
+
+1. 配信するコードを GitHub に push し、[新しいリリース](https://github.com/Kansoku111/Lightning-DAW/releases/new) を開きます。
+2. そのコミットに対して、前の版より大きい `vX.Y.Z`（例：`v0.1.1`）をタグに指定し、更新内容を記入して最新の正式版として **Publish release** を押します。
+3. [Release ワークフロー](https://github.com/Kansoku111/Lightning-DAW/actions/workflows/release.yml) がタグの版番号を埋め込んで Windows 用 EXE をビルドし、そのリリースに添付します。通知対象になるのは添付完了後です。通常の push、タグの作成だけ、下書き、プレリリースでは配信しません。
+
 ## ビルド
 
 Windows 10 / 11、[Rust](https://rustup.rs/)、Visual Studio Build Tools（C++）、Vulkan 対応の GPU が必要です。
@@ -24,7 +38,7 @@ cargo run --release
 
 `./install.ps1` を実行すると、`%LOCALAPPDATA%\Programs\Lightning DAW` にインストールしてスタートメニューに登録します。
 
-ソングはソースフォルダ内の `song-file` に保存されます。
+ソングの既定の保存先はローカルビルドではソースフォルダ内の `song-file`、配布版の新規利用では `ドキュメント\Lightning DAW\song-file` です。アプリ内更新では従来の保存先を引き継ぎます。
 
 ## テスト
 

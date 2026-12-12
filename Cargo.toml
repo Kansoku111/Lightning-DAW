@@ -23,6 +23,9 @@ vst3 = "0.3"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "flac", "ogg", "vorbis", "aac", "isomp4"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 roxmltree = "0.21.2"
+sha2 = "0.10"
+tempfile = "3"
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 
 [build-dependencies]
 winresource = "0.1"

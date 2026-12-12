@@ -54,6 +54,7 @@ pub enum Leave {
     New,
     Open(std::path::PathBuf),
     Quit,
+    Update,
 }
 
 pub enum SongRequest {

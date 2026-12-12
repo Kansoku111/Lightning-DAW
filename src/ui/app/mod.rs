@@ -21,7 +21,7 @@ use crate::ui::export::{ExportDialog, ExportSettings};
 use crate::ui::mixer_windows::ScenesWindow;
 use crate::model::pattern::Pattern;
 use crate::model::song::kind_name;
-use crate::model::songs_folder::{gather_media, relink_media, song_path, songs_folder, unsaved_folder};
+use crate::model::songs_folder::{gather_media, relink_media, song_path, unsaved_folder};
 use crate::ui::song_windows::{Leave, SongWindow};
 use crate::ui::command::NavMode;
 use crate::audio::recorder::{retro_parts, Recorder};
@@ -114,6 +114,8 @@ pub struct LightningDawApp {
     modifiers: egui::Modifiers,
     /// Event selection the loop range last followed
     loop_selection: Vec<ClipId>,
+    updates: crate::ui::updates::Updates,
+    send_update: crossbeam_channel::Sender<tempfile::NamedTempFile>,
     quit_requested: bool,
     /// Unsaved changes were answered: the window may close
     quit_confirmed: bool,
@@ -221,6 +223,7 @@ impl LightningDawApp {
         plugin_cache: PluginCache,
         defaults: PluginDefaults,
         ui_only: bool,
+        send_update: crossbeam_channel::Sender<tempfile::NamedTempFile>,
     ) -> Self {
         let mut session = Session::new_song();
         if let Some(audio) = &prefs.audio {
@@ -259,6 +262,8 @@ impl LightningDawApp {
             track_sel: Selection::default(),
             modifiers: egui::Modifiers::NONE,
             loop_selection: Vec::new(),
+            updates: Default::default(),
+            send_update,
             quit_requested: false,
             quit_confirmed: false,
             maximize_sent: false,
@@ -326,7 +331,10 @@ impl LightningDawApp {
         app
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        send_update: crossbeam_channel::Sender<tempfile::NamedTempFile>,
+    ) -> Self {
         // Ctrl++ / Ctrl+- zoom the timeline, not the whole window
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
@@ -335,7 +343,9 @@ impl LightningDawApp {
         let prefs = Prefs::load();
         // UI-only mode for layout work: no audio device, no plugin loading, no auto scan.
         let ui_only = std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_some();
-        let mut app = Self::initial_state(prefs, plugin_cache, PluginDefaults::of_app(), ui_only);
+        let mut app = Self::initial_state(
+            prefs, plugin_cache, PluginDefaults::of_app(), ui_only, send_update,
+        );
         set_look(&cc.egui_ctx, &app.look);
         app.devices = AudioEngine::list_devices();
         app.midi_ports = MidiManager::list_input_ports();
@@ -400,6 +410,7 @@ impl LightningDawApp {
 
         if !ui_only {
             app.start_startup_scan();
+            app.updates.start();
         }
 
         app.reset_history();
@@ -1095,7 +1106,7 @@ impl LightningDawApp {
     /// Starts in the songs folder; a song saved there gets a folder of its own.
     fn save_session_as(&mut self) -> bool {
         self.capture_all_plugin_states();
-        let folder = songs_folder();
+        let folder = self.prefs.songs_folder();
         let _ = std::fs::create_dir_all(&folder);
         let Some(picked) = rfd::FileDialog::new()
             .add_filter("Lightning Session", &["ldaw"])
@@ -2264,7 +2275,7 @@ impl LightningDawApp {
                     if self.song_switch_blocked() {
                         continue;
                     }
-                    let folder = songs_folder();
+                    let folder = self.prefs.songs_folder();
                     let _ = std::fs::create_dir_all(&folder);
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Song", &song::SONG_FILES)
@@ -2703,6 +2714,8 @@ impl eframe::App for LightningDawApp {
                     &mut self.console_channel_list,
                     &mut self.console_instruments,
                     &mut self.show_settings,
+                    &self.prefs,
+                    &mut self.updates,
                     editor_shown,
                     console_shown,
                     !self.undo_stack.is_empty() || self.history_dirty,
@@ -2954,6 +2967,11 @@ impl eframe::App for LightningDawApp {
         self.draw_render_windows(ctx);
         self.draw_mixer_windows(ctx, &open_editor_ids, &mut actions);
         self.draw_song_windows(ctx);
+        let busy = self.recorder.is_some() || self.render_job.is_some()
+            || self.song_window.is_some() || self.quit_confirmed;
+        if self.updates.draw(ctx, busy) {
+            self.leave_song(Leave::Update);
+        }
 
         // Floating drag-and-drop ghost pill
         let ghost = self
