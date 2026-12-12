@@ -76,6 +76,11 @@ impl Prefs {
             .map(|d| d.config_dir().join("prefs.json"))
     }
 
+    /// The folder the app keeps its settings in: where prefs.json is.
+    pub fn dir() -> Option<PathBuf> {
+        Self::path()?.parent().map(Into::into)
+    }
+
     pub fn load() -> Self {
         let saved = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())

@@ -1207,6 +1207,7 @@ mod tests {
             on,
             loaded,
             current: id == 2,
+            has_default: false,
         };
         set_tabs(
             hwnd,

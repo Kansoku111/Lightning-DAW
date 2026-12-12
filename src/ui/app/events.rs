@@ -4,7 +4,7 @@ use super::LightningDawApp;
 use crate::audio::bounce::{peak_of, reversed, save_new_audio};
 use crate::model::plugin::PluginDescriptor;
 use crate::model::render::GAIN_RANGE_DB;
-use crate::model::session::{Clip, ClipContent, ClipId, InsertId, InsertSlot, TrackId};
+use crate::model::session::{Clip, ClipContent, ClipId, InsertId, TrackId};
 use crate::vst3_host::PluginInstance;
 
 impl LightningDawApp {
@@ -171,17 +171,13 @@ impl LightningDawApp {
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
         match PluginInstance::load(plugin.clone(), sr, bs) {
-            Ok(inst) => {
+            Ok(mut inst) => {
                 let id = self.session.alloc_insert_id();
+                let slot = self.defaults.new_slot(id, plugin);
+                super::apply_state(&mut inst, &slot);
                 self.register_plugin(id, inst);
                 if let Some(c) = self.session.find_clip_mut(clip) {
-                    c.fx.push(InsertSlot {
-                        id,
-                        plugin,
-                        enabled: true,
-                        state_hex: None,
-                        deactivated: false,
-                    });
+                    c.fx.push(slot);
                     return Some(id);
                 }
                 None
@@ -194,7 +190,7 @@ impl LightningDawApp {
     }
 
     /// Settings of a live plugin, to carry into a copy.
-    fn plugin_state(&self, id: InsertId) -> Option<String> {
+    pub(super) fn plugin_state(&self, id: InsertId) -> Option<String> {
         let inst = self.engine.plugins.lock().get(&id).cloned();
         inst.and_then(|i| i.lock().save_state_hex())
     }

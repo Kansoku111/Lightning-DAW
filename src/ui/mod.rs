@@ -277,6 +277,13 @@ pub enum UiAction {
     RemoveInsert {
         insert_id: InsertId,
     },
+    /// Keep the plugin's settings as what it starts with when added again
+    SavePluginDefault {
+        insert_id: InsertId,
+    },
+    ResetPluginDefault {
+        insert_id: InsertId,
+    },
     /// Up or down within its rack
     MoveInsert {
         insert_id: InsertId,
@@ -715,6 +722,16 @@ pub fn instrument_slot(
                 ui.close_menu();
             }
         });
+        // An instrument's window has no tabs, so its default is set here
+        ui.separator();
+        if ui.button("デフォルトとして保存").clicked() {
+            actions.push(UiAction::SavePluginDefault { insert_id });
+            ui.close_menu();
+        }
+        if ui.button("デフォルトをリセット").clicked() {
+            actions.push(UiAction::ResetPluginDefault { insert_id });
+            ui.close_menu();
+        }
         ui.separator();
         if ui
             .button(if deactivated { "有効化" } else { "無効化" })

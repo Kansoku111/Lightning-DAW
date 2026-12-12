@@ -2,7 +2,7 @@
 //!
 //! Above the plugin sits a strip of tabs, one per plugin of the rack, as in
 //! Studio One: a tab's dot turns its plugin on and off, its name shows that
-//! plugin in the window.
+//! plugin in the window, and a right click opens its menu.
 
 /// What the window is opened as.
 pub struct EditorSpec<'a> {
@@ -34,6 +34,8 @@ pub struct Tab {
     pub loaded: bool,
     /// The plugin this window shows
     pub current: bool,
+    /// A default is saved for the plugin (its menu can reset it)
+    pub has_default: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,10 @@ pub enum TabClick {
     Show(u64),
     /// Its on / off dot
     Power(u64),
+    // The tab's menu
+    SaveDefault(u64),
+    ResetDefault(u64),
+    Delete(u64),
 }
 
 #[cfg(windows)]
@@ -51,10 +57,12 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Once};
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+        BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+        CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
         GetStockObject, GetTextExtentPoint32W, InvalidateRect, RedrawWindow, SelectObject, SetBkMode,
         SetDCBrushColor, SetDCPenColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
         DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
@@ -68,7 +76,9 @@ mod win {
         TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        AdjustWindowRectEx, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
+        DefWindowProcW, DestroyMenu, DestroyWindow, TrackPopupMenu, MF_GRAYED, MF_SEPARATOR,
+        MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_RBUTTONUP,
         GetClientRect, GetParent, GetWindowLongPtrW, IsIconic, LoadCursorW, RegisterClassExW,
         SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
         ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
@@ -277,6 +287,53 @@ mod win {
         EndPaint(hwnd, &ps);
     }
 
+    fn push_click(hwnd: HWND, click: TabClick) {
+        let mut clicks = CLICKS.lock().unwrap_or_else(|e| e.into_inner());
+        if clicks.len() < 64 {
+            clicks.push((hwnd as isize, click));
+        }
+    }
+
+    /// The menu of plugin `id`'s tab, at a point of the window. It runs its own
+    /// message loop, which calls back into this window: hold no `State` here.
+    unsafe fn tab_menu(
+        hwnd: HWND,
+        id: u64,
+        has_default: bool,
+        lparam: LPARAM,
+    ) -> Option<TabClick> {
+        const SAVE: usize = 1;
+        const RESET: usize = 2;
+        const DELETE: usize = 3;
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        let item = |flags: u32, command: usize, label: &str| {
+            AppendMenuW(menu, flags, command, to_wide(label).as_ptr());
+        };
+        item(MF_STRING, SAVE, "デフォルトとして保存");
+        let reset = if has_default { MF_STRING } else { MF_STRING | MF_GRAYED };
+        item(reset, RESET, "デフォルトをリセット");
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        item(MF_STRING, DELETE, "削除");
+        let mut at = POINT {
+            x: (lparam & 0xFFFF) as i16 as i32,
+            y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+        };
+        ClientToScreen(hwnd, &mut at);
+        SetForegroundWindow(hwnd);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        let picked = TrackPopupMenu(menu, flags, at.x, at.y, 0, hwnd, std::ptr::null());
+        DestroyMenu(menu);
+        match picked as usize {
+            SAVE => Some(TabClick::SaveDefault(id)),
+            RESET => Some(TabClick::ResetDefault(id)),
+            DELETE => Some(TabClick::Delete(id)),
+            _ => None,
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -350,10 +407,17 @@ mod win {
                         None
                     };
                     if let Some(click) = click {
-                        let mut clicks = CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-                        if clicks.len() < 64 {
-                            clicks.push((hwnd as isize, click));
-                        }
+                        push_click(hwnd, click);
+                    }
+                }
+                0
+            }
+            WM_RBUTTONUP => {
+                let tab = hit(st, lparam).map(|(i, _)| (st.tabs[i].id, st.tabs[i].has_default));
+                // `st` is not used past here (see `tab_menu`)
+                if let Some((id, has_default)) = tab {
+                    if let Some(click) = tab_menu(hwnd, id, has_default, lparam) {
+                        push_click(hwnd, click);
                     }
                 }
                 0

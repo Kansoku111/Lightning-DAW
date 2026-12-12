@@ -3,6 +3,7 @@ use crate::audio::media::is_audio_file;
 use crate::model::automation::ParamTarget;
 use crate::audio::{AudioDeviceLists, AudioEngine, MidiManager, RetroEvent};
 use crate::model::plugin::{PluginCache, PluginDescriptor};
+use crate::model::plugin_defaults::PluginDefaults;
 use crate::model::prefs::Prefs;
 use crate::model::range::extent;
 use crate::model::ripple::Origin;
@@ -50,6 +51,8 @@ mod commands;
 mod events;
 mod melodyne;
 mod mixer;
+#[cfg(all(test, windows))]
+mod plugin_tab_tests;
 mod render;
 mod song;
 mod views;
@@ -194,6 +197,8 @@ pub struct LightningDawApp {
     key_window: isize,
     /// The preset file each plugin was last set from
     preset_at: HashMap<InsertId, PathBuf>,
+    /// What plugins start with when they are added
+    defaults: PluginDefaults,
     /// A window of the song as a whole (add tracks, setup, import, closing)
     song_window: Option<SongWindow>,
     /// The song as it was last saved or opened, to know about unsaved changes
@@ -328,6 +333,7 @@ impl LightningDawApp {
             group_held: HashMap::new(),
             key_window: 0,
             preset_at: HashMap::new(),
+            defaults: PluginDefaults::of_app(),
             song_window: None,
             saved: String::new(),
             last_pad: None,
@@ -814,8 +820,76 @@ impl LightningDawApp {
                 TabClick::Show(to) => {
                     self.switch_plugin_editor(from, to, hwnd);
                 }
+                TabClick::SaveDefault(insert_id) => self.save_plugin_default(insert_id),
+                TabClick::ResetDefault(insert_id) => self.reset_plugin_default(insert_id),
+                TabClick::Delete(insert_id) => {
+                    // The window shown loses its plugin: the neighbour takes it
+                    // over first. With none to show, removing closes it.
+                    if insert_id == from {
+                        if let Some(to) = self.neighbour_of(insert_id) {
+                            self.switch_plugin_editor(from, to, hwnd);
+                        }
+                    }
+                    actions.push(UiAction::RemoveInsert { insert_id });
+                }
             }
         }
+    }
+
+    fn neighbour_of(&self, insert_id: InsertId) -> Option<InsertId> {
+        let rack = self.session.slot_rack(insert_id)?;
+        let plugins = self.engine.plugins.lock();
+        neighbour_tab(rack, insert_id, |slot| {
+            !slot.deactivated && plugins.contains_key(&slot.id)
+        })
+    }
+
+    fn save_plugin_default(&mut self, insert_id: InsertId) {
+        let Some(slot) = self.session.all_slots().find(|i| i.id == insert_id).cloned() else {
+            return;
+        };
+        // A deactivated plugin's settings are the ones the song holds
+        let inst = self.engine.plugins.lock().get(&insert_id).cloned();
+        let state = match inst {
+            Some(inst) => inst.lock().save_state_hex(),
+            None => slot.state_hex,
+        };
+        let saved = state
+            .ok_or_else(|| "設定を読み取れません".to_string())
+            .and_then(|state| self.defaults.save(&slot.plugin, &state));
+        self.status_message = match saved {
+            Ok(()) => format!("{} のデフォルトを保存しました", slot.plugin.name),
+            Err(e) => format!("デフォルトを保存できません ({}): {}", slot.plugin.name, e),
+        };
+        self.sync_editor_tabs();
+    }
+
+    fn reset_plugin_default(&mut self, insert_id: InsertId) {
+        let Some(slot) = self.session.all_slots().find(|i| i.id == insert_id) else {
+            return;
+        };
+        let name = &slot.plugin.name;
+        self.status_message = match self.defaults.reset(&slot.plugin) {
+            Ok(true) => format!("{name} のデフォルトをリセットしました"),
+            Ok(false) => format!("{name} のデフォルトはありません"),
+            Err(e) => format!("デフォルトをリセットできません ({name}): {e}"),
+        };
+        self.sync_editor_tabs();
+    }
+
+    /// Puts the plugin's live settings into the song and the last undo step, so
+    /// that undoing its removal brings it back as it was.
+    fn keep_state_for_undo(&mut self, insert_id: InsertId) {
+        self.commit_history();
+        let Some(state) = self.plugin_state(insert_id) else {
+            return;
+        };
+        for song in [&mut self.session, &mut self.committed] {
+            if let Some(slot) = song.all_slots_mut().find(|i| i.id == insert_id) {
+                slot.state_hex = Some(state.clone());
+            }
+        }
+        self.committed_json = serde_json::to_string(&self.committed).unwrap_or_default();
     }
 
     fn close_plugin_editor(&mut self, insert_id: InsertId) {
@@ -843,6 +917,7 @@ impl LightningDawApp {
                     on: s.enabled,
                     loaded: !s.deactivated,
                     current: s.id == id,
+                    has_default: self.defaults.has(&s.plugin),
                 })
                 .collect();
             editor_window::set_tabs(hwnd, &tabs);
@@ -954,8 +1029,10 @@ impl LightningDawApp {
         let sr = self.engine.actual_sample_rate;
         let bs = self.engine.actual_buffer_size as usize;
         match PluginInstance::load(plugin.clone(), sr, bs) {
-            Ok(inst) => {
+            Ok(mut inst) => {
                 let ins_id = self.session.alloc_insert_id();
+                let slot = self.defaults.new_slot(ins_id, plugin.clone());
+                apply_state(&mut inst, &slot);
                 self.register_plugin(ins_id, inst);
                 let is_instrument = plugin.category == PluginCategory::Instrument;
                 let target = if is_instrument && kind != TrackKind::Instrument {
@@ -968,13 +1045,6 @@ impl LightningDawApp {
                     id
                 } else {
                     track_id
-                };
-                let slot = InsertSlot {
-                    id: ins_id,
-                    plugin: plugin.clone(),
-                    enabled: true,
-                    state_hex: None,
-                    deactivated: false,
                 };
                 let mut replaced = None;
                 if let Some(tr) = self.session.find_track_mut(target) {
@@ -2067,7 +2137,10 @@ impl LightningDawApp {
                         ins.enabled = !ins.enabled;
                     }
                 }
+                UiAction::SavePluginDefault { insert_id } => self.save_plugin_default(insert_id),
+                UiAction::ResetPluginDefault { insert_id } => self.reset_plugin_default(insert_id),
                 UiAction::RemoveInsert { insert_id } => {
+                    self.keep_state_for_undo(insert_id);
                     self.session.remove_slot(insert_id);
                     self.engine.sync_session(&self.session);
                     self.retire_plugins(&[insert_id]);
@@ -2978,6 +3051,29 @@ fn os_cursor_pos(_ctx: &egui::Context) -> Option<egui::Pos2> {
     None
 }
 
+/// Puts the settings a slot carries into its freshly loaded plugin.
+fn apply_state(inst: &mut PluginInstance, slot: &InsertSlot) {
+    if let Some(ref hex) = slot.state_hex {
+        inst.load_state_hex(hex);
+        inst.refresh_latency();
+    }
+}
+
+/// The tab that takes over when `gone` is removed: the next one that can be
+/// shown, else the nearest before it.
+fn neighbour_tab(
+    rack: &[InsertSlot],
+    gone: InsertId,
+    shows: impl Fn(&InsertSlot) -> bool,
+) -> Option<InsertId> {
+    let at = rack.iter().position(|s| s.id == gone)?;
+    let after = rack[at + 1..].iter();
+    after
+        .chain(rack[..at].iter().rev())
+        .find(|s| shows(s))
+        .map(|s| s.id)
+}
+
 fn find_open_rack_window(
     rack: &[InsertSlot],
     insert_id: InsertId,
@@ -3037,6 +3133,33 @@ mod tests {
 
         open.get(&2).unwrap().store(true, Ordering::Relaxed);
         assert_eq!(find_open_rack_window(&rack, 3, &tabs, &open), None);
+    }
+
+    #[test]
+    fn a_deleted_tab_hands_over_to_its_neighbour() {
+        let mut rack = [slot(1), slot(2), slot(3), slot(4)];
+        rack[2].deactivated = true;
+        let next = |rack: &[InsertSlot], gone| neighbour_tab(rack, gone, |s| !s.deactivated);
+        assert_eq!(next(&rack, 1), Some(2));
+        // Past the one that cannot be shown
+        assert_eq!(next(&rack, 2), Some(4));
+        // The last one: the nearest before it
+        assert_eq!(next(&rack, 4), Some(2));
+        assert_eq!(next(&rack[..1], 1), None);
+    }
+
+    #[test]
+    fn a_removed_plugin_leaves_its_rack_and_event() {
+        let mut session = Session::new_song();
+        let mut track = session.create_track("t", TrackKind::Audio);
+        track.inserts = vec![slot(1), slot(2)];
+        session.tracks.push(track);
+        session.master.inserts = vec![slot(3)];
+        session.remove_slot(1);
+        session.remove_slot(3);
+        let left: Vec<InsertId> = session.all_slots().map(|s| s.id).collect();
+        assert_eq!(left, vec![2]);
+        assert!(session.slot_rack(1).is_none());
     }
 
     /// `restore_snapshot` / `new_song` / `load_session` use these two helpers.

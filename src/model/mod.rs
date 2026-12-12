@@ -13,6 +13,7 @@ pub mod step_input;
 pub mod pattern;
 pub mod pen;
 pub mod plugin;
+pub mod plugin_defaults;
 pub mod prefs;
 pub mod quantize;
 pub mod render;
