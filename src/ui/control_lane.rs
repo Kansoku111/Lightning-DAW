@@ -1,12 +1,12 @@
 //! Domino's event graph under the piano roll: controller and pitch bend values
-//! of the track, drawn with the pen, picked and moved with the select tool,
+//! of the track, drawn smoothly by dragging, adjusted with double-click / move,
 //! wiped with the eraser.
 
 use crate::model::controls::{self, bend_from_semitones, bend_semitones, Control, Lane, Shape};
 use crate::model::event_list::eval;
 use crate::theme::mix_color;
 use crate::ui::{EditCmd, Tool};
-use egui::{Align2, Color32, CornerRadius, FontId, Id, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use egui::{Align2, Color32, CornerRadius, FontId, Id, Modifiers, Pos2, Rect, Sense, Stroke, Ui};
 
 /// Semitones a full pitch bend goes either way (the usual synth setting).
 pub const BEND_RANGE: f64 = 2.0;
@@ -67,6 +67,17 @@ impl CtlState {
             })
             .collect();
     }
+
+    pub fn is_dragging(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// Cancels an active drag and restores the control list from before the press.
+    pub fn cancel(&mut self, ctls: &mut Vec<Control>) {
+        if let Some(g) = self.gesture.take() {
+            *ctls = g.orig;
+        }
+    }
 }
 
 struct Gesture {
@@ -77,6 +88,8 @@ struct Gesture {
     from: (f64, f64),
     last: (f64, f64),
     orig: Vec<Control>,
+    /// Merged sorted `(start, end)` spans of selected notes at the press (if any)
+    only: Option<Vec<(f64, f64)>>,
     seed: u64,
 }
 
@@ -84,7 +97,6 @@ struct Gesture {
 enum Kind {
     Draw,
     Move,
-    Rubber,
     Erase,
 }
 
@@ -113,7 +125,7 @@ impl View {
     }
 }
 
-pub struct LaneInput {
+pub struct LaneInput<'a> {
     pub tool: Tool,
     pub shape: Shape,
     /// Distance of drawn points, beats
@@ -122,18 +134,24 @@ pub struct LaneInput {
     pub view: View,
     pub modifiers: Modifiers,
     pub seed: u64,
+    /// Merged sorted `(start, end)` beat spans of selected notes; `None` edits everywhere
+    pub only: Option<&'a [(f64, f64)]>,
     /// The roll's colors, so these lanes match the velocity lane
     pub pal: super::piano_roll::RollPalette,
 }
 
+fn in_only(only: Option<&[(f64, f64)]>, beat: f64) -> bool {
+    only.is_none_or(|spans| spans.iter().any(|&(s, e)| beat >= s - 1e-9 && beat <= e + 1e-9))
+}
+
 fn value_y(lane: Lane, rect: Rect, value: f64) -> f32 {
     let (lo, hi) = lane.range();
-    rect.bottom() - 3.0 - (rect.height() - 6.0) * ((value - lo as f64) / (hi - lo) as f64) as f32
+    rect.bottom() - 3.0 - (rect.height() - 6.0).max(1.0) * ((value - lo as f64) / (hi - lo) as f64) as f32
 }
 
 fn y_value(lane: Lane, rect: Rect, y: f32) -> f64 {
     let (lo, hi) = lane.range();
-    let t = ((rect.bottom() - 3.0 - y) / (rect.height() - 6.0)).clamp(0.0, 1.0) as f64;
+    let t = ((rect.bottom() - 3.0 - y) / (rect.height() - 6.0).max(1.0)).clamp(0.0, 1.0) as f64;
     (lo as f64 + t * (hi - lo) as f64).round()
 }
 
@@ -163,13 +181,21 @@ pub fn control_lane(
     ctls: &mut Vec<Control>,
     lane: Lane,
     rect: Rect,
-    inp: &LaneInput,
+    inp: &LaneInput<'_>,
 ) {
     let view = inp.view;
     let resp = ui.interact(rect, Id::new(("pr_lane", lane)), Sense::click_and_drag());
-    let (ptr, primary_pressed, primary_down) = ui.input(|i| {
-        (i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down())
+    let (ptr, primary_pressed, primary_down, secondary_pressed) = ui.input(|i| {
+        (
+            i.pointer.interact_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.secondary_pressed(),
+        )
     });
+    if secondary_pressed && st.gesture.as_ref().is_some_and(|g| g.lane == lane) {
+        st.cancel(ctls);
+    }
     st.selected.retain(|&i| i < ctls.len());
     let snap = |b: f64| if inp.step > 0.0 { (b / inp.step).round() * inp.step } else { b };
     let here = ptr.map(|p| (snap(view.beat(p.x)).max(0.0), y_value(lane, rect, p.y)));
@@ -177,7 +203,7 @@ pub fn control_lane(
     let hit = ptr.and_then(|p| {
         ctls.iter()
             .enumerate()
-            .filter(|(_, c)| c.lane == lane)
+            .filter(|(_, c)| c.lane == lane && in_only(inp.only, c.beat))
             .map(|(i, c)| {
                 let d = (view.x(c.beat) - p.x).abs() + 0.5 * (value_y(lane, rect, c.value as f64) - p.y).abs();
                 (i, d)
@@ -187,33 +213,28 @@ pub fn control_lane(
             .map(|(i, _)| i)
     });
 
-    if primary_pressed && resp.is_pointer_button_down_on() && st.gesture.is_none() {
+    if resp.double_clicked() && inp.tool == Tool::Arrow {
+        if let Some(i) = hit {
+            if st.gesture.as_ref().is_some_and(|g| g.lane == lane) {
+                st.cancel(ctls);
+            }
+            if !st.selected.contains(&i) {
+                st.selected = vec![i];
+            }
+            let at = Pos2::new(view.x(ctls[i].beat), value_y(lane, rect, ctls[i].value as f64));
+            st.typing = Some(Typing { lane, text: shown(lane, ctls[i].value), at, fresh: true });
+        }
+    } else if primary_pressed && resp.is_pointer_button_down_on() && st.gesture.is_none() {
         if let (Some(p), Some(h)) = (ptr, here) {
             let kind = match inp.tool {
                 Tool::Pen => Some(Kind::Draw),
-                Tool::Arrow => Some(match hit {
-                    Some(i) => {
-                        if inp.modifiers.command {
-                            match st.selected.iter().position(|&s| s == i) {
-                                Some(k) => {
-                                    st.selected.remove(k);
-                                }
-                                None => st.selected.push(i),
-                            }
-                        } else if !st.selected.contains(&i) {
-                            st.selected = vec![i];
-                        }
-                        Kind::Move
-                    }
-                    None => {
-                        if !inp.modifiers.command {
-                            st.selected.clear();
-                        }
-                        Kind::Rubber
-                    }
-                }),
                 Tool::Eraser => Some(Kind::Erase),
-                _ => None,
+                Tool::Arrow => Some(if hit.is_some_and(|i| st.selected.contains(&i)) {
+                    Kind::Move
+                } else {
+                    Kind::Draw
+                }),
+                _ => Some(Kind::Draw),
             };
             if let Some(kind) = kind {
                 if matches!(kind, Kind::Draw | Kind::Erase) {
@@ -225,22 +246,13 @@ pub fn control_lane(
                     _ => h,
                 };
                 let orig = ctls.clone();
-                st.gesture = Some(Gesture { lane, kind, origin: p, from, last: from, orig, seed: inp.seed });
+                let only = inp.only.map(|s| s.to_vec());
+                st.gesture = Some(Gesture { lane, kind, origin: p, from, last: from, orig, only, seed: inp.seed });
             }
-        }
-    }
-    if resp.double_clicked() && inp.tool == Tool::Arrow {
-        if let Some(i) = hit {
-            if !st.selected.contains(&i) {
-                st.selected = vec![i];
-            }
-            let at = Pos2::new(view.x(ctls[i].beat), value_y(lane, rect, ctls[i].value as f64));
-            st.typing = Some(Typing { lane, text: shown(lane, ctls[i].value), at, fresh: true });
         }
     }
 
     // The running gesture
-    let mut rubber = None;
     if let Some(g) = st.gesture.as_mut().filter(|g| g.lane == lane) {
         if let (Some(p), Some(h)) = (ptr, here) {
             match g.kind {
@@ -258,8 +270,23 @@ pub fn control_lane(
                         ctls.clone_from(&g.orig);
                         g.from
                     };
-                    let new = controls::stroke(lane, shape, a, h, inp.step, g.seed);
-                    controls::replace(ctls, lane, a.0.min(h.0), a.0.max(h.0), new);
+                    match &g.only {
+                        Some(spans) => {
+                            let (lo, hi) = (a.0.min(h.0), a.0.max(h.0));
+                            for &(s, e) in spans {
+                                let seg_lo = lo.max(s);
+                                let seg_hi = hi.min(e);
+                                if seg_lo <= seg_hi + 1e-9 {
+                                    let new = controls::stroke_clipped(lane, shape, a, h, s, e, inp.step, g.seed);
+                                    controls::replace(ctls, lane, seg_lo, seg_hi, new);
+                                }
+                            }
+                        }
+                        None => {
+                            let new = controls::stroke(lane, shape, a, h, inp.step, g.seed);
+                            controls::replace(ctls, lane, a.0.min(h.0), a.0.max(h.0), new);
+                        }
+                    }
                 }
                 Kind::Move => {
                     let (lo, hi) = lane.range();
@@ -276,27 +303,20 @@ pub fn control_lane(
                         }
                     }
                 }
-                Kind::Rubber => {
-                    rubber = Some(Rect::from_two_pos(g.origin, p));
-                }
                 Kind::Erase => {
                     let reach = 4.0 / view.ppb as f64;
                     let (a, b) = (view.beat(g.origin.x).min(view.beat(p.x)), view.beat(g.origin.x).max(view.beat(p.x)));
-                    ctls.retain(|c| c.lane != lane || c.beat < a - reach || c.beat > b + reach);
+                    ctls.retain(|c| {
+                        c.lane != lane
+                            || c.beat < a - reach
+                            || c.beat > b + reach
+                            || !in_only(g.only.as_deref(), c.beat)
+                    });
                 }
             }
             g.last = h;
         }
         if !primary_down {
-            if let (Kind::Rubber, Some(p)) = (g.kind, ptr) {
-                let r = Rect::from_two_pos(g.origin, p);
-                for (i, c) in ctls.iter().enumerate() {
-                    let at = Pos2::new(view.x(c.beat), value_y(lane, rect, c.value as f64));
-                    if c.lane == lane && r.expand(2.0).contains(at) && !st.selected.contains(&i) {
-                        st.selected.push(i);
-                    }
-                }
-            }
             st.gesture = None;
         }
     }
@@ -304,16 +324,40 @@ pub fn control_lane(
     // ---- Painting ----
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::ZERO, inp.pal.lane_bg);
+    if let Some(spans) = inp.only {
+        let shade = Color32::from_rgba_unmultiplied(0, 0, 0, inp.pal.outside_alpha);
+        let mut from = rect.left();
+        for &(s, e) in spans {
+            let x0 = view.x(s).clamp(rect.left(), rect.right());
+            let x1 = view.x(e).clamp(rect.left(), rect.right());
+            if x0 > from {
+                p.rect_filled(
+                    Rect::from_min_max(Pos2::new(from, rect.top()), Pos2::new(x0, rect.bottom())),
+                    CornerRadius::ZERO,
+                    shade,
+                );
+            }
+            from = from.max(x1);
+        }
+        if from < rect.right() {
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(from, rect.top()), Pos2::new(rect.right(), rect.bottom())),
+                CornerRadius::ZERO,
+                shade,
+            );
+        }
+    }
     if lane == Lane::Bend {
         let y = value_y(lane, rect, 0.0);
         p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0_f32, inp.pal.lane_mid));
     }
     let mut order: Vec<usize> = (0..ctls.len()).filter(|&i| ctls[i].lane == lane).collect();
     order.sort_by(|&a, &b| ctls[a].beat.total_cmp(&ctls[b].beat));
-    let line = Stroke::new(1.0_f32, inp.color.gamma_multiply(0.7));
+    let line = Stroke::new(1.2_f32, inp.color.gamma_multiply(0.8));
     for (k, &i) in order.iter().enumerate() {
         let c = ctls[i];
         let x = view.x(c.beat);
+        let prev_x = k.checked_sub(1).map(|m| view.x(ctls[order[m]].beat));
         let next_x = order.get(k + 1).map_or(rect.right(), |&j| view.x(ctls[j].beat));
         if next_x < rect.left() || x > rect.right() {
             continue;
@@ -325,11 +369,12 @@ pub fn control_lane(
             p.line_segment([Pos2::new(next_x, y), Pos2::new(next_x, ny)], line);
         }
         let selected = st.selected.contains(&i);
-        let col = if selected { mix_color(inp.color, Color32::WHITE, 0.5) } else { inp.color };
-        p.circle_filled(Pos2::new(x, y), if selected { 3.0 } else { 2.2 }, col);
-    }
-    if let Some(r) = rubber {
-        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, inp.pal.text_dim), StrokeKind::Inside);
+        let sparse = prev_x.is_none_or(|px| x - px >= 6.0)
+            && order.get(k + 1).is_none_or(|&j| view.x(ctls[j].beat) - x >= 6.0);
+        if selected || sparse {
+            let col = if selected { mix_color(inp.color, Color32::WHITE, 0.5) } else { inp.color };
+            p.circle_filled(Pos2::new(x, y), if selected { 3.0 } else { 2.2 }, col);
+        }
     }
     // The value under the pointer while drawing or moving
     let busy = st.gesture.as_ref().is_some_and(|g| g.lane == lane && matches!(g.kind, Kind::Draw | Kind::Move));

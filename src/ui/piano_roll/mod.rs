@@ -183,10 +183,17 @@ struct VelStroke {
     /// (beat, velocity) at the press and last frame
     from: (f64, f64),
     last: (f64, f64),
+    /// Pointer position at the press and last frame (px)
+    press_x: f32,
+    last_pos: Pos2,
     /// Velocities before the stroke
     orig: Vec<u8>,
     /// Only these notes change (the selection at the press)
     only: Option<Vec<usize>>,
+    /// Open notes at the pressed bar's beat (for smooth vertical drags on a bar)
+    grabbed: Vec<usize>,
+    /// True once the drag has moved horizontally into a sweep across bars
+    swept: bool,
     /// Drawing a shape from the press (not freehand)
     line: Option<Shape>,
     /// Random values stay the same through the stroke
@@ -505,7 +512,10 @@ impl EditorState {
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some() || self.rubber.is_some()
+        self.drag.is_some()
+            || self.rubber.is_some()
+            || self.vel_drag.is_some()
+            || self.ctl.is_dragging()
     }
 
     /// Scrolls so a note can be seen in `grid`.
@@ -806,14 +816,16 @@ pub fn draw_piano_roll(
     // ---------- The lanes under the notes ----------
     let velocity = panes.velocity();
     gestures::velocity_stroke(ui, st, &view, &ptr, velocity.unwrap_or(Rect::NOTHING), &mut work.notes);
+    let sel_spans = selected_spans(&work.notes, &st.selected);
     let inp = LaneInput {
         tool: na.tool,
         shape: st.shape,
-        step: (grid_len / 4.0).max(1.0 / 32.0),
+        step: control_step(st.px_per_beat),
         color,
         view: view.lanes(),
         modifiers: ptr.modifiers,
         seed: ptr.seed(),
+        only: (!sel_spans.is_empty()).then_some(sel_spans.as_slice()),
         pal,
     };
     for (shown, rect) in &panes.lanes {
@@ -875,4 +887,37 @@ fn put_back(
             actions.push(UiAction::SelectTrack(to));
         }
     }
+}
+
+/// Clean power-of-two beat step (`1/64 ..= 1/4`) targeting ~2 px spacing so control
+/// curves draw smoothly at any zoom level and grid setting.
+fn control_step(ppb: f32) -> f64 {
+    let target = 2.0 / ppb.max(1.0) as f64;
+    let mut step = 1.0 / 64.0;
+    while step < target && step < 0.25 {
+        step *= 2.0;
+    }
+    step
+}
+
+/// Merged, sorted `(start, end)` beat spans of the selected notes.
+fn selected_spans(notes: &[MidiNote], selected: &Selection<usize>) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = selected
+        .iter()
+        .filter_map(|&i| notes.get(i))
+        .map(|n| (n.start, n.start + n.length.max(0.0)))
+        .collect();
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut().filter(|last| s <= last.1 + 1e-9) {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
 }

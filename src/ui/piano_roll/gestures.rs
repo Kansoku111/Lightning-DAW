@@ -639,8 +639,29 @@ pub(super) fn menu(
     asked
 }
 
-/// The velocity lane: bars the pointer passes take its height; Shift draws a line, Ctrl
-/// a curve.
+/// Finds all open notes at the beat of the open note closest to `beat` within `reach`.
+fn velocity_column(notes: &[MidiNote], only: Option<&[usize]>, beat: f64, reach: f64) -> Vec<usize> {
+    let closest = notes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|o| o.contains(i)))
+        .map(|(_, n)| (n.start, (n.start - beat).abs()))
+        .filter(|(_, d)| *d <= reach)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(b, _)| b);
+    let Some(target) = closest else {
+        return Vec::new();
+    };
+    notes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| only.is_none_or(|o| o.contains(i)) && (n.start - target).abs() <= 1e-6)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The velocity lane: click-hold-drag smoothly adjusts a bar vertically or sweeps across
+/// bars freehand; Shift draws a line, Ctrl a curve. If notes are selected, only those change.
 pub(super) fn velocity_stroke(
     ui: &Ui,
     st: &mut EditorState,
@@ -650,53 +671,150 @@ pub(super) fn velocity_stroke(
     notes: &mut [MidiNote],
 ) {
     let vresp = ui.interact(vel, Id::new("pr_vel"), Sense::click_and_drag());
-    if vresp.is_pointer_button_down_on() {
+    if ptr.secondary_pressed {
+        if let Some(stroke) = st.vel_drag.take() {
+            for (n, &v) in notes.iter_mut().zip(&stroke.orig) {
+                n.velocity = v;
+            }
+            return;
+        }
+    }
+    let velocity_at = |y: f32| {
+        (((vel.bottom() - 2.0 - y) / (vel.height() - 6.0).max(1.0)).clamp(0.0, 1.0) * 127.0)
+            .round()
+            .max(1.0) as f64
+    };
+    if ptr.primary_pressed && vresp.is_pointer_button_down_on() && st.vel_drag.is_none() {
         if let Some(p) = ptr.pos {
-            let v = (((vel.bottom() - 2.0 - p.y) / (vel.height() - 6.0)).clamp(0.0, 1.0) * 127.0)
-                .round()
-                .max(1.0) as f64;
-            let here = (view.beat_at(p.x), v);
-            let stroke = st.vel_drag.get_or_insert_with(|| VelStroke {
+            let here = (view.beat_at(p.x), velocity_at(p.y));
+            let only = (!st.selected.is_empty()).then(|| st.selected.iter().copied().collect::<Vec<_>>());
+            let reach = 5.0 / st.px_per_beat as f64;
+            let grabbed = velocity_column(notes, only.as_deref(), here.0, reach);
+            let swept = grabbed.is_empty();
+            st.vel_drag = Some(VelStroke {
                 from: here,
                 last: here,
+                press_x: p.x,
+                last_pos: p,
                 orig: notes.iter().map(|n| n.velocity).collect(),
-                only: (!st.selected.is_empty()).then(|| st.selected.iter().copied().collect()),
+                only,
+                grabbed,
+                swept,
                 line: None,
                 seed: ptr.seed(),
             });
-            let mods = ptr.modifiers;
-            let line = if mods.shift {
-                Some(Shape::Line)
-            } else if mods.ctrl {
-                Some(Shape::Slow)
-            } else {
-                (st.shape != Shape::Free).then_some(st.shape)
-            };
-            let (a, shape) = match line {
-                Some(shape) => {
-                    for (n, &v) in notes.iter_mut().zip(&stroke.orig) {
+        }
+    }
+    if !ptr.primary_down {
+        st.vel_drag = None;
+        return;
+    }
+    let Some(stroke) = st.vel_drag.as_mut() else {
+        return;
+    };
+    let Some(p) = ptr.pos else {
+        return;
+    };
+    let here = (view.beat_at(p.x), velocity_at(p.y));
+    let mods = ptr.modifiers;
+    let line = if mods.shift {
+        Some(Shape::Line)
+    } else if mods.ctrl {
+        Some(Shape::Slow)
+    } else {
+        (st.shape != Shape::Free).then_some(st.shape)
+    };
+    let is_open = |i: usize, only: Option<&[usize]>| only.is_none_or(|o| o.contains(&i));
+    let dx_from_press = (p.x - stroke.press_x).abs();
+    match line {
+        Some(shape) => {
+            for (n, &v) in notes.iter_mut().zip(&stroke.orig) {
+                n.velocity = v;
+            }
+            if !stroke.swept && dx_from_press <= 5.0 {
+                let v = here.1.round().clamp(1.0, 127.0) as u8;
+                for &i in &stroke.grabbed {
+                    if let Some(n) = notes.get_mut(i) {
                         n.velocity = v;
                     }
-                    (stroke.from, shape)
                 }
-                None => (stroke.last, Shape::Line),
-            };
-            // A few pixels either way, so a click hits the bar under it
-            let reach = 5.0 / st.px_per_beat as f64;
-            let (lo, hi) = (a.0.min(here.0) - reach, a.0.max(here.0) + reach);
-            for (i, n) in notes.iter_mut().enumerate() {
-                let open = stroke.only.as_ref().is_none_or(|o| o.contains(&i));
-                if open && (lo..=hi).contains(&n.start) {
-                    let v = shape.value(a, here, n.start, i as u64 + stroke.seed);
-                    n.velocity = v.round().clamp(1.0, 127.0) as u8;
+            } else {
+                stroke.swept = true;
+                let from_v = stroke.from.1.round().clamp(1.0, 127.0) as u8;
+                for &i in &stroke.grabbed {
+                    if let Some(n) = notes.get_mut(i) {
+                        n.velocity = from_v;
+                    }
+                }
+                let (lo, hi) = (stroke.from.0.min(here.0), stroke.from.0.max(here.0));
+                for (i, n) in notes.iter_mut().enumerate() {
+                    if is_open(i, stroke.only.as_deref()) && (lo..=hi).contains(&n.start) {
+                        let v = shape.value(stroke.from, here, n.start, i as u64 + stroke.seed);
+                        n.velocity = v.round().clamp(1.0, 127.0) as u8;
+                    }
                 }
             }
-            stroke.last = here;
-            stroke.line = line;
         }
-    } else {
-        st.vel_drag = None;
+        None => {
+            let (seg_lo, seg_hi) = (stroke.last.0.min(here.0), stroke.last.0.max(here.0));
+            let crossed_other = !stroke.swept
+                && notes.iter().enumerate().any(|(i, n)| {
+                    is_open(i, stroke.only.as_deref())
+                        && !stroke.grabbed.contains(&i)
+                        && (seg_lo..=seg_hi).contains(&n.start)
+                });
+            if !stroke.swept && (dx_from_press > 5.0 || crossed_other) {
+                // Transition from vertical bar adjustment into horizontal freehand sweep:
+                // restore the pressed column to its press height before interpolating `from -> here`.
+                stroke.swept = true;
+                let from_v = stroke.from.1.round().clamp(1.0, 127.0) as u8;
+                for &i in &stroke.grabbed {
+                    if let Some(n) = notes.get_mut(i) {
+                        n.velocity = from_v;
+                    }
+                }
+                let (lo, hi) = (stroke.from.0.min(here.0), stroke.from.0.max(here.0));
+                for (i, n) in notes.iter_mut().enumerate() {
+                    if is_open(i, stroke.only.as_deref()) && (lo..=hi).contains(&n.start) {
+                        let v = Shape::Line.value(stroke.from, here, n.start, i as u64 + stroke.seed);
+                        n.velocity = v.round().clamp(1.0, 127.0) as u8;
+                    }
+                }
+            } else if !stroke.swept {
+                let v = here.1.round().clamp(1.0, 127.0) as u8;
+                for &i in &stroke.grabbed {
+                    if let Some(n) = notes.get_mut(i) {
+                        n.velocity = v;
+                    }
+                }
+            } else {
+                if (here.0 - stroke.last.0).abs() > 1e-9 {
+                    for (i, n) in notes.iter_mut().enumerate() {
+                        if is_open(i, stroke.only.as_deref()) && (seg_lo..=seg_hi).contains(&n.start) {
+                            let v = Shape::Line.value(stroke.last, here, n.start, i as u64 + stroke.seed);
+                            n.velocity = v.round().clamp(1.0, 127.0) as u8;
+                        }
+                    }
+                }
+                // Vertical tweak directly over a bar mid-stroke (stationary horizontally)
+                let dx = (p.x - stroke.last_pos.x).abs();
+                let dy = (p.y - stroke.last_pos.y).abs();
+                if dx < 0.5 && dy > dx * 3.0 {
+                    let reach = 3.0 / st.px_per_beat as f64;
+                    let col = velocity_column(notes, stroke.only.as_deref(), here.0, reach);
+                    let v = here.1.round().clamp(1.0, 127.0) as u8;
+                    for i in col {
+                        if let Some(n) = notes.get_mut(i) {
+                            n.velocity = v;
+                        }
+                    }
+                }
+            }
+        }
     }
+    stroke.last = here;
+    stroke.last_pos = p;
+    stroke.line = line;
 }
 
 /// The lane borders: drag to resize, double click for the default height. Registered

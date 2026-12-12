@@ -933,3 +933,181 @@ fn the_volume_fader_is_dead_without_an_instrument_track() {
     assert_eq!(ed.session.tracks[0].volume_db, 0.0);
     assert!(!ed.actions.iter().any(|a| matches!(a, UiAction::SelectTrack(_))));
 }
+
+// ---- Smooth dragging and note-selection filtering in the lanes below ----
+
+/// Position in the single bottom lane at `beat` and normalized height `t` (0 = bottom, 1 = top).
+fn lane_at(ed: &Editor, beat: f64, t: f32) -> Pos2 {
+    let top = ed.lanes_top();
+    let x = LIST_W + KEYS_W + ((beat - ed.st.scroll_beats) as f32) * ed.st.px_per_beat;
+    let y = (WIN_H - 3.0) - (VEL_H - 6.0) * t;
+    Pos2::new(x, y.max(top + 4.0))
+}
+
+fn set_notes(ed: &mut Editor, notes: Vec<MidiNote>) {
+    ed.session.tracks[0].clips[0].content = ClipContent::Midi { notes };
+    ed.st.work = None;
+    ed.st.selected.clear();
+    ed.st.refs.clear();
+    for _ in 0..2 {
+        ed.step(Vec::new());
+    }
+}
+
+#[test]
+fn dragging_smoothly_across_the_velocity_lane_ramps_without_smearing_passed_notes() {
+    let mut ed = Editor::new();
+    set_notes(
+        &mut ed,
+        vec![
+            MidiNote::new(60, 0.0, 0.25, 100),
+            MidiNote::new(62, 0.25, 0.25, 100),
+            MidiNote::new(64, 0.5, 0.25, 100),
+            MidiNote::new(65, 0.75, 0.25, 100),
+            MidiNote::new(67, 1.0, 0.25, 100),
+        ],
+    );
+    // Slow 40-step diagonal sweep across closely spaced 16th notes
+    let from = lane_at(&ed, 0.0, 0.15);
+    let to = lane_at(&ed, 1.0, 0.95);
+    ed.drag_in(from, to, 40);
+    let vels: Vec<u8> = ed.notes().iter().map(|n| n.velocity).collect();
+    // Strictly increasing ramp matching the pointer path (first note stays near 0.15, not smeared up)
+    assert!(vels[0] <= 26, "first note was smeared: {vels:?}");
+    assert!(vels[4] >= 115, "last note should reach top: {vels:?}");
+    for w in vels.windows(2) {
+        assert!(w[0] < w[1], "not strictly increasing: {vels:?}");
+    }
+}
+
+#[test]
+fn velocity_drag_with_selected_notes_changes_only_the_selection_including_chords() {
+    let mut ed = Editor::new();
+    // Chord at beat 0.0 (C3 + E3), plus notes at 0.5 and 1.0
+    set_notes(
+        &mut ed,
+        vec![
+            MidiNote::new(60, 0.0, 0.5, 100), // selected
+            MidiNote::new(64, 0.0, 0.5, 100), // unselected chord mate at same beat
+            MidiNote::new(65, 0.5, 0.5, 100), // unselected in between
+            MidiNote::new(67, 1.0, 0.5, 100), // selected
+        ],
+    );
+    ed.st.select_note_refs(&[
+        NoteRef { part: 1, index: 0 },
+        NoteRef { part: 1, index: 3 },
+    ]);
+    ed.step(Vec::new());
+    let from = lane_at(&ed, 0.0, 0.2);
+    let to = lane_at(&ed, 1.0, 0.9);
+    ed.drag_in(from, to, 20);
+    let vels: Vec<u8> = ed.notes().iter().map(|n| n.velocity).collect();
+    assert!(vels[0] < 40, "selected note 0 should drop: {vels:?}");
+    assert_eq!(vels[1], 100, "unselected chord mate must not change: {vels:?}");
+    assert_eq!(vels[2], 100, "unselected middle note must not change: {vels:?}");
+    assert!(vels[3] > 105, "selected note 3 should rise: {vels:?}");
+}
+
+#[test]
+fn vertical_velocity_drag_tracks_the_clicked_bar_through_small_horizontal_drift() {
+    let mut ed = Editor::new();
+    set_notes(&mut ed, vec![MidiNote::new(60, 1.0, 0.5, 64)]);
+    // Press 2 px right of the stem, drag straight up with 3 px horizontal wobble
+    let from = lane_at(&ed, 1.0, 0.3) + Vec2::new(2.0, 0.0);
+    let to = lane_at(&ed, 1.0, 0.95) + Vec2::new(5.0, 0.0);
+    ed.drag_in(from, to, 12);
+    assert!(ed.notes()[0].velocity >= 115, "got {}", ed.notes()[0].velocity);
+}
+
+#[test]
+fn control_lane_draws_smoothly_with_the_default_tool_and_redraws_over_existing_curves() {
+    let mut ed = Editor::new();
+    assert_eq!(ed.st.tool, Tool::Arrow);
+    ed.st.lanes = vec![LaneView::Control(Lane::Cc(11))];
+    for _ in 0..2 {
+        ed.step(Vec::new());
+    }
+    // Even with coarse 1/1 grid, dragging draws dense smooth points
+    ed.session.quantize.set_grid(4.0);
+    let from = lane_at(&ed, 0.0, 0.1);
+    let to = lane_at(&ed, 2.0, 0.9);
+    ed.drag_in(from, to, 24);
+    let ctls = ed.session.tracks[0].clips[0].controls.clone();
+    assert!(ctls.len() >= 16, "expected dense smooth curve, got {} points", ctls.len());
+    assert!(ctls.first().unwrap().value < 25);
+    assert!(ctls.last().unwrap().value > 105);
+
+    // Dragging again over the middle smoothly redraws it instead of grabbing one single dot
+    let re_from = lane_at(&ed, 0.5, 0.2);
+    let re_to = lane_at(&ed, 1.5, 0.2);
+    ed.drag_in(re_from, re_to, 12);
+    let mid: Vec<i32> = ed.session.tracks[0].clips[0]
+        .controls
+        .iter()
+        .filter(|c| c.beat >= 0.6 && c.beat <= 1.4)
+        .map(|c| c.value)
+        .collect();
+    assert!(!mid.is_empty());
+    assert!(mid.iter().all(|&v| (15..=38).contains(&v)), "middle should be redrawn flat: {mid:?}");
+}
+
+#[test]
+fn control_lane_with_selected_notes_applies_only_within_selected_note_spans() {
+    let mut ed = Editor::new();
+    set_notes(
+        &mut ed,
+        vec![
+            MidiNote::new(60, 0.0, 1.0, 100), // unselected
+            MidiNote::new(64, 1.0, 1.0, 100), // selected: [1.0, 2.0]
+            MidiNote::new(67, 2.5, 1.0, 100), // unselected
+        ],
+    );
+    ed.session.tracks[0].clips[0].controls = vec![
+        Control { lane: Lane::Cc(1), beat: 0.5, value: 10 },
+        Control { lane: Lane::Cc(1), beat: 1.5, value: 10 },
+        Control { lane: Lane::Cc(1), beat: 3.0, value: 10 },
+    ];
+    ed.st.lanes = vec![LaneView::Control(Lane::Cc(1))];
+    ed.st.select_note_refs(&[NoteRef { part: 1, index: 1 }]);
+    for _ in 0..2 {
+        ed.step(Vec::new());
+    }
+    let from = lane_at(&ed, 0.0, 0.9);
+    let to = lane_at(&ed, 3.5, 0.9);
+    ed.drag_in(from, to, 24);
+    let ctls = &ed.session.tracks[0].clips[0].controls;
+    // Points outside [1.0, 2.0] stay completely untouched at 10
+    assert_eq!(ctls.iter().find(|c| (c.beat - 0.5).abs() < 1e-6).map(|c| c.value), Some(10));
+    assert_eq!(ctls.iter().find(|c| (c.beat - 3.0).abs() < 1e-6).map(|c| c.value), Some(10));
+    // Points inside [1.0, 2.0] moved up near 0.9 (~114)
+    let inside: Vec<i32> = ctls
+        .iter()
+        .filter(|c| c.beat >= 1.0 - 1e-6 && c.beat <= 2.0 + 1e-6)
+        .map(|c| c.value)
+        .collect();
+    assert!(!inside.is_empty());
+    assert!(inside.iter().all(|&v| v > 100), "inside selected note should update: {inside:?}");
+}
+
+#[test]
+fn cancelling_a_lane_drag_restores_velocities_and_controls() {
+    let mut ed = Editor::new();
+    let from = lane_at(&ed, 0.0, 0.2);
+    let to = lane_at(&ed, 0.0, 0.95);
+    hold(&mut ed, from, to);
+    assert!(ed.st.is_dragging());
+    assert!(held(&ed)[0].velocity >= 115);
+    cancel_and_release(&mut ed, to);
+    assert_eq!(ed.notes()[0].velocity, 100);
+
+    ed.st.lanes = vec![LaneView::Control(Lane::Bend)];
+    for _ in 0..2 {
+        ed.step(Vec::new());
+    }
+    let cfrom = lane_at(&ed, 0.0, 0.8);
+    let cto = lane_at(&ed, 1.0, 0.9);
+    hold(&mut ed, cfrom, cto);
+    assert!(ed.st.is_dragging());
+    cancel_and_release(&mut ed, cto);
+    assert!(ed.session.tracks[0].clips[0].controls.is_empty());
+}

@@ -384,34 +384,56 @@ pub(super) fn velocity_lane(
     tint: NoteTint,
     notes: &[MidiNote],
 ) {
-    let vel_shown = lane.is_some();
-    let vel = lane.unwrap_or(Rect::NOTHING);
+    let Some(vel) = lane else {
+        return;
+    };
     let vp = ui.painter_at(vel);
     vp.rect_filled(vel, CornerRadius::ZERO, pal.lane_bg);
-    for (i, n) in notes.iter().enumerate().filter(|_| vel_shown) {
+    let has_sel = !st.selected.is_empty();
+    let span = (vel.height() - 6.0).max(1.0);
+    let draw_stem = |n: &MidiNote, selected: bool| {
         let x = view.x_of(n.start);
         if x < vel.left() - 4.0 || x > vel.right() + 4.0 {
-            continue;
+            return;
         }
-        let h = (vel.height() - 6.0) * n.velocity as f32 / 127.0;
+        let h = span * n.velocity as f32 / 127.0;
         let top = vel.bottom() - 2.0 - h;
         let base = tint.base(n.velocity);
-        let col = if st.selected.contains(&i) {
-            mix_color(base, Color32::WHITE, 0.35)
+        let (col, width, radius) = if has_sel && !selected {
+            (mix_color(base, pal.lane_bg, 0.65), 1.5_f32, 1.8_f32)
+        } else if selected {
+            (mix_color(base, Color32::WHITE, 0.3), 2.0_f32, 3.0_f32)
         } else {
-            base
+            (base, 2.0_f32, 2.5_f32)
         };
+        let cx = x + 1.0;
         vp.line_segment(
-            [
-                Pos2::new(x + 1.0, vel.bottom() - 2.0),
-                Pos2::new(x + 1.0, top),
-            ],
-            Stroke::new(2.0_f32, col),
+            [Pos2::new(cx, vel.bottom() - 2.0), Pos2::new(cx, top)],
+            Stroke::new(width, col),
         );
-        vp.circle_filled(Pos2::new(x + 1.0, top), 2.5, col);
+        vp.circle_filled(Pos2::new(cx, top), radius, col);
+        if selected {
+            vp.circle_stroke(Pos2::new(cx, top), radius, Stroke::new(0.8_f32, Color32::WHITE));
+        }
+    };
+    if has_sel {
+        for (i, n) in notes.iter().enumerate() {
+            if !st.selected.contains(&i) {
+                draw_stem(n, false);
+            }
+        }
+        for (i, n) in notes.iter().enumerate() {
+            if st.selected.contains(&i) {
+                draw_stem(n, true);
+            }
+        }
+    } else {
+        for n in notes {
+            draw_stem(n, false);
+        }
     }
     if let Some(VelStroke { from, last, line: Some(shape), .. }) = &st.vel_drag {
-        let y_at = |v: f64| vel.bottom() - 2.0 - (vel.height() - 6.0) * v.clamp(1.0, 127.0) as f32 / 127.0;
+        let y_at = |v: f64| vel.bottom() - 2.0 - span * v.clamp(1.0, 127.0) as f32 / 127.0;
         let points: Vec<Pos2> = (0..=24)
             .map(|k| {
                 let b = from.0 + (last.0 - from.0) * k as f64 / 24.0;
@@ -419,6 +441,24 @@ pub(super) fn velocity_lane(
             })
             .collect();
         vp.add(egui::Shape::line(points, Stroke::new(1.0_f32, Color32::WHITE)));
+    }
+    // Live velocity value while dragging or hovering over the lane
+    let shown = st.vel_drag.as_ref().map(|s| s.last.1.round().clamp(1.0, 127.0) as u8).or_else(|| {
+        let p = ui.input(|i| i.pointer.hover_pos())?;
+        vel.contains(p).then(|| {
+            (((vel.bottom() - 2.0 - p.y) / span).clamp(0.0, 1.0) * 127.0)
+                .round()
+                .max(1.0) as u8
+        })
+    });
+    if let Some(v) = shown {
+        vp.text(
+            vel.left_top() + Vec2::new(4.0, 2.0),
+            Align2::LEFT_TOP,
+            v.to_string(),
+            FontId::monospace(9.5),
+            pal.text_dim,
+        );
     }
 }
 

@@ -5,7 +5,7 @@ use super::gestures::Asked;
 use super::ops::{delete_notes, run_op, transpose};
 use super::view::{Pointer, RollView};
 use super::{EditorState, OpWindow, Work, SONG_START};
-use crate::model::controls::Lane;
+use crate::model::controls::{Control, Lane};
 use crate::model::events::merge_notes;
 use crate::model::session::{MidiNote, BEATS_PER_BAR};
 use crate::ui::command::{Dir, NavMode};
@@ -79,7 +79,7 @@ pub(super) fn run_commands(
                 st.selected.set_all(rest);
             }
             EditCmd::Navigate(dir, mode) => navigate(st, notes, view, dir, mode, playhead),
-            EditCmd::CancelDrag => cancel_drag(st, notes),
+            EditCmd::CancelDrag => cancel_drag(st, notes, &mut work.controls),
             EditCmd::Nudge { forward, bar } => {
                 let step = if bar { BEATS_PER_BAR } else { grid_len };
                 let step = if forward { step } else { -step };
@@ -189,8 +189,8 @@ fn navigate(
     }
 }
 
-/// Esc or the right button while notes are held: they go back to where they were.
-fn cancel_drag(st: &mut EditorState, notes: &mut Vec<MidiNote>) {
+/// Esc or the right button while notes or lanes are held: they go back to where they were.
+fn cancel_drag(st: &mut EditorState, notes: &mut Vec<MidiNote>, controls: &mut Vec<Control>) {
     if let Some(drag) = st.drag.take_if(|d| d.placed) {
         // A note the pen was about to put down goes away
         if drag.lead < notes.len() {
@@ -220,6 +220,12 @@ fn cancel_drag(st: &mut EditorState, notes: &mut Vec<MidiNote>) {
         }
         st.area = drag.area;
     }
+    if let Some(vel) = st.vel_drag.take() {
+        for (n, &v) in notes.iter_mut().zip(&vel.orig) {
+            n.velocity = v;
+        }
+    }
+    st.ctl.cancel(controls);
     st.rubber = None;
     // The button is still down on the ruler: it must not start the range again
     st.ruler_from = None;

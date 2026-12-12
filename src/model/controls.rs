@@ -169,23 +169,43 @@ impl Shape {
 /// Points of `lane` every `step` beats (on multiples of it) from `from` to
 /// `to`, both ends included.
 pub fn stroke(lane: Lane, shape: Shape, from: (f64, f64), to: (f64, f64), step: f64, seed: u64) -> Vec<Control> {
-    let (a, b) = if from.0 <= to.0 { (from, to) } else { (to, from) };
-    let (lo, hi) = lane.range();
+    stroke_clipped(lane, shape, from, to, 0.0, f64::INFINITY, step, seed)
+}
+
+/// Like `stroke`, but emits only points whose beat lies within `clip_start..=clip_end`,
+/// while still evaluating `shape` across the full `from..to` gesture.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_clipped(
+    lane: Lane,
+    shape: Shape,
+    from: (f64, f64),
+    to: (f64, f64),
+    clip_start: f64,
+    clip_end: f64,
+    step: f64,
+    seed: u64,
+) -> Vec<Control> {
+    let lo = from.0.min(to.0).max(clip_start).max(0.0);
+    let hi = from.0.max(to.0).min(clip_end);
+    if lo > hi + 1e-9 {
+        return Vec::new();
+    }
+    let (lo_i, hi_i) = lane.range();
     let point = |beat: f64, n: u64| Control {
         lane,
         beat,
-        value: (shape.value(from, to, beat, seed.wrapping_add(n)).round() as i32).clamp(lo, hi),
+        value: (shape.value(from, to, beat, seed.wrapping_add(n)).round() as i32).clamp(lo_i, hi_i),
     };
-    let mut out = vec![point(a.0.max(0.0), 0)];
+    let mut out = vec![point(lo, 0)];
     if step > 0.0 {
-        let mut k = (a.0 / step).floor() as i64 + 1;
-        while (k as f64) * step < b.0 - 1e-9 {
+        let mut k = (lo / step).floor() as i64 + 1;
+        while (k as f64) * step < hi - 1e-9 {
             out.push(point(k as f64 * step, k as u64));
             k += 1;
         }
     }
-    if b.0 - a.0 > 1e-9 {
-        out.push(point(b.0, u64::MAX));
+    if hi - lo > 1e-9 {
+        out.push(point(hi, u64::MAX));
     }
     out
 }
@@ -310,5 +330,14 @@ mod tests {
         replace(&mut all, Lane::Cc(1), 0.25, 1.0, vec![c(Lane::Cc(1), 0.75, 9)]);
         let got: Vec<(f64, i32)> = all.iter().map(|p| (p.beat, p.value)).collect();
         assert_eq!(got, vec![(0.0, 1), (0.5, 3), (0.75, 9), (2.0, 4)]);
+    }
+
+    #[test]
+    fn clipped_strokes_keep_the_full_slope_inside_the_span() {
+        let pts = stroke_clipped(Lane::Cc(11), Shape::Line, (0.0, 0.0), (4.0, 100.0), 1.0, 2.0, 0.5, 0);
+        let got: Vec<(f64, i32)> = pts.iter().map(|p| (p.beat, p.value)).collect();
+        assert_eq!(got, vec![(1.0, 25), (1.5, 38), (2.0, 50)]);
+        // Outside the gesture: empty
+        assert!(stroke_clipped(Lane::Cc(11), Shape::Line, (0.0, 0.0), (0.5, 100.0), 1.0, 2.0, 0.25, 0).is_empty());
     }
 }
