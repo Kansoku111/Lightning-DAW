@@ -243,13 +243,16 @@ pub fn write_wav(
     std::fs::File::create(path)?.write_all(&out)
 }
 
+/// A file's bend markers and its audio stretched to them.
+type Bent = (Vec<(f64, f64)>, Arc<AudioData>);
+
 /// Decoded files shared by the arrangement view and the audio engine.
 #[derive(Default)]
 pub struct AudioPool {
     entries: HashMap<PathBuf, Result<Arc<AudioData>, String>>,
     /// Files with bend markers: the markers and the audio stretched to them,
     /// which is what everything plays and draws
-    bent: HashMap<PathBuf, (Vec<(f64, f64)>, Arc<AudioData>)>,
+    bent: HashMap<PathBuf, Bent>,
 }
 
 impl AudioPool {

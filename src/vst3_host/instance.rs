@@ -569,8 +569,7 @@ impl Vst3Instance {
                 continue;
             }
             let length = info.title.iter().position(|&c| c == 0).unwrap_or(info.title.len());
-            let title: Vec<u16> = info.title[..length].iter().map(|&c| c as u16).collect();
-            out.push((info.id, String::from_utf16_lossy(&title)));
+            out.push((info.id, String::from_utf16_lossy(&info.title[..length])));
         }
         out
     }
@@ -601,8 +600,7 @@ impl Vst3Instance {
                         let ok = unsafe { u.getProgramName(list, i as i32, &mut name) };
                         (ok == kResultOk).then(|| {
                             let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-                            let wide: Vec<u16> = name[..end].iter().map(|&c| c as u16).collect();
-                            String::from_utf16_lossy(&wide)
+                            String::from_utf16_lossy(&name[..end])
                         })
                     })
                     .filter(|n| !n.is_empty())
@@ -640,7 +638,7 @@ impl Vst3Instance {
 
     /// The editor window, to know which plugin a key press was meant for.
     pub fn editor_window(&self) -> Option<isize> {
-        self.editor.as_ref().map(|ed| ed.window.hwnd as isize)
+        self.editor.as_ref().map(|ed| ed.window.hwnd)
     }
 
     /// Current value (0..1) of a parameter as the plugin's window has it.

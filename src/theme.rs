@@ -1777,7 +1777,7 @@ mod note_color_tests {
             let c = velocity_color(v);
             let (l, chroma, _) = oklch(c);
             assert!((l - VELOCITY_L).abs() <= 0.02, "{v}: L {l}");
-            assert!(chroma >= 0.07 && chroma <= VELOCITY_C + 0.01, "{v}: C {chroma}");
+            assert!((0.07..=VELOCITY_C + 0.01).contains(&chroma), "{v}: C {chroma}");
             // Far lighter than the roll's gray rows (about 50-70 of 255)
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
             assert!(luma >= 120.0, "{v}: {luma}");
@@ -1793,7 +1793,7 @@ mod note_color_tests {
             for pitch in 0..=127u8 {
                 let (l, c, _) = oklch(octave_tint(row, pitch));
                 assert!((l - l0).abs() <= 0.006, "{row:?} {pitch}: L {l} vs {l0}");
-                assert!(c >= 0.035 && c <= 0.065, "{pitch}: C {c}");
+                assert!((0.035..=0.065).contains(&c), "{pitch}: C {c}");
             }
         }
     }

@@ -50,7 +50,8 @@ impl Lane {
         (value.clamp(lo, hi) - lo) as f32 / (hi - lo) as f32
     }
 
-    pub fn from_normalized(self, x: f32) -> i32 {
+    /// The value for 0.0 ..= 1.0 from a plugin or a controller.
+    pub fn denormalized(self, x: f32) -> i32 {
         let (lo, hi) = self.range();
         lo + (x.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i32
     }
@@ -249,8 +250,8 @@ mod tests {
         assert_eq!(Lane::Bend.normalized(8191), 1.0);
         assert!((Lane::Bend.normalized(0) - 0.5).abs() < 1e-4);
         assert_eq!(Lane::Cc(7).normalized(127), 1.0);
-        assert_eq!(Lane::Bend.from_normalized(0.5), 0);
-        assert_eq!(Lane::Cc(1).from_normalized(1.0), 127);
+        assert_eq!(Lane::Bend.denormalized(0.5), 0);
+        assert_eq!(Lane::Cc(1).denormalized(1.0), 127);
         assert_eq!(bend_from_semitones(2.0, 2.0), 8191);
         assert_eq!(bend_from_semitones(-1.0, 2.0), -4096);
         assert!((bend_semitones(4096, 2.0) - 1.0).abs() < 1e-3);

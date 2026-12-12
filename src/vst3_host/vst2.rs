@@ -835,11 +835,11 @@ impl Vst2Instance {
                 };
                 let program = i32::from_le_bytes(*program) as isize;
                 self.dispatch(EFF_SET_PROGRAM, 0, program, std::ptr::null_mut(), 0.0);
-                for (i, v) in values.chunks_exact(4).enumerate() {
+                for (i, v) in values.as_chunks::<4>().0.iter().enumerate() {
                     if i as i32 >= (*self.effect).num_params {
                         break;
                     }
-                    let v = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                    let v = f32::from_le_bytes(*v);
                     ((*self.effect).set_parameter)(self.effect, i as i32, v);
                 }
             }

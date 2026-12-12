@@ -349,7 +349,7 @@ impl LightningDawApp {
             app.load_session(path, false);
         }
 
-        if let Some(flags) = std::env::var("LIGHTNING_DAW_UI_ONLY").ok() {
+        if let Ok(flags) = std::env::var("LIGHTNING_DAW_UI_ONLY") {
             if flags.contains("editor") {
                 let first_part = app
                     .session
@@ -2531,11 +2531,9 @@ impl eframe::App for LightningDawApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Closing the window asks about unsaved changes like Ctrl+Q
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed {
-            if self.song_changed() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.leave_song(Leave::Quit);
-            }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed && self.song_changed() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leave_song(Leave::Quit);
         }
         // Until `automation_end` the faders show what the envelopes play
         self.automation_begin();

@@ -125,10 +125,10 @@ impl Session {
 
     /// Adds the tracks below `after` (at the end without it). Returns their ids.
     pub fn add_tracks(&mut self, new: &NewTracks, after: Option<TrackId>) -> Vec<TrackId> {
-        let mut at = self.place_after(after);
+        let first = self.place_after(after);
         let given = new.name.trim();
         let mut made = Vec::new();
-        for _ in 0..new.count {
+        for at in first..first + new.count {
             let name = match (given, new.count) {
                 ("", _) => self.free_track_name(kind_name(new.kind)),
                 (name, 1) => name.to_string(),
@@ -147,7 +147,6 @@ impl Session {
             track.monitor = false;
             made.push(track.id);
             self.tracks.insert(at, track);
-            at += 1;
         }
         made
     }
@@ -179,7 +178,7 @@ impl Session {
                 self.add_marker(m.beat, &m.name);
             }
         }
-        let mut at = self.place_after(after);
+        let first = self.place_after(after);
         let sources: Vec<&Track> = from
             .tracks
             .iter()
@@ -207,7 +206,7 @@ impl Session {
 
         let mut shared: HashMap<ClipId, ClipId> = HashMap::new();
         let mut made = Vec::new();
-        for source in sources {
+        for (at, source) in (first..).zip(sources) {
             let mut t = source.clone();
             t.id = new_ids[&source.id];
             (t.solo, t.arm, t.monitor) = (false, false, false);
@@ -284,7 +283,6 @@ impl Session {
             }
             made.push(t.id);
             self.tracks.insert(at, t);
-            at += 1;
         }
         made
     }

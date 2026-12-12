@@ -107,7 +107,7 @@ impl LightningDawApp {
         let number = text.parse().ok().or_else(|| {
             let by_name = |g: &crate::model::mixer::Group| g.name.to_lowercase().starts_with(&text);
             let at = self.session.groups.iter().position(by_name)?;
-            Some(at + 1).filter(|_| !text.is_empty())
+            (!text.is_empty()).then_some(at + 1)
         });
         if let Some(number) = number {
             self.suspend_group(number);

@@ -298,7 +298,7 @@ fn toggle_favorite(favorites: &mut Vec<String>, id: String) {
 /// A five-pointed star; filled, or as an outline.
 fn paint_star(p: &egui::Painter, center: Pos2, radius: f32, filled: bool, color: egui::Color32) {
     let point = |i: usize| {
-        let r = if i % 2 == 0 { radius } else { radius * 0.45 };
+        let r = if i.is_multiple_of(2) { radius } else { radius * 0.45 };
         let a = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
         center + Vec2::new(a.cos(), a.sin()) * r
     };

@@ -418,7 +418,7 @@ pub fn draw_pattern_editor(
         if x > grid.right() || x + step_w < grid.left() {
             continue;
         }
-        let strong = (step / per_beat) % 2 == 0;
+        let strong = (step / per_beat).is_multiple_of(2);
         if step % per_beat == 0 || p.steps <= 16 {
             hp.text(
                 Pos2::new(x + step_w / 2.0, head.center().y),

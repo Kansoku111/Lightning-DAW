@@ -667,10 +667,13 @@ impl Metro {
     }
 }
 
+/// Renders a block of this many frames into the left and right buffers.
+type BlockRender = Box<dyn FnMut(usize, &mut [f32], &mut [f32])>;
+
 /// An offline render in progress: `step` does a slice of it at a time, so the
 /// app can show how far it is.
 pub struct OfflineRender {
-    render: Box<dyn FnMut(usize, &mut [f32], &mut [f32])>,
+    render: BlockRender,
     left: Vec<f32>,
     right: Vec<f32>,
     done: usize,
@@ -2440,7 +2443,7 @@ mod tests {
             out.iter()
                 .map(|(o, e)| match *e {
                     MidiEvent::ControlChange { value, .. } => (*o, "cc", (value * 127.0).round() as i32),
-                    MidiEvent::PitchBend { value, .. } => (*o, "pb", Lane::Bend.from_normalized(value)),
+                    MidiEvent::PitchBend { value, .. } => (*o, "pb", Lane::Bend.denormalized(value)),
                     _ => (*o, "note", 0),
                 })
                 .collect()

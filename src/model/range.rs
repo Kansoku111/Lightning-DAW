@@ -137,10 +137,9 @@ impl Session {
         for l in &mut self.lyrics {
             l.beat = map(l.beat);
         }
-        for at in [&mut self.song_start, &mut self.song_end, &mut self.play_start] {
-            if let Some(beat) = at {
-                *beat = map(*beat);
-            }
+        let marks = [&mut self.song_start, &mut self.song_end, &mut self.play_start];
+        for beat in marks.into_iter().flatten() {
+            *beat = map(*beat);
         }
         let (start, end) = (map(self.loop_start), map(self.loop_end));
         // A loop range removed as a whole keeps its length

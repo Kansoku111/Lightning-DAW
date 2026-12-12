@@ -806,10 +806,9 @@ pub fn draw_arrange(
         (session.content_end().max(cx.playhead) + 8.0 * BEATS_PER_BAR).max(64.0 * BEATS_PER_BAR);
 
     // Keep the playhead in view while playing (page-wise like Studio One)
-    if cx.playing && st.follow && st.drag.is_none() && !st.scrubbing {
-        if cx.playhead > st.scroll_beats + view_beats * 0.95 || cx.playhead < st.scroll_beats {
-            st.scroll_beats = (cx.playhead - view_beats * 0.05).max(0.0);
-        }
+    let out_of_view = cx.playhead > st.scroll_beats + view_beats * 0.95 || cx.playhead < st.scroll_beats;
+    if cx.playing && st.follow && st.drag.is_none() && !st.scrubbing && out_of_view {
+        st.scroll_beats = (cx.playhead - view_beats * 0.05).max(0.0);
     }
     st.scroll_beats = st
         .scroll_beats
@@ -1523,8 +1522,8 @@ pub fn draw_arrange(
             let (start, end) = (drag.beat.min(beat), drag.beat.max(beat));
             let mut ranges = drag.base.clone();
             let mut tracks = Vec::new();
-            for ri in drag.row.min(row)..=drag.row.max(row).min(rows.len() - 1) {
-                tracks.push(session.tracks[rows[ri]].id);
+            for &ti in &rows[drag.row.min(row)..=drag.row.max(row).min(rows.len() - 1)] {
+                tracks.push(session.tracks[ti].id);
             }
             if !modifiers.alt {
                 for i in 0..tracks.len() {

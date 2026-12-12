@@ -136,7 +136,7 @@ fn key_for_char(c: char) -> Option<(u16, bool)> {
     let unit = c.encode_utf16(&mut buf)[0];
     // SAFETY: VkKeyScanW has no preconditions.
     let r = unsafe { VkKeyScanW(unit) };
-    (r != -1).then(|| ((r & 0xFF) as u16, r & 0x100 != 0))
+    (r != -1).then_some(((r & 0xFF) as u16, r & 0x100 != 0))
 }
 
 /// US layout, for builds without the Windows API.

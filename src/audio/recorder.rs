@@ -113,11 +113,11 @@ impl Recorder {
                 MidiEvent::NoteOff { note, .. } => self.close_note(track, note, pass, beat),
                 MidiEvent::ControlChange { cc, value, .. } => {
                     let lane = Lane::Cc(cc);
-                    let value = lane.from_normalized(value);
+                    let value = lane.denormalized(value);
                     self.controls.entry((track, pass)).or_default().push(Control { lane, beat, value });
                 }
                 MidiEvent::PitchBend { value, .. } => {
-                    let value = Lane::Bend.from_normalized(value);
+                    let value = Lane::Bend.denormalized(value);
                     let point = Control { lane: Lane::Bend, beat, value };
                     self.controls.entry((track, pass)).or_default().push(point);
                 }
