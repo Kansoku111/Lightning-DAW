@@ -3,7 +3,7 @@
 //! step of the first pass; `Pattern` says how long that pass is and how it is
 //! played.
 
-use crate::model::session::{Clip, ClipContent, MidiNote};
+use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, Track};
 use serde::{Deserialize, Serialize};
 
 /// Velocity a step is entered with, and with an accent on it.
@@ -91,13 +91,15 @@ impl Pattern {
         }
     }
 
+    fn note_steps(&self, n: &MidiNote) -> std::ops::Range<u32> {
+        let first = self.step_of(n.start);
+        let count = (n.length / self.step).round().max(1.0) as u32;
+        first..first + count
+    }
+
     /// The note of `pitch` that covers `step`.
     pub fn note_at(&self, notes: &[MidiNote], pitch: u8, step: u32) -> Option<usize> {
-        notes.iter().position(|n| {
-            let first = self.step_of(n.start);
-            let count = (n.length / self.step).round().max(1.0) as u32;
-            n.pitch == pitch && (first..first + count).contains(&step)
-        })
+        notes.iter().position(|n| n.pitch == pitch && self.note_steps(n).contains(&step))
     }
 
     /// One note from step `from` to step `to` (both included), replacing what is
@@ -118,23 +120,20 @@ impl Pattern {
     pub fn duplicate(&self, notes: &mut Vec<MidiNote>) {
         let used = notes
             .iter()
-            .map(|n| self.step_of(n.start))
-            .filter(|s| *s < self.steps)
+            .map(|n| self.note_steps(n))
+            .filter(|steps| steps.start < self.steps)
+            .map(|steps| steps.end.min(self.steps))
             .max();
-        let Some(last) = used else {
+        let Some(used) = used else {
             return;
         };
-        let mut span = 4;
-        while span <= last {
-            span *= 2;
-        }
+        let span = used.max(4).next_power_of_two();
         let copies: Vec<(u8, u32, u32, u8)> = notes
             .iter()
             .filter_map(|n| {
-                let from = self.step_of(n.start);
-                let count = (n.length / self.step).round().max(1.0) as u32;
-                (from < span && from + span < self.steps)
-                    .then_some((n.pitch, from + span, from + span + count - 1, n.velocity))
+                let steps = self.note_steps(n);
+                (steps.start < span && steps.start + span < self.steps)
+                    .then_some((n.pitch, steps.start + span, steps.end + span - 1, n.velocity))
             })
             .collect();
         for (pitch, from, to, velocity) in copies {
@@ -222,15 +221,20 @@ impl Clip {
             self.length = new.cycle();
         }
     }
+}
 
+impl Session {
     /// Studio One "Convert Pattern to Part": the notes as they play.
-    pub fn pattern_to_part(&mut self) {
-        if self.pattern.is_none() {
-            return;
+    pub fn pattern_to_part(&mut self, id: ClipId) -> Option<(&Track, &Clip)> {
+        let clip = self.find_clip_mut(id)?;
+        clip.pattern?;
+        clip.content = ClipContent::Midi { notes: clip.played_notes() };
+        clip.pattern = None;
+        // The expanded notes belong to this event, not to the shared step grid.
+        if clip.shared.is_some() {
+            self.separate_shared(&[id]);
         }
-        let notes = self.played_notes();
-        self.content = ClipContent::Midi { notes };
-        self.pattern = None;
+        self.find_clip(id)
     }
 }
 
@@ -246,6 +250,16 @@ mod tests {
             ..Default::default()
         });
         c
+    }
+
+    fn song_with(clip: Clip) -> Session {
+        use crate::model::session::TrackKind;
+
+        let mut s = Session::new_song();
+        let mut track = s.create_track("Inst", TrackKind::Instrument);
+        track.clips.push(clip);
+        s.tracks.push(track);
+        s
     }
 
     fn starts(c: &Clip) -> Vec<f64> {
@@ -313,6 +327,64 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_counts_all_steps_of_a_tie() {
+        let p = Pattern::default();
+        let mut notes = Vec::new();
+        p.put(&mut notes, 36, 0, 7, NORMAL);
+        p.duplicate(&mut notes);
+        assert_eq!(
+            notes,
+            [MidiNote::new(36, 0.0, 2.0, NORMAL), MidiNote::new(36, 2.0, 2.0, NORMAL)]
+        );
+    }
+
+    #[test]
+    fn converting_a_trimmed_shared_pattern_keeps_the_original_notes() {
+        let notes = vec![
+            MidiNote::new(36, 0.0, 0.25, NORMAL),
+            MidiNote::new(38, 2.0, 0.25, NORMAL),
+        ];
+        let mut original = event(4.0, notes);
+        original.pattern = Some(Pattern::default());
+        let id = original.id;
+        let mut s = song_with(original);
+        let copy = s.duplicate_events(&[id], true)[0];
+        s.find_clip_mut(copy).unwrap().length = 2.0;
+        s.pattern_to_part(copy).unwrap();
+        // The pattern editor syncs the open clip even on the frame it was converted.
+        s.sync_shared(copy);
+        assert_eq!(starts(s.find_clip(copy).unwrap().1), [0.0]);
+        assert_eq!(starts(s.find_clip(id).unwrap().1), [0.0, 2.0]);
+        assert!(s.find_clip(copy).unwrap().1.shared.is_none());
+        assert!(s.find_clip(id).unwrap().1.shared.is_none());
+    }
+
+    #[test]
+    fn converting_the_original_keeps_the_other_patterns_linked() {
+        let original = event(1.0, vec![MidiNote::new(36, 0.25, 0.25, NORMAL)]);
+        let id = original.id;
+        let mut s = song_with(original);
+        let b = s.duplicate_events(&[id], true)[0];
+        let c = s.duplicate_events(&[b], true)[0];
+        s.pattern_to_part(id).unwrap();
+        s.find_clip_mut(b).unwrap().pattern.as_mut().unwrap().swing = 1.0;
+        s.sync_shared(b);
+        assert_eq!(starts(s.find_clip(c).unwrap().1), [0.375]);
+        assert_eq!(starts(s.find_clip(id).unwrap().1), [0.25]);
+    }
+
+    #[test]
+    fn converting_a_regular_part_does_not_break_sharing() {
+        let mut part = event(1.0, Vec::new());
+        part.pattern = None;
+        let id = part.id;
+        let mut s = song_with(part);
+        let copy = s.duplicate_events(&[id], true)[0];
+        assert!(s.pattern_to_part(copy).is_none());
+        assert_eq!(s.find_clip(copy).unwrap().1.shared, Some(id));
+    }
+
+    #[test]
     fn new_resolution_keeps_the_grid_and_one_pass_stays_one_pass() {
         let mut c = event(1.0, vec![MidiNote::new(36, 0.5, 0.25, NORMAL)]);
         let mut p = c.pattern.unwrap();
@@ -320,8 +392,10 @@ mod tests {
         c.set_pattern(p);
         assert_eq!(c.length, 2.0);
         assert_eq!(starts(&c), vec![1.0]);
-        c.pattern_to_part();
-        assert!(c.pattern.is_none());
-        assert_eq!(starts(&c), vec![1.0]);
+        let id = c.id;
+        let mut s = song_with(c);
+        let (_, part) = s.pattern_to_part(id).unwrap();
+        assert!(part.pattern.is_none());
+        assert_eq!(starts(part), vec![1.0]);
     }
 }

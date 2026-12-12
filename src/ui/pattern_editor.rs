@@ -501,7 +501,8 @@ pub fn draw_pattern_editor(
         st.preview(engine, track_id, pitch);
     }
     if to_part {
-        clip.pattern_to_part();
-        st.open(track_id, clip);
+        if let Some((track, part)) = session.pattern_to_part(id) {
+            st.open(track.id, part);
+        }
     }
 }

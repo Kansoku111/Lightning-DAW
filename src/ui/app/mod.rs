@@ -2301,12 +2301,9 @@ impl LightningDawApp {
                     }
                 }
                 UiAction::PatternToPart(id) => {
-                    let track = self.session.find_clip(id).map(|(t, _)| t.id);
-                    if let (Some(c), Some(t)) = (self.session.find_clip_mut(id), track) {
-                        c.pattern_to_part();
+                    if let Some((track, part)) = self.session.pattern_to_part(id) {
                         if self.editor.clip == Some(id) {
-                            let clip = c.clone();
-                            self.editor.open(t, &clip);
+                            self.editor.open(track.id, part);
                         }
                     }
                 }
