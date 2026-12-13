@@ -36,7 +36,7 @@ use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::top_bar::{draw_bottom_transport, draw_top_bar};
 use crate::model::plugin::PluginCategory;
 use crate::ui::{BrowserState, BrowserTab, UiAction};
-use crate::vst3_host::editor_window::{self, EditorSpec, Tab, TabClick};
+use crate::vst3_host::editor_window::{self, EditorSpec, EditorWindow, Tab, TabClick};
 use crate::vst3_host::{scan_plugins, MidiEvent, PluginInstance, ScanResult};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{Color32, FontId, Frame, Margin, Stroke};
@@ -147,9 +147,10 @@ pub struct LightningDawApp {
     audio_retry_at: Option<Instant>,
     /// The output that dropped off, and since when
     audio_lost: Option<(String, Instant)>,
-    open_editors: HashMap<InsertId, Arc<AtomicBool>>,
-    /// Windows of the open editors that show their rack as tabs
-    editor_tabs: HashMap<InsertId, isize>,
+    /// One selected editor per window. Only these count for presets, F12 and the mixer.
+    open_editors: HashMap<InsertId, Arc<EditorWindow>>,
+    /// Previously visited tabs, still attached but hidden in the same frame.
+    parked_editors: HashMap<InsertId, Arc<EditorWindow>>,
     effect_picker: Option<EffectPicker>,
     pending_drops: Vec<Arc<Mutex<PluginInstance>>>,
     /// Settings of the app (browser folders, audio device)
@@ -292,7 +293,7 @@ impl LightningDawApp {
             audio_retry_at: None,
             audio_lost: None,
             open_editors: HashMap::new(),
-            editor_tabs: HashMap::new(),
+            parked_editors: HashMap::new(),
             effect_picker: None,
             pending_drops: Vec::new(),
             audio_alert: None,
@@ -345,6 +346,8 @@ impl LightningDawApp {
     ) -> Self {
         // Ctrl++ / Ctrl+- zoom the timeline, not the whole window
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let ctx = cc.egui_ctx.clone();
+        editor_window::set_tab_waker(move || ctx.request_repaint_of(egui::ViewportId::ROOT));
 
         let plugin_cache = PluginCache::load_from_disk();
 
@@ -623,11 +626,15 @@ impl LightningDawApp {
         if ids.is_empty() {
             return;
         }
+        // Detach all children of a retiring frame before unregistering any
+        // plugins. A hidden tab going away only releases that one child.
+        for &id in ids {
+            self.close_plugin_editor(id);
+        }
         let mut removed = Vec::with_capacity(ids.len());
         {
             let mut reg = self.engine.plugins.lock();
             for id in ids {
-                self.open_editors.remove(id);
                 self.plugin_latency.remove(id);
                 self.automation.touches.remove(id);
                 self.preset_at.remove(id);
@@ -636,10 +643,7 @@ impl LightningDawApp {
                 }
             }
         }
-        for arc in removed {
-            arc.lock().close_editor();
-            self.pending_drops.push(arc);
-        }
+        self.pending_drops.extend(removed);
         self.engine.notify_plugins_changed();
     }
 
@@ -733,51 +737,58 @@ impl LightningDawApp {
         self.committed_json = serde_json::to_string(&self.session).unwrap_or_default();
     }
 
-    fn open_plugin_editor(&mut self, insert_id: InsertId) {
-        self.open_plugin_editor_at(insert_id, None);
+    fn open_plugin_editor(&mut self, id: InsertId) {
+        self.set_floating_hidden(false);
+        if let Some(window) = self.open_editors.get(&id).filter(|w| !w.is_closed()) {
+            window.bring_to_front();
+            return;
+        }
+        // An explicit open from the mixer is a separate window, not a tab
+        // click. Release any hidden editor before opening it independently.
+        self.close_plugin_editor(id);
+        let (name, title) = self.editor_labels(id);
+        if let Some(window) = self.attach_plugin_editor(id, &title, None) {
+            self.status_message = format!("エディタを開きました: {name}");
+            self.open_editors.insert(id, window);
+        }
     }
 
-    /// Opens a plugin's window, at `at` on screen when given. Returns whether it opened.
-    fn open_plugin_editor_at(&mut self, insert_id: InsertId, at: Option<(i32, i32)>) -> bool {
-        let tabs = self.session.slot_rack(insert_id).is_some();
-        let title = self.editor_title(insert_id);
-
-        // Opening a window brings the ones F12 hid back with it
-        self.set_floating_hidden(false);
-        let inst_opt = self.engine.plugins.lock().get(&insert_id).cloned();
-        if let Some(inst_arc) = inst_opt {
-            let mut inst = inst_arc.lock();
-            let spec = EditorSpec { title: &title, tabs, at };
-            match inst.open_editor(&spec) {
-                Ok(closed_flag) => {
-                    self.open_editors.insert(insert_id, closed_flag);
-                    if let Some(hwnd) = inst.editor_window().filter(|_| tabs) {
-                        self.editor_tabs.insert(insert_id, hwnd);
-                    }
-                    self.status_message =
-                        format!("エディタを開きました: {}", inst.descriptor().name);
-                    return true;
-                }
-                Err(e) => {
-                    self.status_message = format!("エディタ表示エラー: {}", e);
-                }
+    fn attach_plugin_editor(
+        &mut self,
+        id: InsertId,
+        title: &str,
+        sibling: Option<&EditorWindow>,
+    ) -> Option<Arc<EditorWindow>> {
+        let instance = self.engine.plugins.lock().get(&id).cloned()?;
+        let spec = EditorSpec { title, tabs: self.session.slot_rack(id).is_some(), at: None };
+        match PluginInstance::open_editor(&instance, &spec, sibling) {
+            Ok(window) => Some(window),
+            Err(e) => {
+                self.status_message = format!("エディタ表示エラー: {}", e);
+                None
             }
         }
-        false
     }
 
-    fn editor_title(&self, insert_id: InsertId) -> String {
-        let plugin = self.session.all_slots().find(|i| i.id == insert_id);
-        plugin
-            .zip(self.session.slot_owner(insert_id))
-            .map(|(i, owner)| format!("{} — {} | Lightning DAW", i.plugin.name, owner))
-            .unwrap_or_else(|| "Plugin Editor | Lightning DAW".to_string())
+    fn editor_labels(&self, id: InsertId) -> (String, String) {
+        let name = self.session.all_slots()
+            .find(|i| i.id == id)
+            .map(|i| i.plugin.name.clone())
+            .unwrap_or_else(|| "Plugin Editor".to_string());
+        let title = match self.session.slot_owner(id) {
+            Some(owner) => format!("{name} — {owner} | Lightning DAW"),
+            None => format!("{name} | Lightning DAW"),
+        };
+        (name, title)
     }
 
     /// Opens a newly added plugin in front, reusing its rack's window when one is open.
     fn show_added_plugin(&mut self, insert_id: InsertId) {
         if let Some((from, hwnd)) = self.open_rack_window(insert_id) {
             if self.switch_plugin_editor(from, insert_id, hwnd) {
+                if let Some(window) = self.open_editors.get(&insert_id) {
+                    window.bring_to_front();
+                }
                 return;
             }
         }
@@ -787,64 +798,53 @@ impl LightningDawApp {
     /// An open, non-closed editor window belonging to another plugin in the same rack.
     fn open_rack_window(&self, insert_id: InsertId) -> Option<(InsertId, isize)> {
         let rack = self.session.slot_rack(insert_id)?;
-        find_open_rack_window(rack, insert_id, &self.editor_tabs, &self.open_editors)
+        find_open_rack_window(rack, insert_id, |id| {
+            let window = self.open_editors.get(&id)?;
+            (!window.is_closed()).then(|| window.hwnd())
+        })
     }
 
-    /// Shows plugin `to` in the window that shows `from`, keeping the window:
-    /// no window closes and opens, and the old picture stays until the new
-    /// plugin is in. Returns false when `from` no longer had a window to hand over.
+    /// Keep the old tab visible until the next one is ready. Once visited,
+    /// neither plugin needs to be locked or reattached to switch between them.
+    /// Returns false if the source window is no longer available.
     fn switch_plugin_editor(&mut self, from: InsertId, to: InsertId, hwnd: isize) -> bool {
         self.set_floating_hidden(false);
-        if self.open_editors.contains_key(&to) {
-            // `to` already has a window of its own: bring that one up instead
-            if self.open_plugin_editor_at(to, None) {
-                self.close_plugin_editor(from);
-            }
-            return true;
-        }
-        let (old, new) = {
-            let plugins = self.engine.plugins.lock();
-            (plugins.get(&from).cloned(), plugins.get(&to).cloned())
-        };
-        let (Some(old), Some(new)) = (old, new) else {
+        let Some(current) = self.open_editors.get(&from).cloned() else {
             return false;
         };
-        editor_window::hold_view(hwnd, true);
-        let window = old.lock().take_editor_window();
-        let switched = window.is_some();
-        if let Some(window) = window {
-            self.open_editors.remove(&from);
-            self.editor_tabs.remove(&from);
-            let mut back = Some(window);
-            for (id, inst) in [(to, &new), (from, &old)] {
-                let Some(window) = back.take() else { break };
-                let title = self.editor_title(id);
-                let spec = EditorSpec { title: &title, tabs: true, at: None };
-                let result = inst.lock().open_editor_in(&spec, window);
-                match result {
-                    Ok(closed_flag) => {
-                        self.open_editors.insert(id, closed_flag);
-                        self.editor_tabs.insert(id, hwnd);
-                        if id == to {
-                            let name = inst.lock().descriptor().name.clone();
-                            self.status_message = format!("エディタを開きました: {}", name);
-                        }
-                        break;
-                    }
-                    Err((e, window)) => {
-                        if id == to {
-                            self.status_message = format!("エディタ表示エラー: {}", e);
-                        }
-                        back = window;
-                    }
-                }
-            }
-            // Neither would show: the window goes
-            drop(back);
-            self.sync_editor_tabs();
+        if current.hwnd() != hwnd || current.is_closed() {
+            return false;
         }
-        editor_window::hold_view(hwnd, false);
-        switched
+        let Some(slot) = self.session.slot_rack(from).and_then(|r| r.iter().find(|s| s.id == to)) else {
+            return false;
+        };
+        if from == to || slot.deactivated {
+            return true;
+        }
+        if let Some(other) = self.open_editors.get(&to).filter(|w| !w.is_closed()) {
+            // Already selected in a separate window: keep the existing behaviour.
+            other.bring_to_front();
+            self.close_plugin_editor(from);
+            return true;
+        }
+        let (name, title) = self.editor_labels(to);
+        let next = if self.parked_editors.get(&to).is_some_and(|w| w.hwnd() == hwnd) {
+            self.parked_editors.remove(&to).unwrap()
+        } else {
+            // A plugin may have been parked in another window of this rack.
+            self.close_plugin_editor(to);
+            let Some(window) = self.attach_plugin_editor(to, &title, Some(&current)) else {
+                return true;
+            };
+            window
+        };
+        next.show_tab(&title);
+        self.status_message = format!("エディタを開きました: {name}");
+        self.open_editors.remove(&from);
+        self.parked_editors.insert(from, current);
+        self.open_editors.insert(to, next);
+        self.sync_editor_tabs();
+        true
     }
 
     /// Clicks on the rack tabs above plugin windows: the dot turns a plugin on
@@ -852,9 +852,9 @@ impl LightningDawApp {
     fn take_tab_clicks(&mut self, actions: &mut Vec<UiAction>) {
         for (hwnd, click) in editor_window::take_tab_clicks() {
             let Some(from) = self
-                .editor_tabs
+                .open_editors
                 .iter()
-                .find_map(|(&id, &h)| (h == hwnd).then_some(id))
+                .find_map(|(&id, w)| (w.hwnd() == hwnd && !w.is_closed()).then_some(id))
             else {
                 continue;
             };
@@ -897,7 +897,7 @@ impl LightningDawApp {
 
     fn draw_effect_picker(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         let Some(mut picker) = self.effect_picker.take() else { return };
-        if self.floating_hidden || !self.editor_tabs.contains_key(&picker.from) {
+        if self.floating_hidden || !self.open_editors.contains_key(&picker.from) {
             return;
         }
         let window = egui::ViewportBuilder::default()
@@ -988,35 +988,68 @@ impl LightningDawApp {
         self.sync_editor_tabs();
     }
 
-    fn close_plugin_editor(&mut self, insert_id: InsertId) {
-        self.open_editors.remove(&insert_id);
-        self.editor_tabs.remove(&insert_id);
-        let inst = self.engine.plugins.lock().get(&insert_id).cloned();
-        if let Some(inst) = inst {
-            inst.lock().close_editor();
+    /// Closing a frame releases every editor it owns. Removing a parked
+    /// plugin must not close the selected one (or any other frame).
+    fn close_plugin_editor(&mut self, id: InsertId) {
+        if let Some(window) = self.open_editors.remove(&id) {
+            let parked: Vec<_> = self.parked_editors
+                .iter()
+                .filter_map(|(&other, w)| (w.hwnd() == window.hwnd()).then_some(other))
+                .collect();
+            for other in parked {
+                self.close_plugin_editor(other);
+            }
+        } else if self.parked_editors.remove(&id).is_none() {
+            return;
+        }
+        let instance = self.engine.plugins.lock().get(&id).cloned();
+        if let Some(instance) = instance {
+            PluginInstance::close_editor(&instance);
         }
     }
 
     /// Brings the tabs of every open plugin window in line with its rack.
     fn sync_editor_tabs(&mut self) {
-        self.editor_tabs
-            .retain(|id, _| self.open_editors.contains_key(id));
-        for (&id, &hwnd) in &self.editor_tabs {
+        // A deleted event may keep its instances alive for undo. Don't leave
+        // its windows or a tab that moved to a different rack behind.
+        let mut stale = Vec::new();
+        for (&id, window) in &self.open_editors {
+            if window.is_closed() {
+                stale.push(id);
+                continue;
+            }
+            if !window.has_tabs() {
+                continue;
+            }
+            let hwnd = window.hwnd();
             let Some(rack) = self.session.slot_rack(id) else {
+                stale.push(id);
                 continue;
             };
-            let tabs: Vec<Tab> = rack
-                .iter()
-                .map(|s| Tab {
+            editor_window::update_tabs(hwnd, |tabs| {
+                if tabs.len() == rack.len() && tabs.iter().zip(rack).all(|(t, s)| {
+                    t.id == s.id && t.current == (s.id == id) && t.name == s.plugin.name
+                        && t.on == s.enabled && t.loaded != s.deactivated
+                }) {
+                    return None;
+                }
+                for (&other, parked) in &self.parked_editors {
+                    if parked.hwnd() == hwnd && !rack.iter().any(|s| s.id == other) {
+                        stale.push(other);
+                    }
+                }
+                Some(rack.iter().map(|s| Tab {
                     id: s.id,
                     name: s.plugin.name.clone(),
                     on: s.enabled,
                     loaded: !s.deactivated,
                     current: s.id == id,
-                    has_default: self.defaults.has(&s.plugin),
-                })
-                .collect();
-            editor_window::set_tabs(hwnd, &tabs);
+                    default_path: self.defaults.path(&s.plugin),
+                }).collect())
+            });
+        }
+        for id in stale {
+            self.close_plugin_editor(id);
         }
     }
 
@@ -3153,26 +3186,6 @@ impl eframe::App for LightningDawApp {
         }
 
         self.sync_melodyne();
-
-        // Lock-free poll for closed VST3 editor windows
-        let closed_ids: Vec<InsertId> = self
-            .open_editors
-            .iter()
-            .filter_map(|(&id, flag)| {
-                if flag.load(Ordering::Relaxed) {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for id in closed_ids {
-            self.open_editors.remove(&id);
-            let inst_opt = self.engine.plugins.lock().get(&id).cloned();
-            if let Some(inst_arc) = inst_opt {
-                inst_arc.lock().close_editor();
-            }
-        }
         self.sync_editor_tabs();
     }
 }
@@ -3228,16 +3241,13 @@ fn neighbour_tab(
 fn find_open_rack_window(
     rack: &[InsertSlot],
     insert_id: InsertId,
-    editor_tabs: &HashMap<InsertId, isize>,
-    open_editors: &HashMap<InsertId, Arc<AtomicBool>>,
+    window: impl Fn(InsertId) -> Option<isize>,
 ) -> Option<(InsertId, isize)> {
     rack.iter().find_map(|slot| {
         if slot.id == insert_id {
             return None;
         }
-        let &hwnd = editor_tabs.get(&slot.id)?;
-        let closed = open_editors.get(&slot.id)?.load(Ordering::Relaxed);
-        (!closed).then_some((slot.id, hwnd))
+        window(slot.id).map(|hwnd| (slot.id, hwnd))
     })
 }
 
@@ -3268,22 +3278,15 @@ mod tests {
     #[test]
     fn added_plugin_finds_open_window_in_same_rack() {
         let rack = [slot(1), slot(2), slot(3)];
-        let mut tabs = HashMap::new();
-        let mut open = HashMap::new();
-        // Closed window is skipped; live window in the same rack is reused
-        tabs.insert(1, 100);
-        open.insert(1, Arc::new(AtomicBool::new(true)));
-        tabs.insert(2, 200);
-        open.insert(2, Arc::new(AtomicBool::new(false)));
-        // Self is never returned
-        tabs.insert(3, 300);
-        open.insert(3, Arc::new(AtomicBool::new(false)));
-
-        assert_eq!(find_open_rack_window(&rack, 3, &tabs, &open), Some((2, 200)));
-        assert_eq!(find_open_rack_window(&rack, 2, &tabs, &open), Some((3, 300)));
-
-        open.get(&2).unwrap().store(true, Ordering::Relaxed);
-        assert_eq!(find_open_rack_window(&rack, 3, &tabs, &open), None);
+        // Closed windows are skipped, as is the plugin itself.
+        let window = |id| match id {
+            2 => Some(200),
+            3 => Some(300),
+            _ => None,
+        };
+        assert_eq!(find_open_rack_window(&rack, 3, window), Some((2, 200)));
+        assert_eq!(find_open_rack_window(&rack, 2, window), Some((3, 300)));
+        assert_eq!(find_open_rack_window(&rack, 3, |_| None), None);
     }
 
     #[test]

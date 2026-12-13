@@ -22,7 +22,7 @@ impl PluginDefaults {
         Self::new(Prefs::dir().map(|d| d.join("plugin_defaults")))
     }
 
-    fn path(&self, plugin: &PluginDescriptor) -> Option<PathBuf> {
+    pub(crate) fn path(&self, plugin: &PluginDescriptor) -> Option<PathBuf> {
         let id = plugin.cid_hex.to_ascii_lowercase();
         // The id comes from the song or the scan: only hex may name a file
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -31,6 +31,7 @@ impl PluginDefaults {
         Some(self.dir.as_ref()?.join(format!("{id}.bin")))
     }
 
+    #[cfg(test)]
     pub fn has(&self, plugin: &PluginDescriptor) -> bool {
         self.path(plugin).is_some_and(|p| p.is_file())
     }

@@ -2,7 +2,8 @@
 //!
 //! Above the plugin sits a strip of tabs, one per plugin of the rack, as in
 //! Studio One: a tab's dot turns its plugin on and off, its name shows that
-//! plugin in the window, and a right click opens its menu.
+//! plugin in the window, and a right click opens its menu. Each visited tab
+//! keeps its own child window until its editor or the rack is closed.
 
 pub const PICKER_SIZE: [f32; 2] = [260.0, 328.0];
 
@@ -36,8 +37,8 @@ pub struct Tab {
     pub loaded: bool,
     /// The plugin this window shows
     pub current: bool,
-    /// A default is saved for the plugin (its menu can reset it)
-    pub has_default: bool,
+    /// Check for a saved default only when the menu actually opens.
+    pub default_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ mod win {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, Once};
+    use std::sync::{Arc, Once};
     use windows_sys::Win32::Foundation::{
         COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
@@ -70,26 +71,26 @@ mod win {
         GetStockObject, GetTextExtentPoint32W, InvalidateRect, RedrawWindow, SelectObject, SetBkMode,
         SetDCBrushColor, SetDCPenColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
         DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RDW_ALLCHILDREN,
-        RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
+        DT_VCENTER, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        RDW_ALLCHILDREN, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
         DefWindowProcW, DestroyMenu, DestroyWindow, TrackPopupMenu, MF_GRAYED, MF_SEPARATOR,
         MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_RBUTTONUP,
         GetClientRect, GetParent, GetWindowLongPtrW, IsIconic, LoadCursorW, RegisterClassExW,
-        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        IsChild, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
         ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
         SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
         SW_SHOWNA, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
-        WM_SETREDRAW, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     };
 
     static REGISTER_ONCE: Once = Once::new();
@@ -115,9 +116,6 @@ mod win {
     const TEXT_DIM: COLORREF = rgb(168, 176, 188);
     const TEXT_MUTED: COLORREF = rgb(118, 126, 139);
     const ACCENT: COLORREF = rgb(72, 160, 228);
-
-    /// Clicks on tabs since the app last looked: (window, click)
-    static CLICKS: Mutex<Vec<(isize, TabClick)>> = Mutex::new(Vec::new());
 
     struct State {
         closed: Arc<AtomicBool>,
@@ -313,13 +311,6 @@ mod win {
         EndPaint(hwnd, &ps);
     }
 
-    fn push_click(hwnd: HWND, click: TabClick) {
-        let mut clicks = CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-        if clicks.len() < 64 {
-            clicks.push((hwnd as isize, click));
-        }
-    }
-
     /// The menu of plugin `id`'s tab, at a point of the window. It runs its own
     /// message loop, which calls back into this window: hold no `State` here.
     unsafe fn tab_menu(
@@ -380,6 +371,7 @@ mod win {
             WM_SIZE => {
                 if wparam as u32 != SIZE_MINIMIZED && !st.view.is_null() {
                     let (w, h) = ((lparam & 0xFFFF) as i32, ((lparam >> 16) & 0xFFFF) as i32);
+                    invalidate_strip(hwnd, st);
                     SetWindowPos(
                         st.view,
                         std::ptr::null_mut(),
@@ -389,7 +381,6 @@ mod win {
                         (h - st.strip_h).max(0),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    invalidate_strip(hwnd, st);
                 }
                 0
             }
@@ -442,28 +433,33 @@ mod win {
                         at.x = at.x.min(work.right - w).max(work.left);
                         at.y = at.y.min(work.bottom - h).max(work.top);
                     }
-                    push_click(hwnd, TabClick::Add { x: at.x, y: at.y });
+                    super::queue_click(hwnd as isize, TabClick::Add { x: at.x, y: at.y });
                 } else if let Some((i, on_dot)) = hit(st, lparam) {
                     let tab = &st.tabs[i];
                     let click = if on_dot {
                         Some(TabClick::Power(tab.id))
-                    } else if !tab.current && tab.loaded {
+                    } else if tab.loaded {
+                        // A previous click may still be in the queue. Only the
+                        // app knows which tab will be current at dispatch.
                         Some(TabClick::Show(tab.id))
                     } else {
                         None
                     };
                     if let Some(click) = click {
-                        push_click(hwnd, click);
+                        super::queue_click(hwnd as isize, click);
                     }
                 }
                 0
             }
             WM_RBUTTONUP => {
-                let tab = hit(st, lparam).map(|(i, _)| (st.tabs[i].id, st.tabs[i].has_default));
+                let tab = hit(st, lparam).map(|(i, _)| {
+                    let tab = &st.tabs[i];
+                    (tab.id, tab.default_path.as_ref().is_some_and(|path| path.is_file()))
+                });
                 // `st` is not used past here (see `tab_menu`)
                 if let Some((id, has_default)) = tab {
                     if let Some(click) = tab_menu(hwnd, id, has_default, lparam) {
-                        push_click(hwnd, click);
+                        super::queue_click(hwnd as isize, click);
                     }
                 }
                 0
@@ -489,7 +485,7 @@ mod win {
     ) -> LRESULT {
         if msg == WM_SIZE {
             let top = GetParent(hwnd);
-            if let Some(st) = state(top).filter(|_| IsIconic(top) == 0) {
+            if let Some(st) = state(top).filter(|s| s.view == hwnd && IsIconic(top) == 0) {
                 let (w, h) = ((lparam & 0xFFFF) as i32, ((lparam >> 16) & 0xFFFF) as i32);
                 let mut client: RECT = std::mem::zeroed();
                 GetClientRect(top, &mut client);
@@ -544,19 +540,74 @@ mod win {
         );
     }
 
+    /// Shared only by the child windows of a single rack. Destroy the outer
+    /// window last, after every plugin has detached from its own child.
+    struct Frame {
+        hwnd: isize,
+        strip_h: i32,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Drop for Frame {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.hwnd as HWND) };
+        }
+    }
+
     pub struct EditorWindow {
-        pub hwnd: isize,
-        /// Where the plugin attaches its own window
+        frame: Arc<Frame>,
         pub view: isize,
-        pub closed_flag: Arc<AtomicBool>,
-        destroyed: bool,
     }
 
     impl EditorWindow {
-        pub fn create(spec: &EditorSpec, client_w: i32, client_h: i32) -> Result<Self, String> {
+        pub fn create(
+            spec: &EditorSpec,
+            client_w: i32,
+            client_h: i32,
+            sibling: Option<&Self>,
+        ) -> Result<Arc<Self>, String> {
+            let frame = match sibling {
+                Some(other) => Arc::clone(&other.frame),
+                None => Self::create_frame(spec)?,
+            };
+            let hwnd = frame.hwnd as HWND;
+            let view_class = to_wide(VIEW_CLASS);
+            let (w, h) = (client_w.max(MIN_EDITOR_W), client_h.max(MIN_EDITOR_H));
+            unsafe {
+                // Prepare a new tab hidden. Leave the old view and the frame's
+                // size alone until the plugin has attached successfully.
+                let view = CreateWindowExW(
+                    0,
+                    view_class.as_ptr(),
+                    std::ptr::null(),
+                    WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    frame.strip_h,
+                    w,
+                    h,
+                    hwnd,
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                );
+                if view.is_null() {
+                    return Err("CreateWindowExW failed for plugin view".to_string());
+                }
+                if sibling.is_none() {
+                    if let Some(st) = state(hwnd) {
+                        st.view = view;
+                    }
+                    fit_outer(hwnd, w, h + frame.strip_h);
+                    ShowWindow(view, SW_SHOWNA);
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                Ok(Arc::new(Self { frame, view: view as isize }))
+            }
+        }
+
+        fn create_frame(spec: &EditorSpec) -> Result<Arc<Frame>, String> {
             ensure_class_registered();
             let class_name = to_wide(PLUGIN_WINDOW_CLASS);
-            let view_class = to_wide(VIEW_CLASS);
             let title_w = to_wide(spec.title);
             let (x, y) = spec.at.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
             unsafe {
@@ -613,190 +664,173 @@ mod win {
                 });
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
 
-                let (w, h) = (client_w.max(MIN_EDITOR_W), client_h.max(MIN_EDITOR_H));
-                let view = CreateWindowExW(
-                    0,
-                    view_class.as_ptr(),
-                    std::ptr::null(),
-                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                    0,
-                    strip_h,
-                    w,
-                    h,
-                    hwnd,
-                    std::ptr::null_mut(),
-                    hinstance,
-                    std::ptr::null(),
-                );
-                if view.is_null() {
-                    DestroyWindow(hwnd);
-                    return Err("CreateWindowExW failed for plugin view".to_string());
-                }
-                if let Some(st) = state(hwnd) {
-                    st.view = view;
-                }
-                fit_outer(hwnd, w, h + strip_h);
-                ShowWindow(hwnd, SW_SHOW);
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
-
-                Ok(Self {
-                    hwnd: hwnd as isize,
-                    view: view as isize,
-                    closed_flag,
-                    destroyed: false,
-                })
+                Ok(Arc::new(Frame { hwnd: hwnd as isize, strip_h, closed: closed_flag }))
             }
         }
 
-        pub fn bring_to_front(&self) {
-            if self.hwnd != 0 && !self.destroyed {
-                unsafe {
-                    let hwnd = self.hwnd as HWND;
-                    let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
-                    ShowWindow(hwnd, cmd);
-                    BringWindowToTop(hwnd);
-                    SetForegroundWindow(hwnd);
-                }
-            }
+        pub fn hwnd(&self) -> isize {
+            self.frame.hwnd
+        }
+
+        pub fn has_tabs(&self) -> bool {
+            self.frame.strip_h > 0
         }
 
         pub fn is_closed(&self) -> bool {
-            self.closed_flag.load(Ordering::SeqCst)
+            self.frame.closed.load(Ordering::SeqCst)
         }
 
-        /// Takes over the window for another plugin of the rack: its title, and
-        /// room for a view of `client_w` x `client_h`.
-        pub fn show_as(&self, title: &str, client_w: i32, client_h: i32) {
-            if self.hwnd == 0 || self.destroyed {
-                return;
-            }
-            let title_w = to_wide(title);
+        pub fn bring_to_front(&self) {
             unsafe {
-                SetWindowTextW(self.hwnd as HWND, title_w.as_ptr());
+                let hwnd = self.hwnd() as HWND;
+                let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+                ShowWindow(hwnd, cmd);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
             }
-            resize_editor_hwnd(self.hwnd, client_w, client_h);
+        }
+
+        /// Swap only the children. A hidden view retains its own size even
+        /// when the plugin resizes it while a different tab is selected.
+        pub fn show_tab(&self, title: &str) {
+            let hwnd = self.hwnd() as HWND;
+            let view = self.view as HWND;
+            unsafe {
+                let Some(st) = state(hwnd) else { return };
+                let old = std::mem::replace(&mut st.view, view);
+                let mut r: RECT = std::mem::zeroed();
+                GetClientRect(view, &mut r);
+                let focus = GetFocus();
+                if !old.is_null() && (focus == old || IsChild(old, focus) != 0) {
+                    SetFocus(hwnd);
+                }
+                SetWindowTextW(hwnd, to_wide(title).as_ptr());
+                fit_outer(hwnd, r.right, r.bottom + self.frame.strip_h);
+                SetWindowPos(
+                    view, std::ptr::null_mut(), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if !old.is_null() && old != view {
+                    ShowWindow(old, SW_HIDE);
+                }
+                // Don't wait for the plugin's next animation timer for the first paint.
+                RedrawWindow(
+                    view, std::ptr::null(), std::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
         }
 
         /// Hides or shows the window without taking the focus (F12).
         pub fn set_visible(&self, visible: bool) {
-            if self.hwnd != 0 && !self.destroyed {
-                unsafe {
-                    ShowWindow(self.hwnd as HWND, if visible { SW_SHOWNA } else { SW_HIDE });
-                }
+            unsafe {
+                ShowWindow(self.hwnd() as HWND, if visible { SW_SHOWNA } else { SW_HIDE });
             }
-        }
-
-        pub fn destroy(&mut self) {
-            if self.hwnd != 0 && !self.destroyed {
-                self.destroyed = true;
-                unsafe {
-                    DestroyWindow(self.hwnd as HWND);
-                }
-            }
-            self.hwnd = 0;
-            self.view = 0;
         }
     }
 
     impl Drop for EditorWindow {
         fn drop(&mut self) {
-            self.destroy();
+            unsafe {
+                if let Some(st) = state(self.hwnd() as HWND) {
+                    if st.view == self.view as HWND {
+                        st.view = std::ptr::null_mut();
+                    }
+                }
+                DestroyWindow(self.view as HWND);
+            }
         }
     }
 
-    /// Makes room for a plugin view of `client_w` x `client_h` (below the tabs).
-    pub fn resize_editor_hwnd(hwnd: isize, client_w: i32, client_h: i32) -> (i32, i32) {
+    /// Resize only the requesting child. Its WM_SIZE fits the outer frame
+    /// if and only if this is the active tab.
+    pub fn resize_editor_view(view: isize, client_w: i32, client_h: i32) -> (i32, i32) {
         let w = client_w.max(MIN_EDITOR_W);
         let h = client_h.max(MIN_EDITOR_H);
-        if hwnd == 0 {
-            return (w, h);
-        }
         unsafe {
-            let strip_h = state(hwnd as HWND).map_or(0, |st| st.strip_h);
-            fit_outer(hwnd as HWND, w, h + strip_h);
+            SetWindowPos(
+                view as HWND, std::ptr::null_mut(), 0, 0, w, h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         (w, h)
     }
 
-    /// Keeps the plugin area's last picture on screen while one plugin is
-    /// swapped for another (held), then paints what is there now (released).
-    pub fn hold_view(hwnd: isize, held: bool) {
+    /// Most frames have no rack changes. Only allocate tab names and paths
+    /// when there are changes; compare against the tabs already being shown.
+    pub fn update_tabs(hwnd: isize, update: impl FnOnce(&[Tab]) -> Option<Vec<Tab>>) {
         unsafe {
             let Some(st) = state(hwnd as HWND) else {
                 return;
             };
-            if st.view.is_null() {
-                return;
-            }
-            SendMessageW(st.view, WM_SETREDRAW, (!held) as usize, 0);
-            if !held {
-                RedrawWindow(
-                    st.view,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
-                );
-            }
-        }
-    }
-
-    /// Shows these tabs in the window; repaints only when they changed.
-    pub fn set_tabs(hwnd: isize, tabs: &[Tab]) {
-        unsafe {
-            let Some(st) = state(hwnd as HWND) else {
-                return;
-            };
-            if st.strip_h == 0 || st.tabs == tabs {
-                return;
-            }
-            st.tabs = tabs.to_vec();
-            st.hits.clear();
-            if st.hover.is_some_and(|(i, _)| i >= tabs.len()) {
+            let Some(tabs) = update(&st.tabs) else { return };
+            // Keep the last painted hit targets between rapid switches, but
+            // never interpret them as a different plugin after a rack edit.
+            if !st.tabs.iter().map(|t| t.id).eq(tabs.iter().map(|t| t.id)) {
+                st.hits.clear();
                 st.hover = None;
             }
+            st.tabs = tabs;
             invalidate_strip(hwnd as HWND, st);
         }
     }
-
-    pub fn take_tab_clicks() -> Vec<(isize, TabClick)> {
-        std::mem::take(&mut *CLICKS.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
 }
 
 #[cfg(not(windows))]
 mod win {
-    use super::{EditorSpec, Tab, TabClick};
-    use std::sync::atomic::AtomicBool;
+    use super::{EditorSpec, Tab};
     use std::sync::Arc;
     pub struct EditorWindow {
-        pub hwnd: isize,
         pub view: isize,
-        pub closed_flag: Arc<AtomicBool>,
     }
     impl EditorWindow {
-        pub fn create(_spec: &EditorSpec, _w: i32, _h: i32) -> Result<Self, String> {
+        pub fn create(
+            _spec: &EditorSpec, _w: i32, _h: i32, _sibling: Option<&Self>,
+        ) -> Result<Arc<Self>, String> {
             Err("Native plugin editor window is currently supported on Windows".to_string())
         }
+        pub fn hwnd(&self) -> isize { 0 }
+        pub fn has_tabs(&self) -> bool { false }
         pub fn bring_to_front(&self) {}
-        pub fn show_as(&self, _title: &str, _w: i32, _h: i32) {}
+        pub fn show_tab(&self, _title: &str) {}
         pub fn set_visible(&self, _visible: bool) {}
-        pub fn is_closed(&self) -> bool {
-            true
-        }
-        pub fn destroy(&mut self) {}
+        pub fn is_closed(&self) -> bool { true }
     }
-    pub fn resize_editor_hwnd(_hwnd: isize, w: i32, h: i32) -> (i32, i32) {
+    pub fn resize_editor_view(_view: isize, w: i32, h: i32) -> (i32, i32) {
         (w, h)
     }
-    pub fn hold_view(_hwnd: isize, _held: bool) {}
-    pub fn set_tabs(_hwnd: isize, _tabs: &[Tab]) {}
-    pub fn take_tab_clicks() -> Vec<(isize, TabClick)> {
-        Vec::new()
-    }
+    pub fn update_tabs(_hwnd: isize, _update: impl FnOnce(&[Tab]) -> Option<Vec<Tab>>) {}
 }
 
-pub use win::{hold_view, resize_editor_hwnd, set_tabs, take_tab_clicks, EditorWindow};
+// The native windows and the app run on the same UI thread. Wake the root
+// viewport for a click, rather than waiting for its periodic transport repaint.
+thread_local! {
+    static CLICKS: std::cell::RefCell<Vec<(isize, TabClick)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WAKE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_tab_waker(wake: impl Fn() + 'static) {
+    WAKE.set(Some(Box::new(wake)));
+}
+
+#[cfg(windows)]
+fn queue_click(hwnd: isize, click: TabClick) {
+    CLICKS.with_borrow_mut(|clicks| {
+        if clicks.len() < 64 {
+            clicks.push((hwnd, click));
+        }
+    });
+    WAKE.with_borrow(|wake| {
+        if let Some(wake) = wake {
+            wake();
+        }
+    });
+}
+
+pub fn take_tab_clicks() -> Vec<(isize, TabClick)> {
+    CLICKS.take()
+}
+
+pub use win::{resize_editor_view, update_tabs, EditorWindow};
 #[cfg(windows)]
 pub use win::PLUGIN_WINDOW_CLASS;

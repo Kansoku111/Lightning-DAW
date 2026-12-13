@@ -214,15 +214,9 @@ impl LightningDawApp {
     /// was pressed in, else the selected channel's first plugin.
     fn preset_plugin(&self) -> Option<InsertId> {
         if self.key_window != 0 {
-            let reg = self.engine.plugins.lock();
-            return self
-                .open_editors
-                .keys()
-                .copied()
-                .find(|id| {
-                    reg.get(id)
-                        .is_some_and(|i| i.lock().editor_window() == Some(self.key_window))
-                });
+            return self.open_editors.iter().find_map(|(&id, window)| {
+                (window.hwnd() == self.key_window).then_some(id)
+            });
         }
         let track = self.session.find_track(self.selected_track_id)?;
         track.plugin_slots().next().map(|i| i.id)

@@ -164,12 +164,8 @@ impl LightningDawApp {
             return;
         }
         self.floating_hidden = hidden;
-        let ids: Vec<InsertId> = self.open_editors.keys().copied().collect();
-        for id in ids {
-            let instance = self.engine.plugins.lock().get(&id).cloned();
-            if let Some(instance) = instance {
-                instance.lock().set_editor_visible(!hidden);
-            }
+        for window in self.open_editors.values().filter(|w| !w.is_closed()) {
+            window.set_visible(!hidden);
         }
         self.set_melodyne_visible(!hidden);
     }

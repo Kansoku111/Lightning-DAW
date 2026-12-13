@@ -3,10 +3,11 @@
 use crate::model::plugin::{PluginDescriptor, PluginFormat};
 use crate::vst3_host::editor_window::{EditorSpec, EditorWindow};
 use crate::vst3_host::host_app::ParamTouch;
-use crate::vst3_host::instance::{MidiEvent, Vst3Instance};
+use crate::vst3_host::instance::{MidiEvent, OpenEditor, Vst3Instance};
 use crate::vst3_host::presets::Preset;
 use crate::vst3_host::vst2::Vst2Instance;
 use crossbeam_channel::Receiver;
+use parking_lot::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -103,10 +104,6 @@ impl PluginInstance {
         }
     }
 
-    pub fn editor_window(&self) -> Option<isize> {
-        each!(self, p => p.editor_window())
-    }
-
     pub fn param_value(&self, id: u32) -> Option<f32> {
         each!(self, p => p.param_value(id))
     }
@@ -127,29 +124,43 @@ impl PluginInstance {
         each!(self, p => p.process_stereo(buf_l, buf_r, midi_events, bpm, sample_pos, ppq))
     }
 
-    pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
-        each!(self, p => p.open_editor(spec))
-    }
-
-    /// Shows the editor in a window another plugin had (see `take_editor_window`).
-    pub fn open_editor_in(
-        &mut self,
+    /// The UI thread alone owns editor lifetime. VST3's controller interface
+    /// lets us release the processor lock across createView/attached:
+    /// the audio callback uses try_lock and would skip entire blocks. VST2
+    /// dispatches on the AEffect itself and still needs serialization.
+    pub fn open_editor(
+        instance: &Mutex<Self>,
         spec: &EditorSpec,
-        window: EditorWindow,
-    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
-        each!(self, p => p.open_editor_in(spec, window))
+        sibling: Option<&EditorWindow>,
+    ) -> Result<Arc<EditorWindow>, String> {
+        let (controller, name) = match &mut *instance.lock() {
+            Self::Vst2(p) => return p.open_editor(spec, sibling),
+            Self::Vst3(p) => {
+                if let Some(ed) = &p.editor {
+                    if !ed.window.is_closed() {
+                        ed.window.bring_to_front();
+                        return Ok(Arc::clone(&ed.window));
+                    }
+                    p.close_editor();
+                }
+                (p.editor_controller()?, p.descriptor.name.clone())
+            }
+        };
+        let editor = OpenEditor::attach(controller, &name, spec, sibling)?;
+        let window = Arc::clone(&editor.window);
+        let mut guard = instance.lock();
+        let Self::Vst3(p) = &mut *guard else { unreachable!("instance changed during attach") };
+        p.editor = Some(editor);
+        Ok(window)
     }
 
-    pub fn take_editor_window(&mut self) -> Option<EditorWindow> {
-        each!(self, p => p.take_editor_window())
-    }
-
-    pub fn set_editor_visible(&mut self, visible: bool) {
-        each!(self, p => p.set_editor_visible(visible))
-    }
-
-    pub fn close_editor(&mut self) {
-        each!(self, p => p.close_editor())
+    /// Keep the instance alive, but release its lock before calling removed().
+    pub fn close_editor(instance: &Mutex<Self>) {
+        let editor = match &mut *instance.lock() {
+            Self::Vst2(p) => return p.close_editor(),
+            Self::Vst3(p) => p.editor.take(),
+        };
+        drop(editor);
     }
 
     pub fn save_state_hex(&self) -> Option<String> {

@@ -2,7 +2,7 @@
 //! exports `VSTPluginMain` (or the older `main`).
 
 use crate::model::plugin::{PluginCategory, PluginDescriptor, PluginFormat};
-use crate::vst3_host::editor_window::{resize_editor_hwnd, EditorSpec, EditorWindow};
+use crate::vst3_host::editor_window::{resize_editor_view, EditorSpec, EditorWindow};
 use crate::vst3_host::host_app::ParamTouch;
 use crate::vst3_host::instance::{from_hex, to_hex, MidiEvent};
 use crate::vst3_host::scanner::load_plugin_library;
@@ -174,7 +174,7 @@ struct HostData {
     time: VstTimeInfo,
     touch_tx: Sender<ParamTouch>,
     latency_changed: Arc<AtomicBool>,
-    editor_hwnd: AtomicIsize,
+    editor_view: AtomicIsize,
 }
 
 unsafe fn host_data<'a>(effect: *mut AEffect) -> Option<&'a mut HostData> {
@@ -239,11 +239,11 @@ unsafe extern "C" fn host_callback(
             1
         }
         MASTER_SIZE_WINDOW => {
-            let hwnd = data.map(|d| d.editor_hwnd.load(Ordering::Relaxed)).unwrap_or(0);
+            let hwnd = data.map(|d| d.editor_view.load(Ordering::Relaxed)).unwrap_or(0);
             if hwnd == 0 {
                 return 0;
             }
-            resize_editor_hwnd(hwnd, index, value as i32);
+            resize_editor_view(hwnd, index, value as i32);
             1
         }
         MASTER_GET_SAMPLE_RATE => data.map(|d| d.sample_rate as isize).unwrap_or(44100),
@@ -378,10 +378,6 @@ fn subcategories(synth: bool, category: isize) -> &'static str {
 /// The selection of a VST2 program, shown as a parameter id past the real ones.
 pub const PROGRAM_PARAM: u32 = 0x7fff_0000;
 
-struct Editor {
-    window: EditorWindow,
-}
-
 pub struct Vst2Instance {
     pub descriptor: PluginDescriptor,
     effect: *mut AEffect,
@@ -398,7 +394,7 @@ pub struct Vst2Instance {
     latency_samples: u32,
     playing: bool,
     active: bool,
-    editor: Option<Editor>,
+    editor: Option<Arc<EditorWindow>>,
     _lib: Library,
 }
 
@@ -420,7 +416,7 @@ impl Vst2Instance {
             time: VstTimeInfo::default(),
             touch_tx,
             latency_changed: Arc::new(AtomicBool::new(false)),
-            editor_hwnd: AtomicIsize::new(0),
+            editor_view: AtomicIsize::new(0),
         });
         unsafe {
             let Opened { effect, _lib } = open(&descriptor.binary_path)?;
@@ -564,10 +560,6 @@ impl Vst2Instance {
         Some((PROGRAM_PARAM, names))
     }
 
-    pub fn editor_window(&self) -> Option<isize> {
-        self.editor.as_ref().map(|ed| ed.window.hwnd)
-    }
-
     pub fn param_value(&self, id: u32) -> Option<f32> {
         unsafe {
             if id == PROGRAM_PARAM {
@@ -709,53 +701,35 @@ impl Vst2Instance {
         }
     }
 
-    pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
-        self.poll_editor_closed();
-        if let Some(ref ed) = self.editor {
-            ed.window.bring_to_front();
-            return Ok(Arc::clone(&ed.window.closed_flag));
+    pub fn open_editor(
+        &mut self,
+        spec: &EditorSpec,
+        sibling: Option<&EditorWindow>,
+    ) -> Result<Arc<EditorWindow>, String> {
+        if let Some(window) = &self.editor {
+            if !window.is_closed() {
+                window.bring_to_front();
+                return Ok(Arc::clone(window));
+            }
+            self.close_editor();
         }
-        self.attach_editor(spec, None).map_err(|(e, _)| e)
-    }
-
-    /// Shows the editor in a window another plugin of the rack had, so no
-    /// window closes and opens. On failure the window comes back, still open.
-    pub fn open_editor_in(
-        &mut self,
-        spec: &EditorSpec,
-        window: EditorWindow,
-    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
-        self.close_editor();
-        self.attach_editor(spec, Some(window))
-    }
-
-    fn attach_editor(
-        &mut self,
-        spec: &EditorSpec,
-        reuse: Option<EditorWindow>,
-    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
         if unsafe { (*self.effect).flags } & FLAG_HAS_EDITOR == 0 {
-            return Err((format!("{} has no editor", self.descriptor.name), reuse));
+            return Err(format!("{} has no editor", self.descriptor.name));
         }
         let (w, h) = self.editor_size().unwrap_or((400, 300));
-        let window = match reuse {
-            Some(window) => {
-                window.show_as(spec.title, w, h);
-                window
-            }
-            None => EditorWindow::create(spec, w, h).map_err(|e| (e, None))?,
-        };
-        self.host.editor_hwnd.store(window.hwnd, Ordering::Relaxed);
+        let window = EditorWindow::create(spec, w, h, sibling)?;
+        self.host.editor_view.store(window.view, Ordering::Relaxed);
         self.dispatch(EFF_EDIT_OPEN, 0, 0, window.view as *mut c_void, 0.0);
         // Many plugins only know their size once the editor is open
         if let Some((w, h)) = self.editor_size() {
-            resize_editor_hwnd(window.hwnd, w, h);
+            resize_editor_view(window.view, w, h);
         }
-        idle_timer::start(window.hwnd, self.effect);
-        window.bring_to_front();
-        let closed = Arc::clone(&window.closed_flag);
-        self.editor = Some(Editor { window });
-        Ok(closed)
+        idle_timer::start(window.view, self.effect);
+        if sibling.is_none() {
+            window.bring_to_front();
+        }
+        self.editor = Some(Arc::clone(&window));
+        Ok(window)
     }
 
     fn editor_size(&self) -> Option<(i32, i32)> {
@@ -767,31 +741,12 @@ impl Vst2Instance {
         (w > 0 && h > 0).then_some((w, h))
     }
 
-    pub fn poll_editor_closed(&mut self) {
-        if self.editor.as_ref().is_some_and(|ed| ed.window.is_closed()) {
-            self.close_editor();
-        }
-    }
-
-    pub fn set_editor_visible(&mut self, visible: bool) {
-        if let Some(ed) = &self.editor {
-            ed.window.set_visible(visible);
-        }
-    }
-
     pub fn close_editor(&mut self) {
-        if let Some(mut window) = self.take_editor_window() {
-            window.destroy();
+        if let Some(window) = self.editor.take() {
+            idle_timer::stop(window.view);
+            self.dispatch(EFF_EDIT_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
+            self.host.editor_view.store(0, Ordering::Relaxed);
         }
-    }
-
-    /// Takes the plugin out of its window and hands the window over, still open.
-    pub fn take_editor_window(&mut self) -> Option<EditorWindow> {
-        let ed = self.editor.take()?;
-        idle_timer::stop(ed.window.hwnd);
-        self.dispatch(EFF_EDIT_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
-        self.host.editor_hwnd.store(0, Ordering::Relaxed);
-        Some(ed.window)
     }
 
     /// The plugin's settings: its own chunk when it has one, else every
@@ -927,7 +882,7 @@ mod idle_timer {
     use super::{dispatch, AEffect, EFF_EDIT_IDLE};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetPropW, KillTimer, RemovePropW, SetPropW, SetTimer,
+        GetPropW, IsWindowVisible, KillTimer, RemovePropW, SetPropW, SetTimer,
     };
 
     const TIMER_ID: usize = 0x5632;
@@ -938,7 +893,7 @@ mod idle_timer {
 
     unsafe extern "system" fn tick(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
         let effect = GetPropW(hwnd, PROP.as_ptr()) as *mut AEffect;
-        if !effect.is_null() {
+        if !effect.is_null() && IsWindowVisible(hwnd) != 0 {
             dispatch(effect, EFF_EDIT_IDLE, 0, 0, std::ptr::null_mut(), 0.0);
         }
     }
@@ -1116,8 +1071,7 @@ mod tests {
         let dll = std::path::PathBuf::from(r"C:\Program Files\Vstplugins\OTT_x64.dll");
         let desc = inspect(&dll).unwrap().remove(0);
         let mut inst = Vst2Instance::load(desc, 48000, 512).unwrap();
-        inst.open_editor(&EditorSpec::titled("OTT test")).unwrap();
-        let hwnd = inst.editor_window().unwrap();
+        let hwnd = inst.open_editor(&EditorSpec::titled("OTT test"), None).unwrap().hwnd();
         let mut rect = unsafe { std::mem::zeroed() };
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut rect) };
         eprintln!("client {}x{}", rect.right, rect.bottom);
@@ -1133,11 +1087,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         inst.close_editor();
-        assert!(inst.editor_window().is_none());
+        assert!(inst.editor.is_none());
     }
 
-    /// Switching tabs hands the window from one plugin to the next: the same
-    /// window stays open and shows the new plugin.
+    /// Each VST2 editor keeps its own child and idle timer inside one frame.
     #[test]
     #[ignore]
     #[cfg(windows)]
@@ -1150,23 +1103,24 @@ mod tests {
         let mut a = Vst2Instance::load(desc.clone(), 48000, 512).unwrap();
         let mut b = Vst2Instance::load(desc, 48000, 512).unwrap();
         let spec = EditorSpec { title: "A", tabs: true, at: Some((200, 200)) };
-        let flag = a.open_editor(&spec).unwrap();
-        let hwnd = a.editor_window().unwrap();
-        crate::vst3_host::editor_window::hold_view(hwnd, true);
-        let window = a.take_editor_window().unwrap();
-        assert!(a.editor_window().is_none());
+        let first = a.open_editor(&spec, None).unwrap();
+        let hwnd = first.hwnd();
         let spec = EditorSpec { title: "B", tabs: true, at: None };
-        let flag_b = b.open_editor_in(&spec, window).map_err(|(e, _)| e).unwrap();
-        crate::vst3_host::editor_window::hold_view(hwnd, false);
-        assert_eq!(b.editor_window(), Some(hwnd));
-        assert!(Arc::ptr_eq(&flag, &flag_b));
+        let second = b.open_editor(&spec, Some(&first)).unwrap();
+        assert_eq!(second.hwnd(), hwnd);
+        second.show_tab("B");
         unsafe {
             assert!(IsWindow(hwnd as _) != 0 && IsWindowVisible(hwnd as _) != 0);
-            let view = GetWindow(hwnd as _, GW_CHILD);
-            assert!(IsWindowVisible(view) != 0);
-            assert!(!GetWindow(view, GW_CHILD).is_null(), "plugin is in the view");
+            assert_eq!(IsWindowVisible(first.view as _), 0);
+            assert!(IsWindowVisible(second.view as _) != 0);
+            assert!(!GetWindow(second.view as _, GW_CHILD).is_null(), "plugin is in the view");
         }
+        first.show_tab("A");
+        drop(second);
         b.close_editor();
+        assert_ne!(unsafe { IsWindowVisible(first.view as _) }, 0);
+        drop(first);
+        a.close_editor();
         unsafe { assert!(IsWindow(hwnd as _) == 0) };
     }
 
@@ -1176,7 +1130,7 @@ mod tests {
     #[ignore]
     #[cfg(windows)]
     fn tabs_above_vst2_editor() {
-        use crate::vst3_host::editor_window::{set_tabs, take_tab_clicks, Tab, TabClick};
+        use crate::vst3_host::editor_window::{take_tab_clicks, update_tabs, Tab, TabClick};
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetClientRect, GetWindow, PeekMessageW, SendMessageW,
@@ -1199,26 +1153,24 @@ mod tests {
         let desc = inspect(&dll).unwrap().remove(0);
         let mut inst = Vst2Instance::load(desc, 48000, 512).unwrap();
         let spec = EditorSpec { title: "OTT — Tabs test", tabs: true, at: Some((200, 200)) };
-        inst.open_editor(&spec).unwrap();
-        let hwnd = inst.editor_window().unwrap();
+        let hwnd = inst.open_editor(&spec, None).unwrap().hwnd();
         let tab = |id: u64, name: &str, on: bool, loaded: bool| Tab {
             id,
             name: name.to_string(),
             on,
             loaded,
             current: id == 2,
-            has_default: false,
+            default_path: None,
         };
-        set_tabs(
-            hwnd,
-            &[
+        update_tabs(hwnd, |_| {
+            Some(vec![
                 tab(1, "RX 10 Voice De-noise", true, true),
                 tab(2, "OTT", true, true),
                 tab(3, "T-De-Esser", false, true),
                 tab(4, "ValhallaPlate", true, false),
                 tab(5, "Ozone 11 Equalizer", true, true),
-            ],
-        );
+            ])
+        });
         unsafe {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,

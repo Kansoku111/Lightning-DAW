@@ -13,7 +13,6 @@ use crossbeam_channel::{bounded, Receiver};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The instance of one event.
@@ -21,8 +20,7 @@ struct Voice {
     instance: Arc<Mutex<PluginInstance>>,
     extension: AraExtension,
     region: AraRegion,
-    /// Raised when its editor window is closed
-    editor: Option<Arc<AtomicBool>>,
+    editor: Option<Arc<crate::vst3_host::editor_window::EditorWindow>>,
 }
 
 #[derive(Default)]
@@ -48,9 +46,9 @@ impl MelodyneHost {
     /// audio thread has let go of it too.
     fn release(&mut self, clip: ClipId) -> Option<Arc<Mutex<PluginInstance>>> {
         let voice = self.voices.remove(&clip)?;
+        PluginInstance::close_editor(&voice.instance);
         {
             let mut instance = voice.instance.lock();
-            instance.close_editor();
             instance.deactivate();
             voice.extension.remove_region(voice.region);
         }
@@ -161,7 +159,7 @@ impl LightningDawApp {
         }
         for (_, voice) in self.melodyne.voices.iter_mut().filter(|(id, _)| **id != clip) {
             if voice.editor.take().is_some() {
-                voice.instance.lock().close_editor();
+                PluginInstance::close_editor(&voice.instance);
             }
         }
         self.set_floating_hidden(false);
@@ -170,13 +168,11 @@ impl LightningDawApp {
         let Some(voice) = self.melodyne.voices.get_mut(&clip) else {
             return;
         };
-        let opened = voice
-            .instance
-            .lock()
-            .open_editor(&crate::vst3_host::editor_window::EditorSpec::titled(&title));
+        let spec = crate::vst3_host::editor_window::EditorSpec::titled(&title);
+        let opened = PluginInstance::open_editor(&voice.instance, &spec, None);
         match opened {
-            Ok(closed) => {
-                voice.editor = Some(closed);
+            Ok(window) => {
+                voice.editor = Some(window);
                 voice.extension.select(voice.region);
                 self.melodyne.shown = Some(clip);
                 self.status_message = "Melodyne を開きました".to_string();
@@ -190,8 +186,10 @@ impl LightningDawApp {
     }
 
     pub(super) fn set_melodyne_visible(&self, visible: bool) {
-        for voice in self.melodyne.voices.values().filter(|v| v.editor.is_some()) {
-            voice.instance.lock().set_editor_visible(visible);
+        for editor in self.melodyne.voices.values().filter_map(|v| v.editor.as_ref()) {
+            if !editor.is_closed() {
+                editor.set_visible(visible);
+            }
         }
     }
 
@@ -357,9 +355,9 @@ impl LightningDawApp {
             }
         }
         for voice in self.melodyne.voices.values_mut() {
-            if voice.editor.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            if voice.editor.as_ref().is_some_and(|editor| editor.is_closed()) {
                 voice.editor = None;
-                voice.instance.lock().close_editor();
+                PluginInstance::close_editor(&voice.instance);
             }
         }
 

@@ -154,10 +154,65 @@ impl MidiEvent {
     }
 }
 
-struct OpenEditor {
+pub(super) struct OpenEditor {
     view: ComPtr<IPlugView>,
     _frame: ComWrapper<PlugFrame>,
-    window: EditorWindow,
+    pub window: Arc<EditorWindow>,
+}
+
+impl OpenEditor {
+    pub(super) fn attach(
+        ctrl: ComPtr<IEditController>,
+        name: &str,
+        spec: &EditorSpec,
+        sibling: Option<&EditorWindow>,
+    ) -> Result<Self, String> {
+        unsafe {
+            let raw_view = ctrl.createView(c"editor".as_ptr());
+            let Some(view) = ComPtr::<IPlugView>::from_raw(raw_view) else {
+                return Err(format!("{} returned null editor view", name));
+            };
+
+            if view.isPlatformTypeSupported(kPlatformTypeHWND) != kResultOk {
+                return Err(format!("{} does not support Win32 HWND UI", name));
+            }
+
+            let mut rect = ViewRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 500,
+            };
+            let _ = view.getSize(&mut rect);
+            let w = (rect.right - rect.left).max(240);
+            let h = (rect.bottom - rect.top).max(160);
+
+            let window = EditorWindow::create(spec, w, h, sibling)?;
+            let frame = ComWrapper::new(PlugFrame::new(window.view));
+            let _ = view.setFrame(frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr());
+
+            let attach_res = view.attached(window.view as *mut c_void, kPlatformTypeHWND);
+            if attach_res != kResultOk {
+                let _ = view.setFrame(std::ptr::null_mut());
+                return Err(format!("IPlugView::attached failed: {}", attach_res));
+            }
+
+            if sibling.is_none() {
+                window.bring_to_front();
+            }
+            Ok(Self { view, _frame: frame, window })
+        }
+    }
+}
+
+impl Drop for OpenEditor {
+    fn drop(&mut self) {
+        // After detaching, fields drop in order: view, frame, then window.
+        unsafe {
+            let _ = self.view.setFrame(std::ptr::null_mut());
+            let _ = self.view.removed();
+        }
+    }
 }
 
 /// A live instantiated VST3 plugin capable of real-time stereo processing and native Win32 GUI hosting.
@@ -186,7 +241,7 @@ pub struct Vst3Instance {
     scratch_in_r: Vec<f32>,
     scratch_out_l: Vec<f32>,
     scratch_out_r: Vec<f32>,
-    editor: Option<OpenEditor>,
+    pub(super) editor: Option<OpenEditor>,
     latency_samples: u32,
     latency_changed: Arc<AtomicBool>,
     /// False once the instance has been taken out of use (`deactivate`)
@@ -636,11 +691,6 @@ impl Vst3Instance {
         ok
     }
 
-    /// The editor window, to know which plugin a key press was meant for.
-    pub fn editor_window(&self) -> Option<isize> {
-        self.editor.as_ref().map(|ed| ed.window.hwnd)
-    }
-
     /// Current value (0..1) of a parameter as the plugin's window has it.
     pub fn param_value(&self, id: u32) -> Option<f32> {
         let ctrl = self.controller.as_ref()?;
@@ -865,125 +915,15 @@ impl Vst3Instance {
         }
     }
 
-    /// Open native Win32 editor window for this VST3 plugin (or bring to front if already open).
-    /// Returns the window's `closed_flag` Arc so the UI thread can poll close state lock-free.
-    pub fn open_editor(&mut self, spec: &EditorSpec) -> Result<Arc<AtomicBool>, String> {
-        self.poll_editor_closed();
-        if let Some(ref ed) = self.editor {
-            ed.window.bring_to_front();
-            return Ok(Arc::clone(&ed.window.closed_flag));
-        }
-        self.attach_editor(spec, None).map_err(|(e, _)| e)
-    }
-
-    /// Shows the editor in a window another plugin of the rack had, so no
-    /// window closes and opens. On failure the window comes back, still open.
-    pub fn open_editor_in(
-        &mut self,
-        spec: &EditorSpec,
-        window: EditorWindow,
-    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
-        self.close_editor();
-        self.attach_editor(spec, Some(window))
-    }
-
-    fn attach_editor(
-        &mut self,
-        spec: &EditorSpec,
-        reuse: Option<EditorWindow>,
-    ) -> Result<Arc<AtomicBool>, (String, Option<EditorWindow>)> {
-        let Some(ref ctrl) = self.controller else {
-            return Err((format!("{} has no IEditController UI", self.descriptor.name), reuse));
-        };
-
-        unsafe {
-            let raw_view = ctrl.createView(c"editor".as_ptr());
-            let Some(view) = ComPtr::<IPlugView>::from_raw(raw_view) else {
-                return Err((format!("{} returned null editor view", self.descriptor.name), reuse));
-            };
-
-            if view.isPlatformTypeSupported(kPlatformTypeHWND) != kResultOk {
-                return Err((
-                    format!("{} does not support Win32 HWND UI", self.descriptor.name),
-                    reuse,
-                ));
-            }
-
-            let mut rect = ViewRect {
-                left: 0,
-                top: 0,
-                right: 800,
-                bottom: 500,
-            };
-            let _ = view.getSize(&mut rect);
-            let w = (rect.right - rect.left).max(240);
-            let h = (rect.bottom - rect.top).max(160);
-
-            let window = match reuse {
-                Some(window) => {
-                    window.show_as(spec.title, w, h);
-                    window
-                }
-                None => EditorWindow::create(spec, w, h).map_err(|e| (e, None))?,
-            };
-            let closed_flag = Arc::clone(&window.closed_flag);
-            let frame = ComWrapper::new(PlugFrame::new(window.hwnd));
-            let _ = view.setFrame(frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr());
-
-            let attach_res = view.attached(window.view as *mut c_void, kPlatformTypeHWND);
-            if attach_res != kResultOk {
-                let _ = view.setFrame(std::ptr::null_mut());
-                return Err((format!("IPlugView::attached failed: {}", attach_res), Some(window)));
-            }
-
-            window.bring_to_front();
-            self.editor = Some(OpenEditor {
-                view,
-                _frame: frame,
-                window,
-            });
-            Ok(closed_flag)
-        }
-    }
-
-    pub fn poll_editor_closed(&mut self) {
-        let should_cleanup = self
-            .editor
-            .as_ref()
-            .map(|ed| ed.window.is_closed())
-            .unwrap_or(false);
-        if should_cleanup {
-            self.close_editor();
-        }
-    }
-
-    pub fn set_editor_visible(&mut self, visible: bool) {
-        if let Some(ed) = &self.editor {
-            ed.window.set_visible(visible);
-        }
+    /// A UI-thread reference, used only while the instance stays alive.
+    pub(super) fn editor_controller(&self) -> Result<ComPtr<IEditController>, String> {
+        self.controller.clone().ok_or_else(|| {
+            format!("{} has no IEditController UI", self.descriptor.name)
+        })
     }
 
     pub fn close_editor(&mut self) {
-        if let Some(mut window) = self.take_editor_window() {
-            window.destroy();
-        }
-    }
-
-    /// Takes the plugin out of its window and hands the window over, still open.
-    pub fn take_editor_window(&mut self) -> Option<EditorWindow> {
-        let OpenEditor {
-            view,
-            _frame,
-            window,
-        } = self.editor.take()?;
-        // Strict VST3 teardown order: setFrame(null) -> removed() -> drop(view/frame) -> DestroyWindow
-        unsafe {
-            let _ = view.setFrame(std::ptr::null_mut());
-            let _ = view.removed();
-        }
-        drop(view);
-        drop(_frame);
-        Some(window)
+        self.editor = None;
     }
 
     /// The plugin's settings: its component state, and the controller's own

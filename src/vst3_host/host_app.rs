@@ -292,15 +292,15 @@ impl IComponentHandlerTrait for ComponentHandler {
     }
 }
 
-/// Handles `IPlugView` resize requests by updating the host Win32 HWND and calling back `onSize`.
+/// Each `IPlugView` resizes only its parent child window, even when parked.
 pub struct PlugFrame {
-    pub hwnd: AtomicIsize,
+    view_hwnd: AtomicIsize,
 }
 
 impl PlugFrame {
     pub fn new(hwnd: isize) -> Self {
         Self {
-            hwnd: AtomicIsize::new(hwnd),
+            view_hwnd: AtomicIsize::new(hwnd),
         }
     }
 }
@@ -320,9 +320,9 @@ impl IPlugFrameTrait for PlugFrame {
             let rect = &*newSize;
             let req_w = rect.right - rect.left;
             let req_h = rect.bottom - rect.top;
-            let hwnd = self.hwnd.load(Ordering::Relaxed);
+            let hwnd = self.view_hwnd.load(Ordering::Relaxed);
             if hwnd != 0 {
-                let (w, h) = crate::vst3_host::editor_window::resize_editor_hwnd(hwnd, req_w, req_h);
+                let (w, h) = crate::vst3_host::editor_window::resize_editor_view(hwnd, req_w, req_h);
                 if let Some(view_ref) = ComRef::<IPlugView>::from_raw(view) {
                     let mut final_rect = ViewRect {
                         left: 0,

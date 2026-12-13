@@ -67,6 +67,110 @@ fn pick(app: &mut LightningDawApp, hwnd: isize, id: InsertId, keys: &[u16]) {
 
 #[test]
 #[ignore = "needs ValhallaPlate installed; opens its window"]
+fn tab_round_trip_keeps_both_views_until_the_rack_closes() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindow, IsWindowVisible, GW_CHILD, WM_CLOSE,
+    };
+    let (mut app, desc) = start();
+    let mut track = app.session.create_track("t", TrackKind::Audio);
+    track.inserts.clear();
+    let t = track.id;
+    app.session.tracks.push(track);
+    let a = app.insert_plugin_on_track(t, desc.clone()).unwrap();
+    let b = app.insert_plugin_on_track(t, desc).unwrap();
+    app.open_plugin_editor(a);
+    app.sync_editor_tabs();
+    pump();
+    let hwnd = app.open_editors[&a].hwnd();
+    let view_a = unsafe { GetWindow(hwnd as HWND, GW_CHILD) };
+    assert!(unsafe { IsWindowVisible(view_a) } != 0);
+    assert!(app.switch_plugin_editor(a, b, hwnd));
+    pump();
+    assert!(unsafe { IsWindow(view_a) } != 0);
+    assert_eq!(unsafe { IsWindowVisible(view_a) }, 0, "first view must be parked");
+    let view_b = unsafe { GetWindow(hwnd as HWND, GW_CHILD) };
+    assert_ne!(view_a, view_b);
+    assert!(unsafe { IsWindowVisible(view_b) } != 0);
+    // A resize from a hidden view must not change the other tab's window.
+    let size = || unsafe {
+        let mut rect = std::mem::zeroed();
+        GetClientRect(hwnd as HWND, &mut rect);
+        (rect.right, rect.bottom)
+    };
+    let before = size();
+    editor_window::resize_editor_view(view_a as isize, 310, 240);
+    assert_eq!(size(), before);
+    assert!(app.switch_plugin_editor(b, a, hwnd));
+    assert_eq!(size().0, 310);
+    pump();
+    assert!(unsafe { IsWindowVisible(view_a) } != 0);
+    assert_eq!(unsafe { IsWindowVisible(view_b) }, 0);
+    app.set_floating_hidden(true);
+    assert_eq!(unsafe { IsWindowVisible(view_a) }, 0);
+    app.set_floating_hidden(false);
+    assert!(unsafe { IsWindowVisible(view_a) } != 0);
+    assert_eq!(unsafe { IsWindowVisible(view_b) }, 0);
+    // A fast return click can arrive before the first request is drained.
+    let tab_x = |id| {
+        (0..310).step_by(3).find(|&x| {
+            unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+            editor_window::take_tab_clicks() == [(hwnd, TabClick::Show(id))]
+        }).expect("tab name")
+    };
+    let (x_a, x_b) = (tab_x(a), tab_x(b));
+    for _ in 0..4 {
+        for x in [x_b, x_a] {
+            unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+        }
+    }
+    let mut actions = Vec::new();
+    app.take_tab_clicks(&mut actions);
+    assert!(actions.is_empty());
+    assert_eq!(app.open_editors[&a].view, view_a as isize);
+    assert_eq!(app.parked_editors[&b].view, view_b as isize);
+    unsafe { SendMessageW(hwnd as HWND, WM_CLOSE, 0, 0) };
+    app.sync_editor_tabs();
+    assert!(app.parked_editors.is_empty() && app.open_editors.is_empty());
+    for window in [view_a, view_b, hwnd as HWND] {
+        assert_eq!(unsafe { IsWindow(window) }, 0);
+    }
+}
+
+#[test]
+#[ignore = "needs ValhallaPlate and OTT installed; opens their windows"]
+fn mixed_event_fx_tabs_and_separate_windows_release_the_right_views() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let (mut app, desc) = start();
+    let dll = std::path::Path::new(r"C:\Program Files\Vstplugins\OTT_x64.dll");
+    let ott = crate::vst3_host::vst2::inspect(dll).unwrap().remove(0);
+    let t = fresh(&mut app, TrackKind::Audio);
+    let (clip, a) = add_event_fx(&mut app, t, &desc);
+    let first = app.open_editors[&a].hwnd();
+    act(&mut app, UiAction::InsertEventFx { clip, plugin: ott });
+    let b = app.session.find_clip(clip).unwrap().1.fx[1].id;
+    assert_eq!(app.open_editors[&b].hwnd(), first);
+    let (va, vb) = (app.parked_editors[&a].view, app.open_editors[&b].view);
+    for _ in 0..4 {
+        for (from, to, view) in [(b, a, va), (a, b, vb)] {
+            assert!(app.switch_plugin_editor(from, to, first));
+            assert_eq!(app.open_editors[&to].view, view);
+            assert_ne!(unsafe { IsWindowVisible(view as HWND) }, 0);
+        }
+    }
+    app.open_plugin_editor(a);
+    let second = app.open_editors[&a].hwnd();
+    assert_ne!(first, second);
+    assert!(app.switch_plugin_editor(b, a, first));
+    assert_eq!(unsafe { IsWindow(first as HWND) }, 0);
+    assert_ne!(unsafe { IsWindowVisible(second as HWND) }, 0);
+    assert!(app.switch_plugin_editor(a, b, second));
+    app.retire_all_plugins();
+    assert_eq!(unsafe { IsWindow(second as HWND) }, 0);
+    assert!(app.open_editors.is_empty() && app.parked_editors.is_empty());
+}
+
+#[test]
+#[ignore = "needs ValhallaPlate installed; opens its window"]
 fn tab_plus_opens_picker_for_its_rack() {
     let (mut app, desc) = start();
     let mut track = app.session.create_track("t", TrackKind::Audio);
@@ -77,7 +181,7 @@ fn tab_plus_opens_picker_for_its_rack() {
     app.sync_editor_tabs();
     pump();
     let first = rack(&app, track_id)[0];
-    let hwnd = app.editor_tabs[&first];
+    let hwnd = app.open_editors[&first].hwnd();
     editor_window::take_tab_clicks();
     let mut actions = Vec::new();
     for x in (0..600).rev().step_by(4) {
@@ -95,7 +199,7 @@ fn tab_plus_opens_picker_for_its_rack() {
     pump();
     let ids = rack(&app, track_id);
     assert_eq!(ids.len(), 2);
-    assert_eq!(app.editor_tabs[&ids[1]], hwnd);
+    assert_eq!(app.open_editors[&ids[1]].hwnd(), hwnd);
 }
 
 fn plugin(app: &LightningDawApp, id: InsertId) -> Arc<Mutex<PluginInstance>> {
@@ -163,7 +267,7 @@ fn tab_menu_saves_the_default_and_deletes() {
     };
 
     let a = add(&mut app);
-    let hwnd = app.editor_tabs[&a];
+    let hwnd = app.open_editors[&a].hwnd();
     let param = plugin(&app, a)
         .lock()
         .parameters()
@@ -180,7 +284,7 @@ fn tab_menu_saves_the_default_and_deletes() {
     let b = add(&mut app);
     assert!((mix(&app, b, param) - 0.25).abs() < 1e-3, "{}", mix(&app, b, param));
     assert!(app.session.all_slots().find(|s| s.id == b).unwrap().state_hex.is_some());
-    assert_eq!(app.editor_tabs.get(&b), Some(&hwnd));
+    assert_eq!(app.open_editors[&b].hwnd(), hwnd);
 
     // Deleting the shown tab hands the window to its neighbour
     set_mix(&app, b, param, 0.8);
@@ -188,7 +292,7 @@ fn tab_menu_saves_the_default_and_deletes() {
     assert_eq!(rack(&app, track_id), vec![a]);
     assert!(!app.engine.plugins.lock().contains_key(&b));
     assert!(app.open_editors.contains_key(&a));
-    assert_eq!(app.editor_tabs.get(&a), Some(&hwnd));
+    assert_eq!(app.open_editors[&a].hwnd(), hwnd);
 
     // Undo brings it back as it was, not as the default
     app.undo();
@@ -205,7 +309,7 @@ fn tab_menu_saves_the_default_and_deletes() {
     assert!((mix(&app, b, param) - 0.8).abs() < 1e-3, "{}", mix(&app, b, param));
 
     app.open_plugin_editor(a);
-    let hwnd = app.editor_tabs[&a];
+    let hwnd = app.open_editors[&a].hwnd();
     pick(&mut app, hwnd, a, RESET);
     assert!(!app.defaults.has(&desc), "{}", app.status_message);
     let c = add(&mut app);
@@ -219,7 +323,7 @@ fn tab_menu_saves_the_default_and_deletes() {
     assert_eq!(rack(&app, track_id), vec![c]);
     pick(&mut app, hwnd, c, DELETE);
     assert!(rack(&app, track_id).is_empty());
-    assert!(app.editor_tabs.is_empty() && app.open_editors.is_empty());
+    assert!(app.parked_editors.is_empty() && app.open_editors.is_empty());
     assert_eq!(unsafe { IsWindow(hwnd as HWND) }, 0);
 
     app.retire_all_plugins();
