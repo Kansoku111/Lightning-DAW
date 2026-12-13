@@ -28,25 +28,35 @@ pub trait Zoomable {
     fn zooms(&mut self) -> &mut ZoomHistory;
 }
 
-/// Vertical zoom factor from Ctrl+Shift+wheel this frame (1.0 when none).
-/// egui turns a Shift wheel sideways before it takes Ctrl as zoom, which
-/// leaves zoom_delta at 1.0, so the raw events are read here.
-pub fn height_wheel(i: &egui::InputState) -> f32 {
-    i.events
-        .iter()
-        .filter_map(|e| match e {
+/// Ctrl zooms row height, Ctrl+Shift zooms time. Read the modifiers of each
+/// notch: egui turns Shift-wheel sideways before smoothing Ctrl zoom.
+pub fn wheel_zoom(i: &egui::InputState) -> egui::Vec2 {
+    if let Some(touch) = i.multi_touch() {
+        return egui::vec2(touch.zoom_delta, 1.0);
+    }
+    let mut zoom = egui::Vec2::splat(1.0);
+    for event in &i.events {
+        match event {
             egui::Event::MouseWheel { unit, delta, modifiers }
-                if (modifiers.ctrl || modifiers.command) && modifiers.shift =>
+                if modifiers.ctrl || modifiers.command =>
             {
                 let d = delta.y + delta.x;
-                Some(match unit {
+                let factor = match unit {
                     egui::MouseWheelUnit::Point => (d / 200.0).exp(),
                     _ => 1.15_f32.powf(d),
-                })
+                };
+                if modifiers.shift {
+                    zoom.x *= factor;
+                } else {
+                    zoom.y *= factor;
+                }
             }
-            _ => None,
-        })
-        .product()
+            // Native pinch gestures still zoom the timeline.
+            egui::Event::Zoom(factor) => zoom.x *= factor,
+            _ => {}
+        }
+    }
+    zoom
 }
 
 /// Wheel zooming within this time is one step of the history.
@@ -135,6 +145,30 @@ impl ZoomHistory {
     }
 }
 
+/// Drive the same wheel gestures through both views, including egui's scroll tail.
+#[cfg(test)]
+pub fn check_wheel_axes(pos: egui::Pos2, mut frame: impl FnMut(Vec<egui::Event>) -> Zoom) {
+    use egui::{Event, Modifiers, MouseWheelUnit};
+    let mut before = frame(vec![Event::PointerMoved(pos)]);
+    for (ctrl, shift) in [(true, false), (true, true), (false, true), (false, false)] {
+        let mut after = frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, if ctrl { 1.0 } else { -1.0 }),
+            modifiers: Modifiers { ctrl, command: ctrl, shift, ..Default::default() },
+        }]);
+        for _ in 0..40 {
+            after = frame(Vec::new());
+        }
+        assert_eq!(after.row_h > before.row_h, ctrl && !shift);
+        assert_eq!(after.px_per_beat > before.px_per_beat, ctrl && shift);
+        if !ctrl {
+            assert_eq!(after.scroll_beats > before.scroll_beats, shift);
+            assert_eq!(after.scroll_y > before.scroll_y, !shift);
+        }
+        before = after;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_wheel_zooms_height_only() {
+    fn ctrl_wheel_zooms_rows_and_shift_switches_to_time() {
         let wheel = |ctrl, shift, y| {
             let mut i = egui::InputState::default();
             i.events.push(egui::Event::MouseWheel {
@@ -157,12 +191,13 @@ mod tests {
                 delta: egui::vec2(0.0, y),
                 modifiers: egui::Modifiers { ctrl, shift, ..Default::default() },
             });
-            height_wheel(&i)
+            wheel_zoom(&i)
         };
-        assert!(wheel(true, true, 1.0) > 1.0);
-        assert!(wheel(true, true, -1.0) < 1.0);
-        assert_eq!(wheel(true, false, 1.0), 1.0);
-        assert_eq!(wheel(false, true, 1.0), 1.0);
+        assert_eq!(wheel(true, true, 1.0), egui::vec2(1.15, 1.0));
+        assert!(wheel(true, true, -1.0).x < 1.0);
+        assert_eq!(wheel(true, false, 1.0), egui::vec2(1.0, 1.15));
+        assert!(wheel(true, false, -1.0).y < 1.0);
+        assert_eq!(wheel(false, true, 1.0), egui::Vec2::splat(1.0));
     }
 
     #[test]

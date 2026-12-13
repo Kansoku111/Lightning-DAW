@@ -8,7 +8,7 @@ use crate::model::range::TimeRange;
 use crate::theme::{s1_frame, S1Colors, CARD_GAP, CARD_R};
 use crate::ui::automation_lane::{draw_choosers, draw_lanes, LaneState, LaneView};
 use crate::ui::selection::Selection;
-use crate::ui::zoom::{height_wheel, Zoom, ZoomHistory, Zoomable};
+use crate::ui::zoom::{wheel_zoom, Zoom, ZoomHistory, Zoomable};
 use crate::ui::{Tool, UiAction};
 use egui::{Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
 
@@ -588,14 +588,12 @@ pub fn draw_arrange(
 
 /// The steps of a frame that settle where the view is before anything is drawn.
 impl ArrangeState {
-    /// Wheel: scroll vertically, Shift = horizontal, Ctrl = zoom around the pointer,
-    /// Ctrl+Shift = track height
+    /// Wheel scrolls, Ctrl zooms around the pointer. Shift selects the time axis.
     fn wheel(&mut self, ui: &Ui, full: Rect, lanes: Rect, hover: Option<Pos2>) {
         let Some(hover) = hover.filter(|p| full.contains(*p)) else {
             return;
         };
-        let (delta, zoom, height) =
-            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), height_wheel(i)));
+        let (delta, Vec2 { x: zoom, y: height }) = ui.input(|i| (i.smooth_scroll_delta, wheel_zoom(i)));
         if height != 1.0 {
             self.zooms.record_gesture(self.zoom(), Instant::now());
             let old = self.row_h;

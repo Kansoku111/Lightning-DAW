@@ -300,6 +300,19 @@ fn a_press_on_the_ruler_locates_and_a_drag_on_its_top_band_sets_the_loop() {
 }
 
 #[test]
+fn wheel_axes_match_the_song_view() {
+    let mut ed = Arrange::new();
+    for id in 3..24 {
+        ed.session.tracks.push(Track::new(id, "Track", TrackKind::Audio));
+    }
+    let pos = at(4.0, 1);
+    crate::ui::zoom::check_wheel_axes(pos, |events| {
+        ed.step(events);
+        ed.st.zoom()
+    });
+}
+
+#[test]
 fn the_wheel_scrolls_and_the_scroll_stays_inside_the_song() {
     let mut a = Arrange::new();
     let wheel = |delta: Vec2| Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers: Modifiers::NONE };

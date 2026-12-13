@@ -12,7 +12,7 @@ use crate::model::pen::{self, Grab};
 use crate::model::range::split_notes;
 use crate::model::session::{MidiNote, TrackId};
 use crate::model::track_view::step_track;
-use crate::ui::zoom::{height_wheel, Zoomable};
+use crate::ui::zoom::{wheel_zoom, Zoomable};
 use crate::ui::{EditCmd, Tool, UiAction};
 use egui::{CursorIcon, Id, Pos2, Rect, Response, Sense, Ui, Vec2};
 use std::time::Instant;
@@ -66,7 +66,7 @@ pub(super) fn follow_lane_drag(st: &mut EditorState, ptr: &Pointer, avail: f32) 
     }
 }
 
-/// Wheel: vertical scroll, Shift = horizontal, Ctrl = zoom, Ctrl+Shift = key height.
+/// Wheel scrolls, Ctrl zooms around the pointer. Shift selects the time axis.
 /// Alt + wheel shows the track before / after; while a note is held the wheel changes it.
 pub(super) fn wheel(ui: &Ui, st: &mut EditorState, panes: &Panes, alt: bool, order: &[TrackId], track_id: TrackId) {
     let Panes { full, toolbar, events, grid, .. } = *panes;
@@ -74,8 +74,8 @@ pub(super) fn wheel(ui: &Ui, st: &mut EditorState, panes: &Panes, alt: bool, ord
         .input(|i| i.pointer.hover_pos())
         .filter(|p| full.contains(*p) && p.y > toolbar.bottom() && !events.contains(*p))
     {
-        let (delta, zoom, height, raw) = ui.input(|i| {
-            (i.smooth_scroll_delta, i.zoom_delta(), height_wheel(i), i.raw_scroll_delta)
+        let (delta, Vec2 { x: zoom, y: height }, raw) = ui.input(|i| {
+            (i.smooth_scroll_delta, wheel_zoom(i), i.raw_scroll_delta)
         });
         if alt && st.drag.is_none() {
             // Alt + wheel: the track before / after

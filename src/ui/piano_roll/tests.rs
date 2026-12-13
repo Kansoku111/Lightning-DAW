@@ -833,6 +833,16 @@ fn wheel(ed: &mut Editor, at: Pos2, way: f32) {
 }
 
 #[test]
+fn wheel_axes_match_the_song_view() {
+    let mut ed = wide_editor();
+    let pos = ed.cell(2.0, 64);
+    crate::ui::zoom::check_wheel_axes(pos, |events| {
+        ed.step(events);
+        ed.st.zoom()
+    });
+}
+
+#[test]
 fn the_velocity_fader_sets_what_the_pen_puts_down_within_what_a_note_can_have() {
     let mut ed = wide_editor();
     let at = fader(&ed, "pr_velocity");
