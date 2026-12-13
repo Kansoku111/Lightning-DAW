@@ -1326,11 +1326,39 @@ impl LightningDawApp {
         }
     }
 
+    /// Restore one keyboard target within the saved mix. Prefer a live instrument
+    /// over an empty MIDI track, then the one listening when the song was saved.
+    fn initial_midi_target(&self) -> Option<TrackId> {
+        let soloing = self.session.tracks.iter().any(|t| t.solo);
+        self.session
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.kind == TrackKind::Instrument
+                    && t.midi_input_enabled
+                    && !t.mute
+                    && (!soloing || t.solo)
+                    && !self.session.is_hidden(t.id)
+            })
+            .min_by_key(|t| {
+                let live = t.instrument.as_ref().is_some_and(InsertSlot::is_running);
+                (!live, !(t.arm || t.monitor))
+            })
+            .map(|t| t.id)
+    }
+
     /// Only after a successful switch: IDs in the new song can match unrelated
     /// tracks and events in the old one. Keep the clipboards and view settings.
     fn forget_previous_song(&mut self) {
-        self.select_track(self.first_visible_track());
-        self.arm_follows = (None, None);
+        let target = self.initial_midi_target();
+        self.select_track(target.unwrap_or_else(|| self.first_visible_track()));
+        self.arm_follows = (Some(self.selected_track_id), target);
+        for tr in &mut self.session.tracks {
+            if tr.kind == TrackKind::Instrument {
+                tr.arm = Some(tr.id) == target;
+                tr.monitor = tr.arm;
+            }
+        }
         self.loop_selection.clear();
         self.arrange.forget_song();
         self.editor.forget_song();
@@ -1367,16 +1395,9 @@ impl LightningDawApp {
                 self.session = loaded;
                 self.session.audio_config = keep_audio_cfg;
                 self.editor.follow_grid(self.session.quantize.grid());
-                self.engine.sync_session(&self.session);
                 self.retire_all_plugins();
-                // Only the selected instrument track listens to the keyboard
-                for tr in &mut self.session.tracks {
-                    if tr.kind == TrackKind::Instrument {
-                        tr.arm = false;
-                        tr.monitor = false;
-                    }
-                }
                 self.forget_previous_song();
+                self.engine.sync_session(&self.session);
                 self.engine.transport_locate(0.0);
                 if instantiate {
                     self.instantiate_all_session_plugins();

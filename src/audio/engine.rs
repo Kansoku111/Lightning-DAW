@@ -1856,6 +1856,13 @@ impl AudioEngine {
         self.plugins_version.fetch_add(1, Ordering::Release);
     }
 
+    /// Process queued live input through the real mixer without a device.
+    #[cfg(test)]
+    pub(crate) fn render_test_block(&self) {
+        let mut render = make_renderer(self.render_io(bounded(1).1), self.actual_sample_rate);
+        render(256, &mut [0.0; 256], &mut [0.0; 256]);
+    }
+
     /// Simulate a live input for recording tests, without opening a device.
     #[cfg(test)]
     pub(crate) fn simulate_input(&mut self) {

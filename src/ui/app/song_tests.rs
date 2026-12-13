@@ -109,6 +109,62 @@ fn open_next_song(app: &mut LightningDawApp, case: &str, hidden: &[TrackId]) {
 }
 
 #[test]
+fn opening_song_midi_goes_to_the_soloed_instrument_without_a_track_click() {
+    let mut app = first_song();
+    let mut song = Session::new_song();
+    let mut audio = song.create_track("Vocal", TrackKind::Audio);
+    audio.solo = true;
+    audio.arm = true;
+    audio.monitor = true;
+    song.tracks.push(audio);
+    let mut piano = song.create_track("Piano", TrackKind::Instrument);
+    piano.solo = true;
+    piano.arm = false;
+    piano.monitor = false;
+    let target = piano.id;
+    song.tracks.push(piano);
+    let keys = song.create_track("Keys", TrackKind::Instrument);
+    song.tracks.push(keys);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mixed.ldaw");
+    song.save_to_file(path.clone()).unwrap();
+
+    app.handle_actions(vec![UiAction::OpenSongFile(path.clone())]);
+    app.sync_track_selection();
+    app.follow_selection_arm();
+    app.engine.sync_session(&app.session);
+    assert_eq!(app.session.file_path, Some(path));
+    app.handle_actions(vec![UiAction::SendTestMidiNote]);
+    app.engine.render_test_block();
+    let received: Vec<_> = app.engine.drain_retro().iter().map(|e| e.track).collect();
+    assert_eq!(received, [target]);
+    assert_eq!(app.selected_track_id, target);
+    let audio = &app.session.tracks[0];
+    assert!(audio.arm && audio.monitor && audio.solo);
+    assert!(!app.song_changed());
+
+    // Selecting a different instrument must release the initial listener.
+    app.select_track(app.session.tracks[2].id);
+    app.follow_selection_arm();
+    let piano = app.session.find_track(target).unwrap();
+    assert!(!piano.arm && !piano.monitor);
+}
+
+#[test]
+fn initial_midi_target_prefers_saved_listener_but_skips_unavailable_tracks() {
+    let mut app = first_song();
+    app.session.tracks[0].arm = false;
+    app.session.tracks[0].monitor = false;
+    assert_eq!(app.initial_midi_target(), Some(2));
+    app.session.hidden_tracks.push(2);
+    assert_eq!(app.initial_midi_target(), Some(3));
+    app.session.tracks[2].mute = true;
+    assert_eq!(app.initial_midi_target(), Some(1));
+    app.session.tracks[0].midi_input_enabled = false;
+    assert_eq!(app.initial_midi_target(), None);
+}
+
+#[test]
 fn opening_song_does_not_delete_previous_track_selection() {
     let mut app = first_song();
     app.modifiers.command = true;
