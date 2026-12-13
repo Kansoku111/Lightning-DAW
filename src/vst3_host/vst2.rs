@@ -1134,7 +1134,7 @@ mod tests {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetClientRect, GetWindow, PeekMessageW, SendMessageW,
-            TranslateMessage, GW_CHILD, MSG, PM_REMOVE, WM_LBUTTONDOWN,
+            TranslateMessage, GW_CHILD, MSG, PM_REMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
         };
         let pump = |ms: u64| {
             let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -1192,7 +1192,8 @@ mod tests {
         let at = |x: i32| ((strip / 2) << 16 | x) as isize;
         let first_name = 4 + strip;
         unsafe {
-            SendMessageW(hwnd as _, WM_LBUTTONDOWN, 0, at(first_name + 20));
+            SendMessageW(hwnd as _, WM_LBUTTONDOWN, 1, at(first_name + 20));
+            SendMessageW(hwnd as _, WM_LBUTTONUP, 0, at(first_name + 20));
         }
         let clicks: Vec<TabClick> = take_tab_clicks().into_iter().map(|(_, c)| c).collect();
         assert_eq!(clicks, vec![TabClick::Show(1)]);

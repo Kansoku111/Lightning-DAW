@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, IsWindow, PeekMessageW, PostMessageW, SendMessageW, TranslateMessage, MSG,
-    PM_REMOVE, WM_CANCELMODE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_RBUTTONUP,
+    PM_REMOVE, WM_CANCELMODE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
 };
 
 const SAVE: &[u16] = &[VK_DOWN, VK_RETURN];
@@ -31,6 +31,68 @@ fn point(x: i32) -> isize {
     ((12 << 16) | x) as isize
 }
 
+fn click(hwnd: isize, x: i32) {
+    unsafe {
+        SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 1, point(x));
+        SendMessageW(hwnd as HWND, WM_LBUTTONUP, 0, point(x));
+    }
+}
+
+#[test]
+#[ignore = "needs VocalSilk and Velis EQ; opens their window"]
+fn tab_drag_reorders_without_switching_editor() {
+    let mut app = start_app();
+    let t = fresh(&mut app, TrackKind::Audio);
+    let mut ids = Vec::new();
+    for name in ["Rust VocalSilk De-Esser", "Rust Velis EQ 16"] {
+        let desc = app.plugin_cache.plugins.iter().find(|p| p.name == name).unwrap().clone();
+        ids.push(app.insert_plugin_on_track(t, desc).unwrap());
+    }
+    let (a, b) = (ids[0], ids[1]);
+    app.reset_history();
+    app.open_plugin_editor(a);
+    app.sync_editor_tabs();
+    pump();
+    let hwnd = app.open_editors[&a].hwnd();
+    let view = app.open_editors[&a].view;
+    let drag = |app: &mut LightningDawApp, id, dest, cancel| {
+        let start = (0..650).step_by(5).find(|&x| {
+            click(hwnd, x);
+            editor_window::take_tab_clicks() == [(hwnd, TabClick::Show(id))]
+        }).unwrap();
+        unsafe {
+            SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 1, point(start));
+            SendMessageW(hwnd as HWND, WM_MOUSEMOVE, 1, point(dest));
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(hwnd as HWND);
+            if cancel {
+                SendMessageW(hwnd as HWND, WM_CANCELMODE, 0, 0);
+            }
+            SendMessageW(hwnd as HWND, WM_LBUTTONUP, 0, point(dest));
+        }
+        let mut actions = Vec::new();
+        app.take_tab_clicks(&mut actions);
+        assert_eq!(actions.len(), usize::from(!cancel));
+        app.handle_actions(actions);
+        step(app);
+        app.sync_editor_tabs();
+        pump();
+    };
+    drag(&mut app, b, 5, false);
+    assert_eq!(rack(&app, t), [b, a]);
+    assert_eq!(app.open_editors[&a].view, view);
+    assert!(app.parked_editors.is_empty());
+    drag(&mut app, b, 550, true);
+    assert_eq!(rack(&app, t), [b, a]);
+    drag(&mut app, b, 550, false);
+    assert_eq!(rack(&app, t), [a, b]);
+    assert_eq!(app.open_editors[&a].view, view);
+    undo(&mut app);
+    assert_eq!(rack(&app, t), [b, a]);
+    redo(&mut app);
+    assert_eq!(rack(&app, t), [a, b]);
+    app.retire_all_plugins();
+}
+
 /// Right-clicks the tab of `id`, picks from its menu with `keys`, and lets the
 /// app act on it as a frame would.
 fn pick(app: &mut LightningDawApp, hwnd: isize, id: InsertId, keys: &[u16]) {
@@ -41,7 +103,7 @@ fn pick(app: &mut LightningDawApp, hwnd: isize, id: InsertId, keys: &[u16]) {
     let x = (0..2000)
         .step_by(3)
         .find(|&x| {
-            unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+            click(hwnd, x);
             editor_window::take_tab_clicks()
                 .iter()
                 .any(|&(_, c)| c == TabClick::Power(id))
@@ -113,14 +175,14 @@ fn tab_round_trip_keeps_both_views_until_the_rack_closes() {
     // A fast return click can arrive before the first request is drained.
     let tab_x = |id| {
         (0..310).step_by(3).find(|&x| {
-            unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+            click(hwnd, x);
             editor_window::take_tab_clicks() == [(hwnd, TabClick::Show(id))]
         }).expect("tab name")
     };
     let (x_a, x_b) = (tab_x(a), tab_x(b));
     for _ in 0..4 {
         for x in [x_b, x_a] {
-            unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+            click(hwnd, x);
         }
     }
     let mut actions = Vec::new();
@@ -185,7 +247,7 @@ fn tab_plus_opens_picker_for_its_rack() {
     editor_window::take_tab_clicks();
     let mut actions = Vec::new();
     for x in (0..600).rev().step_by(4) {
-        unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+        click(hwnd, x);
         app.take_tab_clicks(&mut actions);
         if app.effect_picker.is_some() || !actions.is_empty() {
             break;
@@ -226,7 +288,7 @@ fn rack(app: &LightningDawApp, track: TrackId) -> Vec<InsertId> {
 
 /// The app as it starts, loading plugins but never starting the audio engine,
 /// and the plugin the tests put in it.
-fn start() -> (LightningDawApp, PluginDescriptor) {
+fn start_app() -> LightningDawApp {
     if std::env::var_os("LIGHTNING_DAW_UI_ONLY").is_none() {
         std::env::set_var("LIGHTNING_DAW_UI_ONLY", "1");
     }
@@ -235,6 +297,11 @@ fn start() -> (LightningDawApp, PluginDescriptor) {
     // The user's own defaults stay out of it
     app.defaults = PluginDefaults::new(None);
     app.ui_only = false;
+    app
+}
+
+fn start() -> (LightningDawApp, PluginDescriptor) {
+    let app = start_app();
     let desc = app
         .plugin_cache
         .plugins

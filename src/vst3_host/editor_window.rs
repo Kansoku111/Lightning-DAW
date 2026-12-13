@@ -47,6 +47,8 @@ pub enum TabClick {
     Add { x: i32, y: i32 },
     /// Show this plugin in the window
     Show(u64),
+    /// Move to the position occupied by `target` within this rack.
+    Move { id: u64, target: u64 },
     /// Its on / off dot
     Power(u64),
     // The tab's menu
@@ -78,7 +80,7 @@ mod win {
     use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
@@ -88,6 +90,7 @@ mod win {
         IsChild, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
         ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
         SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP,
         SW_SHOWNA, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
         SWP_NOSIZE, SWP_SHOWWINDOW, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
         WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -117,6 +120,14 @@ mod win {
     const TEXT_MUTED: COLORREF = rgb(118, 126, 139);
     const ACCENT: COLORREF = rgb(72, 160, 228);
 
+    struct TabPress {
+        from: usize,
+        start_x: i32,
+        start_y: i32,
+        dragging: bool,
+        gap: Option<usize>,
+    }
+
     struct State {
         closed: Arc<AtomicBool>,
         view: HWND,
@@ -128,6 +139,7 @@ mod win {
         hits: Vec<(RECT, RECT)>,
         /// Tab under the mouse, and whether on its dot
         hover: Option<(usize, bool)>,
+        press: Option<TabPress>,
         tracking: bool,
         add: RECT,
         add_hover: bool,
@@ -159,6 +171,35 @@ mod win {
             .iter()
             .position(|(tab, _)| contains(tab, x, y))
             .map(|i| (i, contains(&st.hits[i].1, x, y)))
+    }
+
+    // Match the mixer: the pointer crosses tab centres to choose an
+    // insertion gap. The source itself is removed before insertion.
+    fn move_press(st: &mut State, lparam: LPARAM) -> bool {
+        let Some(p) = &mut st.press else { return false };
+        let x = lparam as i16 as i32;
+        let y = (lparam >> 16) as i16 as i32;
+        let threshold = (4.0 * st.scale).round() as i32;
+        let old = (p.dragging, p.gap);
+        p.dragging |= (x - p.start_x).abs().max((y - p.start_y).abs()) >= threshold;
+        p.gap = None;
+        if p.dragging && y >= -threshold && y < st.strip_h + threshold {
+            let gap = st.hits.partition_point(|(r, _)| r.left + r.right < 2 * x);
+            if gap != p.from && gap != p.from + 1 {
+                p.gap = Some(gap);
+            }
+        }
+        old != (p.dragging, p.gap)
+    }
+
+    unsafe fn cancel_press(hwnd: HWND, st: &mut State) {
+        if st.press.take().is_some() {
+            invalidate_strip(hwnd, st);
+            // ReleaseCapture can synchronously send WM_CAPTURECHANGED.
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+        }
     }
 
     unsafe fn invalidate_strip(hwnd: HWND, st: &State) {
@@ -302,6 +343,16 @@ mod win {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
+            if let Some(p) = st.press.as_ref().filter(|p| p.dragging) {
+                let d = s(2.0).max(1);
+                if let Some((r, _)) = st.hits.get(p.from) {
+                    fill(&RECT { left: r.left, top: h - d, right: r.right, bottom: h }, ACCENT);
+                }
+                if let Some(gap) = p.gap {
+                    let x = st.hits.get(gap).map_or(st.add.left, |(r, _)| r.left);
+                    fill(&RECT { left: x - d, top: s(2.0), right: x, bottom: h }, ACCENT);
+                }
+            }
             BitBlt(screen, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
             SelectObject(hdc, old_font);
             SelectObject(hdc, old_bmp);
@@ -365,6 +416,7 @@ mod win {
                 // Do NOT destroy the HWND yet! Hide it and flag the host so
                 // `IPlugView::removed()` runs before `DestroyWindow`.
                 st.closed.store(true, Ordering::SeqCst);
+                cancel_press(hwnd, st);
                 ShowWindow(hwnd, SW_HIDE);
                 0
             }
@@ -399,9 +451,11 @@ mod win {
                     };
                     st.tracking = TrackMouseEvent(&mut tme) != 0;
                 }
-                let hover = hit(st, lparam);
-                let add_hover = over_add(st, lparam);
-                if hover != st.hover || add_hover != st.add_hover {
+                let moved = move_press(st, lparam);
+                let dragging = st.press.as_ref().is_some_and(|p| p.dragging);
+                let hover = if dragging { None } else { hit(st, lparam) };
+                let add_hover = !dragging && over_add(st, lparam);
+                if moved || hover != st.hover || add_hover != st.add_hover {
                     st.add_hover = add_hover;
                     st.hover = hover;
                     invalidate_strip(hwnd, st);
@@ -435,20 +489,46 @@ mod win {
                     }
                     super::queue_click(hwnd as isize, TabClick::Add { x: at.x, y: at.y });
                 } else if let Some((i, on_dot)) = hit(st, lparam) {
-                    let tab = &st.tabs[i];
-                    let click = if on_dot {
-                        Some(TabClick::Power(tab.id))
-                    } else if tab.loaded {
-                        // A previous click may still be in the queue. Only the
-                        // app knows which tab will be current at dispatch.
-                        Some(TabClick::Show(tab.id))
+                    if on_dot {
+                        super::queue_click(hwnd as isize, TabClick::Power(st.tabs[i].id));
                     } else {
-                        None
-                    };
-                    if let Some(click) = click {
-                        super::queue_click(hwnd as isize, click);
+                        // Wait for release so moving an inactive tab never opens it.
+                        st.press = Some(TabPress {
+                            from: i,
+                            start_x: lparam as i16 as i32,
+                            start_y: (lparam >> 16) as i16 as i32,
+                            dragging: false,
+                            gap: None,
+                        });
+                        SetCapture(hwnd);
                     }
                 }
+                0
+            }
+            WM_LBUTTONUP => {
+                move_press(st, lparam);
+                let Some(p) = st.press.take() else { return 0 };
+                let tab = &st.tabs[p.from];
+                let click = if let Some(gap) = p.gap {
+                    let to = if gap > p.from { gap - 1 } else { gap };
+                    Some(TabClick::Move { id: tab.id, target: st.tabs[to].id })
+                } else if !p.dragging && tab.loaded && hit(st, lparam) == Some((p.from, false)) {
+                    Some(TabClick::Show(tab.id))
+                } else {
+                    None
+                };
+                st.hover = hit(st, lparam);
+                invalidate_strip(hwnd, st);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                if let Some(click) = click {
+                    super::queue_click(hwnd as isize, click);
+                }
+                0
+            }
+            WM_CANCELMODE | WM_CAPTURECHANGED | WM_RBUTTONUP if st.press.is_some() => {
+                cancel_press(hwnd, st);
                 0
             }
             WM_RBUTTONUP => {
@@ -658,6 +738,7 @@ mod win {
                     tabs: Vec::new(),
                     hits: Vec::new(),
                     hover: None,
+                    press: None,
                     tracking: false,
                     add: std::mem::zeroed(),
                     add_hover: false,
@@ -766,12 +847,16 @@ mod win {
             let Some(tabs) = update(&st.tabs) else { return };
             // Keep the last painted hit targets between rapid switches, but
             // never interpret them as a different plugin after a rack edit.
-            if !st.tabs.iter().map(|t| t.id).eq(tabs.iter().map(|t| t.id)) {
+            let reordered = !st.tabs.iter().map(|t| t.id).eq(tabs.iter().map(|t| t.id));
+            if reordered {
                 st.hits.clear();
                 st.hover = None;
             }
             st.tabs = tabs;
             invalidate_strip(hwnd as HWND, st);
+            if reordered {
+                cancel_press(hwnd as HWND, st);
+            }
         }
     }
 }

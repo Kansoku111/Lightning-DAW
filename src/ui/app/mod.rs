@@ -876,6 +876,16 @@ impl LightningDawApp {
                         fresh: true,
                     });
                 }
+                TabClick::Move { id, target } => {
+                    let Some(rack) = self.session.slot_rack(from) else { continue };
+                    let index = |id| rack.iter().position(|slot| slot.id == id);
+                    if let (Some(src), Some(dst)) = (index(id), index(target)) {
+                        actions.push(UiAction::MoveInsert {
+                            insert_id: id,
+                            delta: dst as isize - src as isize,
+                        });
+                    }
+                }
                 TabClick::Show(to) => {
                     self.switch_plugin_editor(from, to, hwnd);
                 }
