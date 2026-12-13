@@ -1,6 +1,6 @@
 [package]
 name = "lightning_daw"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Lightweight Rust VST3/VST2 DAW with a Studio One inspired UX"
 license = "MIT"
