@@ -65,6 +65,39 @@ fn pick(app: &mut LightningDawApp, hwnd: isize, id: InsertId, keys: &[u16]) {
     pump();
 }
 
+#[test]
+#[ignore = "needs ValhallaPlate installed; opens its window"]
+fn tab_plus_opens_picker_for_its_rack() {
+    let (mut app, desc) = start();
+    let mut track = app.session.create_track("t", TrackKind::Audio);
+    track.inserts.clear();
+    let track_id = track.id;
+    app.session.tracks.push(track);
+    app.handle_actions(vec![UiAction::InsertPlugin { track_id, plugin: desc.clone() }]);
+    app.sync_editor_tabs();
+    pump();
+    let first = rack(&app, track_id)[0];
+    let hwnd = app.editor_tabs[&first];
+    editor_window::take_tab_clicks();
+    let mut actions = Vec::new();
+    for x in (0..600).rev().step_by(4) {
+        unsafe { SendMessageW(hwnd as HWND, WM_LBUTTONDOWN, 0, point(x)) };
+        app.take_tab_clicks(&mut actions);
+        if app.effect_picker.is_some() || !actions.is_empty() {
+            break;
+        }
+    }
+    let from = app.effect_picker.take().expect("add button after the last tab").from;
+    assert_eq!(from, first);
+    actions.push(app.add_to_rack(from, desc).unwrap());
+    app.handle_actions(actions);
+    app.sync_editor_tabs();
+    pump();
+    let ids = rack(&app, track_id);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(app.editor_tabs[&ids[1]], hwnd);
+}
+
 fn plugin(app: &LightningDawApp, id: InsertId) -> Arc<Mutex<PluginInstance>> {
     app.engine.plugins.lock().get(&id).cloned().expect("loaded")
 }

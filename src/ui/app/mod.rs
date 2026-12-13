@@ -150,6 +150,7 @@ pub struct LightningDawApp {
     open_editors: HashMap<InsertId, Arc<AtomicBool>>,
     /// Windows of the open editors that show their rack as tabs
     editor_tabs: HashMap<InsertId, isize>,
+    effect_picker: Option<EffectPicker>,
     pending_drops: Vec<Arc<Mutex<PluginInstance>>>,
     /// Settings of the app (browser folders, audio device)
     prefs: Prefs,
@@ -214,6 +215,12 @@ pub struct LightningDawApp {
     melodyne: melodyne::MelodyneHost,
     /// The look last applied, to notice changes in the prefs
     look: crate::theme::Look,
+}
+
+struct EffectPicker {
+    from: InsertId,
+    anchor_px: egui::Pos2,
+    fresh: bool,
 }
 
 impl LightningDawApp {
@@ -286,6 +293,7 @@ impl LightningDawApp {
             audio_lost: None,
             open_editors: HashMap::new(),
             editor_tabs: HashMap::new(),
+            effect_picker: None,
             pending_drops: Vec::new(),
             audio_alert: None,
             dragging_file: None,
@@ -861,6 +869,13 @@ impl LightningDawApp {
                         UiAction::ToggleInsertBypass { insert_id }
                     });
                 }
+                TabClick::Add { x, y } => {
+                    self.effect_picker = Some(EffectPicker {
+                        from,
+                        anchor_px: egui::pos2(x as f32, y as f32),
+                        fresh: true,
+                    });
+                }
                 TabClick::Show(to) => {
                     self.switch_plugin_editor(from, to, hwnd);
                 }
@@ -878,6 +893,58 @@ impl LightningDawApp {
                 }
             }
         }
+    }
+
+    fn draw_effect_picker(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let Some(mut picker) = self.effect_picker.take() else { return };
+        if self.floating_hidden || !self.editor_tabs.contains_key(&picker.from) {
+            return;
+        }
+        let window = egui::ViewportBuilder::default()
+            .with_title("エフェクトを追加")
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(true)
+            .with_inner_size(editor_window::PICKER_SIZE)
+            .with_position(picker.anchor_px / ctx.pixels_per_point());
+        let mut close = false;
+        let mut picked = None;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("tab_fx"), window, |ctx, _| {
+            if std::mem::take(&mut picker.fresh) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            close = ctx.input(|i| {
+                i.viewport().close_requested()
+                    || i.key_pressed(egui::Key::Escape)
+                    || i.events.contains(&egui::Event::WindowFocused(false))
+            });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                picked = crate::ui::plugin_pick_menu(
+                    ui, &self.plugin_cache.plugins, crate::ui::PickKind::Effects,
+                );
+            });
+        });
+        if let Some(plugin) = picked {
+            if let Some(action) = self.add_to_rack(picker.from, plugin) {
+                actions.push(action);
+            }
+        } else if !close {
+            self.effect_picker = Some(picker);
+        }
+    }
+
+    // The selected channel may have changed while the plugin stayed open.
+    fn add_to_rack(&self, from: InsertId, plugin: PluginDescriptor) -> Option<UiAction> {
+        for track in self.session.tracks.iter().chain(std::iter::once(&self.session.master)) {
+            if track.inserts.iter().any(|s| s.id == from) {
+                return Some(UiAction::InsertPlugin { track_id: track.id, plugin });
+            }
+            if let Some(c) = track.clips.iter().find(|c| c.fx.iter().any(|s| s.id == from)) {
+                return Some(UiAction::InsertEventFx { clip: c.id, plugin });
+            }
+        }
+        None
     }
 
     fn neighbour_of(&self, insert_id: InsertId) -> Option<InsertId> {
@@ -2668,13 +2735,14 @@ impl eframe::App for LightningDawApp {
         if self.editor_float.detached && ctx.input(|i| i.pointer.any_pressed()) {
             self.editor.focused = false;
         }
-        let typing = ctx.wants_keyboard_input() || self.detached_typing;
+        let typing = ctx.wants_keyboard_input() || self.detached_typing || self.effect_picker.is_some();
         // Always drain the keyboard, even while the roll is hidden. An empty
         // frame also lets a hidden roll finish a chord held when it disappeared.
         let played = self.midi.notes();
         self.route_step_input(&played);
         let ran_key = self.handle_keys(typing, &mut actions);
         self.take_tab_clicks(&mut actions);
+        self.draw_effect_picker(ctx, &mut actions);
         if std::mem::take(&mut self.fullscreen_requested) {
             let now = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!now));

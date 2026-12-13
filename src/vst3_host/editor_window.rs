@@ -4,6 +4,8 @@
 //! Studio One: a tab's dot turns its plugin on and off, its name shows that
 //! plugin in the window, and a right click opens its menu.
 
+pub const PICKER_SIZE: [f32; 2] = [260.0, 328.0];
+
 /// What the window is opened as.
 pub struct EditorSpec<'a> {
     pub title: &'a str,
@@ -40,6 +42,8 @@ pub struct Tab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabClick {
+    /// Open the effect picker below the plus button (screen pixels).
+    Add { x: i32, y: i32 },
     /// Show this plugin in the window
     Show(u64),
     /// Its on / off dot
@@ -127,6 +131,8 @@ mod win {
         /// Tab under the mouse, and whether on its dot
         hover: Option<(usize, bool)>,
         tracking: bool,
+        add: RECT,
+        add_hover: bool,
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -142,6 +148,10 @@ mod win {
 
     fn contains(r: &RECT, x: i32, y: i32) -> bool {
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn over_add(st: &State, lparam: LPARAM) -> bool {
+        contains(&st.add, lparam as i16 as i32, (lparam >> 16) as i16 as i32)
     }
 
     fn hit(st: &State, lparam: LPARAM) -> Option<(usize, bool)> {
@@ -167,7 +177,7 @@ mod win {
     unsafe fn layout(st: &State, hdc: windows_sys::Win32::Graphics::Gdi::HDC, width: i32) -> Vec<(RECT, RECT)> {
         let s = |v: f32| (v * st.scale).round() as i32;
         let (margin, gap, pad_l, dot, dot_gap, pad_r) = (s(4.0), s(2.0), s(7.0), s(8.0), s(6.0), s(10.0));
-        let (max_w, min_w) = (s(180.0), s(44.0));
+        let max_w = s(180.0);
         let chrome = pad_l + dot + dot_gap + pad_r;
         let mut widths: Vec<i32> = st
             .tabs
@@ -184,6 +194,7 @@ mod win {
         if total > room && !widths.is_empty() {
             // The shown plugin keeps its name; the others share what is left
             let n = widths.len() as i32;
+            let min_w = (room / n).clamp(s(30.0), s(44.0));
             let current = st.tabs.iter().position(|t| t.current);
             let (mut rest, mut others) = (room, n);
             if let Some(c) = current {
@@ -230,8 +241,23 @@ mod win {
                 FillRect(hdc, r, GetStockObject(DC_BRUSH) as HBRUSH);
             };
             fill(&RECT { left: 0, top: 0, right: w, bottom: h }, STRIP_BG);
-            st.hits = layout(st, hdc, w);
             let s = |v: f32| (v * st.scale).round() as i32;
+            let limit = w - s(28.0) - s(2.0);
+            st.hits = layout(st, hdc, limit);
+            // Keep + reachable even when the minimum tab widths overflow.
+            st.hits.retain(|(r, _)| r.right <= limit);
+            st.add = std::mem::zeroed();
+            if !st.tabs.is_empty() {
+                let left = st.hits.last().map_or(s(4.0), |(r, _)| r.right + s(2.0));
+                st.add = RECT { left, top: s(3.0), right: left + s(28.0), bottom: h };
+                fill(&st.add, if st.add_hover { TAB_HOVER } else { TAB_BG });
+                let x = left + s(14.0);
+                let y = (st.add.top + h) / 2;
+                let (r, d) = (s(5.0), s(1.0));
+                let color = if st.add_hover { ACCENT } else { TEXT_DIM };
+                fill(&RECT { left: x - r, top: y - d, right: x + r, bottom: y + d }, color);
+                fill(&RECT { left: x - d, top: y - r, right: x + d, bottom: y + r }, color);
+            }
             for (i, (t, (tab, _))) in st.tabs.iter().zip(&st.hits).enumerate() {
                 let hover = st.hover.map(|(at, _)| at) == Some(i);
                 let on_dot = st.hover == Some((i, true));
@@ -383,7 +409,9 @@ mod win {
                     st.tracking = TrackMouseEvent(&mut tme) != 0;
                 }
                 let hover = hit(st, lparam);
-                if hover != st.hover {
+                let add_hover = over_add(st, lparam);
+                if hover != st.hover || add_hover != st.add_hover {
+                    st.add_hover = add_hover;
                     st.hover = hover;
                     invalidate_strip(hwnd, st);
                 }
@@ -391,13 +419,31 @@ mod win {
             }
             WM_MOUSELEAVE => {
                 st.tracking = false;
-                if st.hover.take().is_some() {
+                if st.hover.take().is_some() || st.add_hover {
+                    st.add_hover = false;
                     invalidate_strip(hwnd, st);
                 }
                 0
             }
             WM_LBUTTONDOWN => {
-                if let Some((i, on_dot)) = hit(st, lparam) {
+                if over_add(st, lparam) {
+                    let mut at = POINT { x: st.add.left, y: st.add.bottom };
+                    ClientToScreen(hwnd, &mut at);
+                    // The picker has no title bar to drag back on screen.
+                    use windows_sys::Win32::Graphics::Gdi::{
+                        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                    };
+                    let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(monitor, &mut info) != 0 {
+                        let work = info.rcWork;
+                        let [w, h] = super::PICKER_SIZE.map(|v| (v * st.scale).ceil() as i32);
+                        at.x = at.x.min(work.right - w).max(work.left);
+                        at.y = at.y.min(work.bottom - h).max(work.top);
+                    }
+                    push_click(hwnd, TabClick::Add { x: at.x, y: at.y });
+                } else if let Some((i, on_dot)) = hit(st, lparam) {
                     let tab = &st.tabs[i];
                     let click = if on_dot {
                         Some(TabClick::Power(tab.id))
@@ -562,6 +608,8 @@ mod win {
                     hits: Vec::new(),
                     hover: None,
                     tracking: false,
+                    add: std::mem::zeroed(),
+                    add_hover: false,
                 });
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
 
@@ -703,6 +751,7 @@ mod win {
                 return;
             }
             st.tabs = tabs.to_vec();
+            st.hits.clear();
             if st.hover.is_some_and(|(i, _)| i >= tabs.len()) {
                 st.hover = None;
             }
