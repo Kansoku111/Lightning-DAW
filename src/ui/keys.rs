@@ -134,10 +134,14 @@ fn plugin_takes_text(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         }
         let mut name = [0u16; 64];
         let len = GetClassNameW(info.hwndFocus, name.as_mut_ptr(), name.len() as i32);
-        String::from_utf16_lossy(&name[..len.max(0) as usize])
-            .to_ascii_lowercase()
-            .contains("edit")
+        is_edit_class(&String::from_utf16_lossy(&name[..len.max(0) as usize]))
     }
+}
+
+/// Windows' own text boxes. Plugin views are often named "...Editor", which is not one.
+pub fn is_edit_class(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class == "edit" || class.starts_with("richedit")
 }
 
 /// `LIGHTNING_DAW_UI_ONLY=script`: mouse input comes from a test script.
@@ -348,5 +352,13 @@ mod tests {
             assert!(!key(vk), "{vk:#x}");
         }
         assert!(!transport_key(&press(0x20, true, false, false)));
+    }
+
+    #[test]
+    fn plugin_views_named_editor_are_not_text_boxes() {
+        assert!(is_edit_class("Edit"));
+        assert!(is_edit_class("RICHEDIT50W"));
+        assert!(!is_edit_class("Velis EQEditor_7ff985ba0cd0"));
+        assert!(!is_edit_class("VSTGUI Editor"));
     }
 }
