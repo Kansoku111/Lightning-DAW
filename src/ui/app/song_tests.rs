@@ -1,7 +1,7 @@
 //! Song lifecycle without user preferences, hardware, plugins or a file picker.
 use super::*;
 
-fn empty_app() -> LightningDawApp {
+pub(super) fn empty_app() -> LightningDawApp {
     LightningDawApp::initial_state(
         Prefs::default(),
         PluginCache::default(),

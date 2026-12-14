@@ -385,6 +385,36 @@ fn update_notification_snapshot() {
     }
 }
 
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored"]
+fn export_snapshot() {
+    use crate::export::audio::Format;
+    use crate::ui::export::{draw_export, ExportDialog, ExportKind, ExportSettings, TrackChoice};
+    for (kind, file, height) in [
+        (ExportKind::Mix, "export_audio.png", 374.),
+        (ExportKind::Midi, "export_midi.png", 374.),
+        (ExportKind::Project, "export_project.png", 374.),
+    ] {
+        let mut settings = ExportSettings {
+            folder: PathBuf::from(r"D:\Songs\Night Drive\Exports"),
+            name: "Night Drive".into(),
+            ..Default::default()
+        };
+        settings.audio.formats.push(Format::Mp3(320));
+        let dialog = ExportDialog {
+            kind, settings, source_rate: 48000, encoder: true, automatic_end: true,
+            tracks: ["Piano", "Strings", "Bass"].iter().enumerate().map(|(i, name)| TrackChoice {
+                track: i as u64, name: name.to_string(), on: i < 2,
+            }).collect(),
+            selected: HashSet::from([1]), selection_only: false,
+        };
+        let mut h = harness(Vec2::new(440., height), Some(dialog), |ui, d| {
+            draw_export(ui.ctx(), d, [true, true]);
+        });
+        save(&render(&mut h), file);
+    }
+}
+
 // ---- Mixer ----
 
 struct ConsoleDemo {

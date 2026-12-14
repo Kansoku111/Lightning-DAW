@@ -181,8 +181,8 @@ pub struct LightningDawApp {
     instantiate_pending: bool,
     /// The export window while it is open
     export: Option<ExportDialog>,
-    /// Last choices of Export Mixdown and Export Stems for this song
-    export_memory: [Option<ExportSettings>; 2],
+    /// Last choices for each export command in this song
+    export_memory: [Option<ExportSettings>; 4],
     /// A render in progress (exporting, bouncing)
     render_job: Option<render::RenderJob>,
     /// Event whose Event FX window is open
@@ -314,7 +314,7 @@ impl LightningDawApp {
             detached_typing: false,
             instantiate_pending: false,
             export: None,
-            export_memory: [None, None],
+            export_memory: Default::default(),
             render_job: None,
             event_fx: None,
             event_fx_ids: Vec::new(),
@@ -1370,7 +1370,7 @@ impl LightningDawApp {
         self.console_reveal = None;
         self.prompt = None;
         self.export = None;
-        self.export_memory = [None, None];
+        self.export_memory = Default::default();
         self.event_fx = None;
         self.event_fx_ids.clear();
         self.automation.reset();

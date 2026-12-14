@@ -202,28 +202,47 @@ pub fn write_wav(
     right: &[f32],
     format: WavFormat,
 ) -> std::io::Result<()> {
-    use std::io::Write;
-    let frames = left.len().min(right.len()) as u32;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::create(path)?;
+    write_pcm_wav(file, sample_rate, left, Some(right), format)
+}
+
+/// Also writes directly into project archives. Buffer only a block, not a second
+/// copy of the complete render. A missing right channel means mono.
+pub fn write_pcm_wav(
+    mut writer: impl std::io::Write,
+    sample_rate: u32,
+    left: &[f32],
+    right: Option<&[f32]>,
+    format: WavFormat,
+) -> std::io::Result<()> {
+    let channels: u16 = if right.is_some() { 2 } else { 1 };
+    let frames = right.map_or(left.len(), |r| r.len().min(left.len()));
     let bytes = format.bytes();
-    let frame_len = bytes * 2;
-    let data_len = frames * frame_len;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
+    let frame_len = bytes * u32::from(channels);
+    let data_len = u32::try_from(frames)
+        .ok()
+        .and_then(|n| n.checked_mul(frame_len))
+        .filter(|n| *n <= u32::MAX - 36)
+        .ok_or_else(|| std::io::Error::other("WAV のサイズが 4 GiB を超えます"))?;
+    let mut out = Vec::with_capacity(65536);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
-    // 1: integer PCM, 3: IEEE float
     let tag: u16 = if format == WavFormat::Float32 { 3 } else { 1 };
     out.extend_from_slice(&tag.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
     out.extend_from_slice(&(sample_rate * frame_len).to_le_bytes());
     out.extend_from_slice(&(frame_len as u16).to_le_bytes());
     out.extend_from_slice(&(bytes as u16 * 8).to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for i in 0..frames as usize {
-        for v in [left[i], right[i]] {
+    for i in 0..frames {
+        for v in std::iter::once(left[i]).chain(right.map(|r| r[i])) {
             match format {
                 WavFormat::Float32 => out.extend_from_slice(&v.to_le_bytes()),
                 WavFormat::Int16 => {
@@ -236,11 +255,12 @@ pub fn write_wav(
                 }
             }
         }
+        if out.len() >= 65536 - 8 {
+            writer.write_all(&out)?;
+            out.clear();
+        }
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::File::create(path)?.write_all(&out)
+    writer.write_all(&out)
 }
 
 /// A file's bend markers and its audio stretched to them.

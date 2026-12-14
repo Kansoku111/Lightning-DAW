@@ -99,6 +99,8 @@ pub enum Cmd {
     // Export, bounce and event processing
     ExportMixdown,
     ExportStems,
+    ExportMidi,
+    ExportProject,
     Bounce,
     BounceToNewTrack,
     /// Event volume by 1 dB, or 0.1 dB when `fine`
@@ -299,6 +301,8 @@ pub const COMMANDS: &[(Cmd, &str, &[&str])] = &[
     (Cmd::QwertyKeyboard, "QWERTY キーボード", &["Caps Lock"]),
     (Cmd::ExportMixdown, "ミックスダウンを書き出し", &["Ctrl+E"]),
     (Cmd::ExportStems, "ステムを書き出し", &["Ctrl+Shift+E"]),
+    (Cmd::ExportMidi, "MIDI を書き出し", &[]),
+    (Cmd::ExportProject, "DAWproject を書き出し", &[]),
     (Cmd::Bounce, "バウンス", &["Ctrl+B"]),
     (Cmd::BounceToNewTrack, "新しいトラックにバウンス", &["Ctrl+Alt+B"]),
     (Cmd::EventVolume { up: true, fine: false }, "イベントの音量を上げる", &["Alt+NumPad+"]),

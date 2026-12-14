@@ -7,6 +7,7 @@ use crate::model::quantize::{grid_name, Quantize};
 use crate::model::range::{extent, TimeRange};
 use crate::model::session::{ClipId, TrackId, TrackKind, BEATS_PER_BAR};
 use crate::ui::command::{self, Cmd, Dir, NavMode};
+use crate::ui::export::ExportKind;
 use crate::ui::keys;
 use crate::ui::prompt::{Prompt, PromptKind};
 use crate::ui::selection::step_target;
@@ -205,8 +206,10 @@ impl LightningDawApp {
             Cmd::RecordPanel => self.record_panel = !self.record_panel,
             Cmd::AllNotesOff => self.all_notes_off(),
             Cmd::QwertyKeyboard => self.set_qwerty(self.qwerty.is_none()),
-            Cmd::ExportMixdown => self.open_export(false),
-            Cmd::ExportStems => self.open_export(true),
+            Cmd::ExportMixdown => self.open_export(ExportKind::Mix),
+            Cmd::ExportStems => self.open_export(ExportKind::Stems),
+            Cmd::ExportMidi => self.open_export(ExportKind::Midi),
+            Cmd::ExportProject => self.open_export(ExportKind::Project),
             Cmd::Bounce => self.bounce_selection(),
             Cmd::BounceToNewTrack => self.bounce_to_new_track(),
             Cmd::EventVolume { up, fine } => {

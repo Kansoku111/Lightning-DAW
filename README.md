@@ -9,8 +9,18 @@ A lightweight VST3/VST2 DAW for Windows, written in Rust. The UI is in Japanese.
 - VST3 / VST2 プラグインのホスト（Melodyne は ARA で連携）
 - ASIO と Windows オーディオでの再生・録音
 - ピアノロール、パターンエディタ、オートメーション、ミキサー
-- WAV / MP3 / FLAC / OGG / M4A などの読み込みと書き出し
+- WAV / MP3 / FLAC / OGG / M4A などの読み込み
 - Studio One の `.song` の読み込み
+
+## 書き出し
+
+**File** メニューから選びます。同名ファイルがある場合は、上書きせず末尾に連番を付けます。
+
+- **ミックスダウン**（Ctrl+E）／**ステム**（Ctrl+Shift+E）：WAV、MP3、FLAC、AAC（`.m4a`）、Ogg Vorbis（`.ogg`）、Opus（`.opus`）。複数形式を選ぶと、同じレンダーからまとめて保存します。曲全体またはループ範囲、サンプルレート、ステレオ／モノラル、残響（最大3秒）、ピーク正規化（−1 dB）を設定できます。Opus は 48 kHz、MP3 と Ogg Vorbis は 44.1 / 48 kHz で出力します。
+- **MIDI**（`.mid`）：SMF Type 1（複数トラック）／Type 0（単一トラック）。トラックまたは選択したイベントを対象に、演奏されるノート、CC、ピッチベンド、テンポ、拍子（4/4）、マーカー、歌詞を保存します。ミュートしたイベントは除きます。
+- **DAWproject**（`.dawproject`）：曲全体のトラック、クリップ配置、MIDI、マーカー、ミキサー設定、音量・パンのオートメーションを保存します。音声はクリップで使っていない前後の部分も含め、素材単位で格納します。プラグインや Melodyne の編集状態は含まれません。音色込みで渡す場合はステムも書き出してください。
+
+WAV（元のサンプルレート）、MIDI、DAWproject は単体で書き出せます。それ以外の音声形式とサンプルレート変換には **FFmpeg**（libmp3lame、libvorbis、libopus、AAC、FLAC 対応）が必要です。`ffmpeg.exe` をアプリと同じフォルダに置くか、PATH を通してアプリを起動してください。
 
 ## インストールと更新（Windows x64）
 
@@ -46,7 +56,7 @@ cargo run --release
 cargo test
 ```
 
-実機のプラグイン、ASIO デバイス、GPU が必要なテストは `#[ignore]` にしてあります。
+実機のプラグイン、ASIO デバイス、GPU、FFmpeg が必要なテストは `#[ignore]` にしてあります。8形式の書き出しは `cargo test export_all_formats -- --ignored` で確認できます。
 
 ## ライセンス
 

@@ -2,16 +2,22 @@
 //! device stopped until they are through.
 
 use super::LightningDawApp;
-use crate::audio::bounce::{free_wav_path, save_new_audio};
+use crate::audio::bounce::save_new_audio;
 use crate::audio::engine::OfflineRender;
-use crate::audio::media::{write_wav, AudioData, WavFormat};
+use crate::audio::media::AudioData;
+use crate::export::{audio, midi, output, project};
 use crate::model::automation::ParamTarget;
 use crate::model::session::{Clip, ClipContent, ClipId, Session, TrackId, TrackKind};
 use crate::ui::export::{
-    draw_export, draw_progress, ExportDialog, ExportSettings, StemChoice,
+    draw_export, draw_progress, ExportDialog, ExportKind, ExportSettings, TrackChoice,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How long instruments and effects may ring on after a bounced part
@@ -21,7 +27,7 @@ const SILENCE: f32 = 1e-4;
 
 /// Where the rendered audio goes.
 enum Then {
-    File(PathBuf, WavFormat),
+    File(PathBuf, audio::Options),
     /// One new event takes the place of these
     Replace { track: TrackId, ids: Vec<ClipId> },
     /// A new audio track below `source`, and the events it came from are muted.
@@ -42,7 +48,45 @@ struct Item {
     then: Then,
 }
 
+/// Encoding and archiving can take several seconds. Keep at most one rendered
+/// stem in the writer and wait for it before rendering the next one.
+struct Writer {
+    name: String,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Result<bool, String>>>,
+}
+
+impl Writer {
+    fn start(
+        name: String,
+        work: impl FnOnce(&AtomicBool) -> Result<bool, String> + Send + 'static,
+    ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let handle = std::thread::spawn(move || work(&flag));
+        Self { name, cancel, handle: Some(handle) }
+    }
+
+    fn poll(&mut self) -> Option<Result<bool, String>> {
+        if !self.handle.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(self.handle.take()?.join().unwrap_or_else(|_| Err("保存処理が停止しました".into())))
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct RenderJob {
+    writer: Option<Writer>,
     queue: VecDeque<Item>,
     current: Option<(Item, OfflineRender)>,
     total: usize,
@@ -63,79 +107,117 @@ impl LightningDawApp {
         crate::model::songs_folder::unsaved_folder().join(name)
     }
 
-    /// Export Mixdown / Export Stems.
-    pub(super) fn open_export(&mut self, stems: bool) {
-        let settings = match &self.export_memory[usize::from(stems)] {
-            Some(kept) => kept.clone(),
-            None => ExportSettings {
-                folder: self.song_folder(if stems { "Stems" } else { "Mixdown" }),
-                name: if stems {
-                    self.session.display_name()
-                } else {
-                    "Mixdown".to_string()
-                },
-                loop_range: false,
-                format: WavFormat::Int24,
-            },
-        };
-        let stems = stems.then(|| {
-            self.session
-                .tracks
-                .iter()
-                .filter(|t| t.has_timeline())
-                .map(|t| StemChoice {
-                    track: t.id,
-                    name: t.name.clone(),
-                    on: !t.mute,
-                })
-                .collect()
+    pub(super) fn open_export(&mut self, kind: ExportKind) {
+        use ExportKind::*;
+        let settings =
+            self.export_memory[kind as usize].clone().unwrap_or_else(|| ExportSettings {
+                folder: self.song_folder(match kind {
+                    Mix => "Mixdown",
+                    Stems => "Stems",
+                    Midi | Project => "Exports",
+                }),
+                name: if kind == Mix { "Mixdown".into() } else { self.session.display_name() },
+                ..Default::default()
+            });
+        let tracks = self
+            .session
+            .tracks
+            .iter()
+            .filter(|t| match kind {
+                Stems => t.has_timeline(),
+                Midi => t.clips.iter().any(Clip::is_midi),
+                _ => false,
+            })
+            .map(|t| TrackChoice { track: t.id, name: t.name.clone(), on: !t.mute })
+            .collect();
+        let mut selected = HashSet::new();
+        if kind == Midi && !self.arrange.events.is_empty() {
+            let ids: HashSet<_> = self.arrange.events.iter().copied().collect();
+            for c in self.session.tracks.iter().flat_map(|t| &t.clips) {
+                if c.is_midi() && !c.muted && ids.contains(&c.id) {
+                    selected.insert(c.id);
+                }
+            }
+        }
+        self.export = Some(ExportDialog {
+            kind,
+            settings,
+            tracks,
+            selected,
+            selection_only: false,
+            source_rate: self.engine.actual_sample_rate,
+            encoder: matches!(kind, Mix | Stems) && audio::ffmpeg().is_some(),
+            automatic_end: self.session.song_end.is_none(),
         });
-        self.export = Some(ExportDialog { settings, stems });
     }
 
     fn export(&mut self, dialog: ExportDialog) {
+        if self.recorder.is_some() || self.render_job.is_some() {
+            self.status_message = "録音・書き出し中は開始できません".into();
+            return;
+        }
         let s = &dialog.settings;
+        self.export_memory[dialog.kind as usize] = Some(s.clone());
+        let name = s.name.trim().to_owned();
+        let folder = s.folder.clone();
+        if dialog.kind == ExportKind::Project {
+            let song = self.session.clone();
+            let sources = project::Sources::collect(&song, &self.engine.audio_pool);
+            self.render_job = Some(RenderJob {
+                writer: Some(Writer::start(name.clone(), move |cancel| {
+                    output(&folder, &name, "dawproject", cancel, |out| {
+                        project::write(out, &song, sources, cancel)
+                    })?;
+                    Ok(false)
+                })),
+                ..Default::default()
+            });
+            return;
+        }
         let Some((start, end)) = self.session.export_range(s.loop_range) else {
             return;
         };
-        self.export_memory[usize::from(dialog.stems.is_some())] = Some(s.clone());
-        // Without a song end marker the end is the last event: let it ring out
-        let tail = if s.loop_range || self.session.song_end.is_some() {
-            0.0
-        } else {
-            TAIL_SEC
-        };
-        let name = s.name.trim();
-        let item = |song: Session, file: &str, path: PathBuf| Item {
+        if dialog.kind == ExportKind::Midi {
+            let single = s.single_track;
+            let mut song = self.session.clone();
+            if dialog.selection_only {
+                for t in &mut song.tracks {
+                    t.clips.retain(|c| dialog.selected.contains(&c.id));
+                }
+            } else {
+                song.tracks.retain(|t| {
+                    dialog.tracks.iter().any(|choice| choice.on && choice.track == t.id)
+                });
+            }
+            self.render_job = Some(RenderJob {
+                writer: Some(Writer::start(name.clone(), move |cancel| {
+                    output(&folder, &name, "mid", cancel, |out| {
+                        midi::write(out, &song, (start, end), single, cancel)
+                    })?;
+                    Ok(false)
+                })),
+                ..Default::default()
+            });
+            return;
+        }
+        let tail = if dialog.tail() { TAIL_SEC } else { 0.0 };
+        let item = |song, name| Item {
             song,
             start,
             end,
             tail,
-            name: file.to_string(),
-            then: Then::File(path, s.format),
+            name,
+            then: Then::File(folder.clone(), s.audio.clone()),
         };
-        // Names are taken as they are given out, so two items cannot share one
-        let mut taken: Vec<PathBuf> = Vec::new();
-        let mut free = |file: &str| {
-            let mut path = free_wav_path(&s.folder, file);
-            let mut n = 2;
-            while taken.contains(&path) {
-                path = free_wav_path(&s.folder, &format!("{file} ({n})"));
-                n += 1;
-            }
-            taken.push(path.clone());
-            path
-        };
-        let items: Vec<Item> = match &dialog.stems {
-            None => vec![item(self.session.clone(), name, free(name))],
-            Some(tracks) => tracks
+        let items = if dialog.kind == ExportKind::Mix {
+            vec![item(self.session.clone(), name)]
+        } else {
+            dialog
+                .tracks
                 .iter()
                 .filter(|t| t.on)
-                .map(|t| {
-                    let file = format!("{} {}", name, t.name);
-                    item(self.session.stem(t.track), &file, free(&file))
-                })
-                .collect(),
+                .map(|t| item(self.session.stem(t.track), format!("{} {}", name, t.name)))
+                .collect()
         };
         self.start_render(items);
     }
@@ -229,8 +311,8 @@ impl LightningDawApp {
         if items.is_empty() {
             return;
         }
-        if self.recorder.is_some() {
-            self.status_message = "録音中は書き出せません".to_string();
+        if self.recorder.is_some() || self.render_job.is_some() {
+            self.status_message = "録音・書き出し中は開始できません".to_string();
             return;
         }
         let restart = self.engine.is_running();
@@ -240,34 +322,46 @@ impl LightningDawApp {
         self.render_job = Some(RenderJob {
             total: items.len(),
             queue: items.into(),
-            current: None,
             restart,
-            made: Vec::new(),
-            errors: Vec::new(),
-            clipped: false,
+            ..Default::default()
         });
     }
 
     /// The export window and the progress of a render.
     pub(super) fn draw_render_windows(&mut self, ctx: &egui::Context) {
-        let ready = [false, true].map(|l| self.session.export_range(l).is_some());
-        if draw_export(ctx, &mut self.export, ready) {
-            if let Some(dialog) = self.export.take() {
-                self.export(dialog);
+        if self.export.is_some() {
+            let ready = [false, true].map(|l| self.session.export_range(l).is_some());
+            if draw_export(ctx, &mut self.export, ready) {
+                if let Some(dialog) = self.export.take() {
+                    self.export(dialog);
+                }
             }
         }
         let Some(job) = &mut self.render_job else {
             return;
         };
+        if let Some(writer) = &mut job.writer {
+            if let Some(result) = writer.poll() {
+                match result {
+                    Ok(clipped) => job.clipped |= clipped,
+                    Err(e) => job.errors.push(format!("{}: {e}", writer.name)),
+                }
+                job.writer = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                if draw_progress(ctx, &writer.name, None) {
+                    self.end_render(true);
+                }
+                return;
+            }
+        }
         ctx.request_repaint();
         if job.current.is_none() {
             let Some(item) = job.queue.pop_front() else {
                 self.end_render(false);
                 return;
             };
-            let render = self
-                .engine
-                .offline_render(&item.song, item.start, item.end, item.tail);
+            let render = self.engine.offline_render(&item.song, item.start, item.end, item.tail);
             job.current = Some((item, render));
         }
         let Some((item, render)) = &mut job.current else {
@@ -275,7 +369,7 @@ impl LightningDawApp {
         };
         let number = job.total - job.queue.len();
         let done = (number as f32 - 1.0 + render.progress()) / job.total as f32;
-        if draw_progress(ctx, &item.name, done) {
+        if draw_progress(ctx, &item.name, Some(done)) {
             self.end_render(true);
             return;
         }
@@ -292,19 +386,13 @@ impl LightningDawApp {
             let range = ((item.end - item.start) * 60.0 / bpm * data.sample_rate as f64).round();
             data = trim_tail(data, range as usize);
         }
-        let Some(job) = &mut self.render_job else {
-            return;
-        };
-        if let Then::File(path, format) = &item.then {
-            let peak = data
-                .left
-                .iter()
-                .chain(&data.right)
-                .fold(0.0_f32, |m, v| m.max(v.abs()));
-            job.clipped |= peak > 1.0 && *format != WavFormat::Float32;
-            if let Err(e) = write_wav(path, data.sample_rate, &data.left, &data.right, *format) {
-                job.errors.push(format!("{}: {}", item.name, e));
-            }
+        if let Then::File(folder, options) = item.then {
+            let Some(job) = &mut self.render_job else {
+                return;
+            };
+            job.writer = Some(Writer::start(item.name.clone(), move |cancel| {
+                audio::save(&folder, &item.name, data, &options, cancel)
+            }));
             return;
         }
         let length = data.duration_sec() * bpm / 60.0;
@@ -382,12 +470,15 @@ impl LightningDawApp {
         let Some(job) = self.render_job.take() else {
             return;
         };
+        drop(job.writer);
         drop(job.current);
         if !job.made.is_empty() {
             self.arrange.events.set_all(job.made);
             self.history_dirty = true;
         }
-        self.engine.sync_session(&self.session);
+        if job.total > 0 {
+            self.engine.sync_session(&self.session);
+        }
         self.status_message = if !job.errors.is_empty() {
             format!("書き出せませんでした: {}", job.errors.join(", "))
         } else if cancelled {
@@ -419,6 +510,9 @@ fn trim_tail(data: AudioData, keep: usize) -> AudioData {
     right.truncate(end);
     AudioData::from_channels(data.sample_rate, left, right)
 }
+
+#[cfg(test)]
+mod export_tests;
 
 #[cfg(test)]
 mod tests {

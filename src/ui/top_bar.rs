@@ -128,6 +128,8 @@ pub fn draw_top_bar(
                     ("別のソングから読み込み…", Cmd::ImportSongData),
                     ("ミックスダウンを書き出し…", Cmd::ExportMixdown),
                     ("ステムを書き出し…", Cmd::ExportStems),
+                    ("MIDI を書き出し…", Cmd::ExportMidi),
+                    ("DAWproject を書き出し…", Cmd::ExportProject),
                 ] {
                     if ui.button(command::label(text, cmd)).clicked() {
                         actions.push(UiAction::Cmd(cmd));
