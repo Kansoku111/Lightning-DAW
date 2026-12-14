@@ -53,8 +53,9 @@ pub fn take() -> Vec<KeyPress> {
 }
 
 /// Window message hook (winit `with_msg_hook`): notes the keys pressed in the
-/// app's own windows and lets every message through. In plugin editors only F12
-/// (hide them) and Alt+Page Up / Down (their presets) are taken.
+/// app's own windows and lets every message through. In plugin editors F12 (hide
+/// them), Alt+Page Up / Down (their presets) and the transport keys are taken; the
+/// transport keys do not reach the plugin, unless it is taking text.
 #[cfg(windows)]
 pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -76,13 +77,11 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     let held = |vk: i32| unsafe { GetKeyState(vk) } < 0;
     let (root, class) = root_class(msg.hwnd);
     let ours = class == "Window Class";
-    let key = msg.wParam as u16;
-    let preset_key = matches!(key, VK_PRIOR | VK_NEXT) && held(0x12);
-    let in_plugin = class == PLUGIN_WINDOW_CLASS && (key == VK_F12 || preset_key);
+    let in_plugin = class == PLUGIN_WINDOW_CLASS;
     if !ours && !in_plugin {
         return false;
     }
-    let press = KeyPress {
+    let mut press = KeyPress {
         vk: msg.wParam as u16,
         mods: Mods {
             ctrl: held(0x11),
@@ -91,13 +90,54 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
         },
         down,
         repeat: down && msg.lParam & (1 << 30) != 0,
-        window: if in_plugin { root } else { 0 },
+        window: 0,
     };
+    let mut taken = false;
+    if in_plugin {
+        let preset_key = matches!(press.vk, VK_PRIOR | VK_NEXT) && press.mods.alt;
+        // As in Studio One, play and stop work while a plugin window is in front
+        taken = transport_key(&press) && !plugin_takes_text(msg.hwnd);
+        if press.vk != VK_F12 && !preset_key && !taken {
+            return false;
+        }
+        press.window = root;
+    }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if queue.len() < 256 {
         queue.push(press);
     }
-    false
+    taken
+}
+
+/// Play / stop keys, which a plugin window passes on to the app.
+pub fn transport_key(press: &KeyPress) -> bool {
+    use crate::ui::command::{lookup, Cmd};
+    matches!(lookup(press), Some(Cmd::TogglePlay | Cmd::Play | Cmd::Stop))
+}
+
+/// A text field of the plugin has the keyboard: a caret, or a Windows edit control.
+#[cfg(windows)]
+fn plugin_takes_text(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO, GUI_CARETBLINKING,
+    };
+    // SAFETY: the info struct is sized and zeroed; the buffer length matches the buffer.
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        if GetGUIThreadInfo(thread, &mut info) == 0 {
+            return false;
+        }
+        if !info.hwndCaret.is_null() || info.flags & GUI_CARETBLINKING != 0 {
+            return true;
+        }
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(info.hwndFocus, name.as_mut_ptr(), name.len() as i32);
+        String::from_utf16_lossy(&name[..len.max(0) as usize])
+            .to_ascii_lowercase()
+            .contains("edit")
+    }
 }
 
 /// `LIGHTNING_DAW_UI_ONLY=script`: mouse input comes from a test script.
@@ -294,5 +334,19 @@ mod tests {
         assert!(Chord::parse("Caps Lock").unwrap().matches(&press(VK_OEM_ATTN, false, false, false)));
         assert!(Chord::parse("Ctrl++").is_some());
         assert!(Chord::parse("Nonsense").is_none());
+    }
+
+    #[test]
+    fn plugin_windows_pass_on_only_play_and_stop() {
+        let key = |vk| transport_key(&press(vk, false, false, false));
+        // Space, Enter, NumPad0 and the media keys
+        for vk in [0x20, VK_RETURN, 0x60, 0xB2, 0xB3] {
+            assert!(key(vk), "{vk:#x}");
+        }
+        // Letters, arrows and F12 stay with the plugin (F12 is taken on its own)
+        for vk in [0x52, 0x41, 0x25, 0x7B, VK_TAB] {
+            assert!(!key(vk), "{vk:#x}");
+        }
+        assert!(!transport_key(&press(0x20, true, false, false)));
     }
 }

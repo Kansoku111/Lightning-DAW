@@ -33,6 +33,17 @@ impl LightningDawApp {
                 }
                 continue;
             }
+            // A plugin window passes on only its own few keys (see keys::msg_hook)
+            if press.window != 0 {
+                let cmd = command::lookup(&press).filter(|_| press.down);
+                if let Some(cmd) = cmd.filter(|_| self.song_window.is_none()) {
+                    self.key_window = press.window;
+                    self.run(cmd, self.focused_area(), actions);
+                    self.key_window = 0;
+                    ran = true;
+                }
+                continue;
+            }
             // The QWERTY keyboard takes its keys before the shortcuts; releases
             // always reach it so no note hangs
             if let Some(keyboard) = self.qwerty.as_mut().filter(|_| !typing || !press.down) {
