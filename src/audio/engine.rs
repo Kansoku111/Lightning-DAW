@@ -125,6 +125,8 @@ pub(crate) struct RtAudioClip {
 }
 
 impl RtAudioClip {
+    const RAMP: f64 = 64.0;
+
     fn level_at(&self, beat: f64) -> f32 {
         event_level(self.gain, self.fade_in, self.fade_out, self.start, self.end, beat)
     }
@@ -132,12 +134,11 @@ impl RtAudioClip {
     /// Gain `rel` samples into the event: its volume and fades, short ramps at
     /// both ends and silence outside.
     fn shape_at(&self, rel: f64, samples_per_beat: f64) -> f32 {
-        const RAMP: f64 = 64.0;
         let length = (self.end - self.start) * samples_per_beat;
         if rel < 0.0 || rel >= length {
             return 0.0;
         }
-        let ramp = (rel / RAMP).min((length - rel) / RAMP).clamp(0.0, 1.0) as f32;
+        let ramp = (rel / Self::RAMP).min((length - rel) / Self::RAMP).clamp(0.0, 1.0) as f32;
         ramp * self.level_at(self.start + rel / samples_per_beat)
     }
 }
@@ -199,7 +200,9 @@ fn timeline_of(
             }
             ClipContent::Midi { .. } => {
                 ctls.extend(clip.played_controls().map(|c| Control { beat: clip.start + c.beat, ..*c }));
-                for n in clip.played_notes() {
+                let played = clip.played_notes();
+                notes.reserve(played.len());
+                for n in played.iter() {
                     let start = clip.start + n.start;
                     let end = (start + n.length).max(start + MIN_NOTE_BEATS);
                     notes.push(RtNote {
@@ -595,7 +598,7 @@ pub(crate) fn render_audio_clips(
     out_l: &mut [f32],
     out_r: &mut [f32],
 ) {
-    const FADE: f64 = 64.0;
+    const FADE: f64 = RtAudioClip::RAMP;
     let b0 = seg.beat;
     let b1 = b0 + seg.len as f64 / samples_per_beat;
     let seg_start = b0 * samples_per_beat;
@@ -609,11 +612,26 @@ pub(crate) fn render_audio_clips(
         let i1 = ((clip_start + clip_len - seg_start).ceil().max(0.0) as usize).min(seg.len);
         let ratio = c.data.sample_rate as f64 / sample_rate;
         let src_offset = c.offset_sec * c.data.sample_rate as f64;
+        if i0 >= i1 {
+            continue;
+        }
+        // All four ramps are monotone. Test the outermost samples with the
+        // same arithmetic as the per-sample path, including fractional starts.
+        let first = seg_start + i0 as f64 - clip_start;
+        let last = seg_start + (i1 - 1) as f64 - clip_start;
+        let steady = first >= FADE
+            && clip_len - last >= FADE
+            && (c.fade_in <= 0.0 || (c.start + first / samples_per_beat) - c.start >= c.fade_in)
+            && (c.fade_out <= 0.0 || c.end - (c.start + last / samples_per_beat) >= c.fade_out);
         for i in i0..i1 {
             let rel = seg_start + i as f64 - clip_start;
             let (l, r) = c.data.sample_at(src_offset + rel * ratio);
-            let fade = ((rel / FADE).min((clip_len - rel) / FADE)).clamp(0.0, 1.0) as f32;
-            let level = fade * c.level_at(c.start + rel / samples_per_beat);
+            let level = if steady {
+                c.gain
+            } else {
+                let fade = ((rel / FADE).min((clip_len - rel) / FADE)).clamp(0.0, 1.0) as f32;
+                fade * c.level_at(c.start + rel / samples_per_beat)
+            };
             out_l[seg.off + i] += l * level;
             out_r[seg.off + i] += r * level;
         }
@@ -839,6 +857,26 @@ fn pan_gains(pan: f32) -> (f32, f32) {
     let l = if p > 0.0 { 1.0 - p } else { 1.0 };
     let r = if p < 0.0 { 1.0 + p } else { 1.0 };
     (l, r)
+}
+
+/// Apply a constant fader and measure the peak. Independent accumulators
+/// let the compiler process adjacent samples together, without changing how
+/// f32::max ignores NaNs from plugins.
+fn gain_and_peak(samples: &mut [f32], gain: f32) -> f32 {
+    let mut peaks = [0.0_f32; 4];
+    let (chunks, tail) = samples.as_chunks_mut::<4>();
+    for chunk in chunks {
+        for (s, peak) in chunk.iter_mut().zip(&mut peaks) {
+            *s *= gain;
+            *peak = peak.max(s.abs());
+        }
+    }
+    let mut peak = peaks.into_iter().fold(0.0_f32, f32::max);
+    for s in tail {
+        *s *= gain;
+        peak = peak.max(s.abs());
+    }
+    peak
 }
 
 /// What a renderer reads and writes: the live stream's, or those of an
@@ -1340,26 +1378,25 @@ fn make_renderer(
             let (start_l, start_r) = prev_gains
                 .insert(tr.id, (target_l, target_r))
                 .unwrap_or((target_l, target_r));
-            let inv_n = 1.0 / (frames.max(1) as f32);
-
-            let mut pk_l: f32 = 0.0;
-            let mut pk_r: f32 = 0.0;
-            for i in 0..frames {
-                let t = (i + 1) as f32 * inv_n;
-                let gl = start_l + (target_l - start_l) * t;
-                let gr = start_r + (target_r - start_r) * t;
-                work_l[i] *= gl;
-                work_r[i] *= gr;
-                pk_l = pk_l.max(work_l[i].abs());
-                pk_r = pk_r.max(work_r[i].abs());
+            let mut levels = MeterLevels::default();
+            if start_l == target_l && start_r == target_r
+                && target_l.is_finite() && target_r.is_finite()
+            {
+                levels.peak_l = gain_and_peak(&mut work_l, target_l);
+                levels.peak_r = gain_and_peak(&mut work_r, target_r);
+            } else {
+                let inv_n = 1.0 / (frames.max(1) as f32);
+                for i in 0..frames {
+                    let t = (i + 1) as f32 * inv_n;
+                    let gl = start_l + (target_l - start_l) * t;
+                    let gr = start_r + (target_r - start_r) * t;
+                    work_l[i] *= gl;
+                    work_r[i] *= gr;
+                    levels.peak_l = levels.peak_l.max(work_l[i].abs());
+                    levels.peak_r = levels.peak_r.max(work_r[i].abs());
+                }
             }
-            frame_meters.insert(
-                tr.id,
-                MeterLevels {
-                    peak_l: pk_l,
-                    peak_r: pk_r,
-                },
-            );
+            frame_meters.insert(tr.id, levels);
 
             for &(bus_id, gain, enabled, pre_fader) in &tr.sends {
                 if enabled && !pre_fader && gain > 0.0 {
@@ -1442,19 +1479,11 @@ fn make_renderer(
                 let gain_l = if audible { tr.volume * pl } else { 0.0 };
                 let gain_r = if audible { tr.volume * pr } else { 0.0 };
 
-                let mut pk_l: f32 = 0.0;
-                let mut pk_r: f32 = 0.0;
-                for i in 0..frames {
-                    work_l[i] *= gain_l;
-                    work_r[i] *= gain_r;
-                    pk_l = pk_l.max(work_l[i].abs());
-                    pk_r = pk_r.max(work_r[i].abs());
-                }
                 frame_meters.insert(
                     tr.id,
                     MeterLevels {
-                        peak_l: pk_l,
-                        peak_r: pk_r,
+                        peak_l: gain_and_peak(&mut work_l, gain_l),
+                        peak_r: gain_and_peak(&mut work_r, gain_r),
                     },
                 );
 
@@ -2575,6 +2604,50 @@ mod tests {
         let seg = Segment { off: 40, len: 60, beat: 0.0, wrapped: true, loop_end: None };
         note_events_for_segment(&notes, &seg, 100.0, &mut held, &mut out);
         assert!(matches!(out[0], (40, MidiEvent::NoteOff { note: 64, .. })));
+    }
+
+    #[test]
+    fn block_gain_matches_sample_envelope_at_fades_and_fractional_offsets() {
+        let signal: Vec<_> = (0..2048).map(|i| (i as f32 * 0.1).sin()).collect();
+        let clip = RtAudioClip {
+            start: 0.12525,
+            end: 1.12525,
+            offset_sec: 0.0123,
+            data: Arc::new(AudioData::from_channels(882, signal.clone(), signal)),
+            gain: 0.71,
+            fade_in: 0.123,
+            fade_out: 0.078,
+            fx: Vec::new(),
+            ara: None,
+        };
+        // The same segment length straddles either ramp or lies wholly between them.
+        for beat in [0.1, 0.248, 0.249, 0.5, 0.921, 0.922, 1.08] {
+            let seg = Segment { off: 3, len: 127, beat, ..Default::default() };
+            let mut l = [0.25; 133];
+            let mut r = [-0.25; 133];
+            render_audio_clips(std::slice::from_ref(&clip), &seg, 1000.0, 1000.0, &mut l, &mut r);
+            for i in 0..l.len() {
+                let rel = beat * 1000.0 + (i as f64 - 3.0) - clip.start * 1000.0;
+                let sample = clip.data.sample_at(clip.offset_sec * 882.0 + rel * 0.882).0;
+                let add = if (3..130).contains(&i) { sample * clip.shape_at(rel, 1000.0) } else { 0.0 };
+                assert_eq!((l[i], r[i]), (0.25 + add, -0.25 + add));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_gain_preserves_peak_with_nan_and_partial_chunks() {
+        let input = [-0.3, f32::NAN, 0.1, 0.2, -0.5, 0.7, -0.9, 0.2, 0.99];
+        for n in 0..=input.len() {
+            let mut samples = input[..n].to_vec();
+            let peak = gain_and_peak(&mut samples, 0.75);
+            let mut expected = 0.0_f32;
+            for (&s, before) in samples.iter().zip(input) {
+                assert_eq!(s.to_bits(), (before * 0.75).to_bits());
+                expected = expected.max(s.abs());
+            }
+            assert_eq!(peak, expected);
+        }
     }
 
     #[test]

@@ -25,16 +25,31 @@ const BEVEL_MIN_H: f32 = 7.0;
 const SHADOW_ALPHA: u8 = 90;
 
 /// How the notes are colored: by their velocity, or in the track's color.
-#[derive(Clone, Copy)]
 pub(super) struct NoteTint {
-    pub colors: NoteColors,
-    pub track: Color32,
+    colors: NoteColors,
+    track: Color32,
+    selected: Vec<bool>,
 }
 
 impl NoteTint {
+    pub(super) fn new(st: &EditorState, track: Color32, count: usize) -> Self {
+        // Share a membership mask between the notes and both passes of the
+        // velocity lane. Searching the selection per stem is quadratic on Select All.
+        let mut selected = Vec::new();
+        if !st.selected.is_empty() {
+            selected.resize(count, false);
+            for &i in st.selected.iter() {
+                if let Some(mark) = selected.get_mut(i) {
+                    *mark = true;
+                }
+            }
+        }
+        Self { colors: st.note_colors, track, selected }
+    }
+
     /// The base color of a note. The track's color is made darker the softer the note is;
     /// the velocity colors carry the velocity in their hue and are all about as light.
-    fn base(self, velocity: u8) -> Color32 {
+    fn base(&self, velocity: u8) -> Color32 {
         match self.colors {
             NoteColors::Velocity => velocity_color(velocity),
             NoteColors::Track => self.track,
@@ -60,7 +75,7 @@ pub(super) fn note_area(
     st: &EditorState,
     na: NoteArea,
     pal: &RollPalette,
-    tint: NoteTint,
+    tint: &NoteTint,
     notes: &[MidiNote],
     over: &Overlays,
 ) {
@@ -148,7 +163,7 @@ fn own_and_onion_notes(
     st: &EditorState,
     view: &RollView,
     pal: &RollPalette,
-    tint: NoteTint,
+    tint: &NoteTint,
     notes: &[MidiNote],
     over: &Overlays,
 ) {
@@ -185,7 +200,7 @@ fn own_and_onion_notes(
         if !inside {
             fill = mix_color(fill, pal.black_row, 0.6);
         }
-        let selected = st.selected.contains(&i);
+        let selected = tint.selected.get(i).copied().unwrap_or(false);
         if selected {
             fill = mix_color(fill, Color32::WHITE, 0.35);
         }
@@ -303,7 +318,7 @@ pub(super) fn name_color(fill: Color32) -> Color32 {
 
 /// On top of the notes: the pen's placement frame, the split line, the selection area
 /// (select tool) and a rectangle being dragged.
-fn frames(gp: &Painter, st: &EditorState, na: NoteArea, tint: NoteTint, over: &Overlays) {
+fn frames(gp: &Painter, st: &EditorState, na: NoteArea, tint: &NoteTint, over: &Overlays) {
     let NoteArea { view, ptr, tool, .. } = na;
     let (grid, row_h) = (view.grid, view.row_h);
     if let Some(n) = over.placing {
@@ -387,7 +402,7 @@ pub(super) fn velocity_lane(
     view: &RollView,
     lane: Option<Rect>,
     pal: &RollPalette,
-    tint: NoteTint,
+    tint: &NoteTint,
     notes: &[MidiNote],
 ) {
     let Some(vel) = lane else {
@@ -395,7 +410,7 @@ pub(super) fn velocity_lane(
     };
     let vp = ui.painter_at(vel);
     vp.rect_filled(vel, CornerRadius::ZERO, pal.lane_bg);
-    let has_sel = !st.selected.is_empty();
+    let has_sel = !tint.selected.is_empty();
     let span = (vel.height() - 6.0).max(1.0);
     let draw_stem = |n: &MidiNote, selected: bool| {
         let x = view.x_of(n.start);
@@ -424,12 +439,12 @@ pub(super) fn velocity_lane(
     };
     if has_sel {
         for (i, n) in notes.iter().enumerate() {
-            if !st.selected.contains(&i) {
+            if !tint.selected[i] {
                 draw_stem(n, false);
             }
         }
         for (i, n) in notes.iter().enumerate() {
-            if st.selected.contains(&i) {
+            if tint.selected[i] {
                 draw_stem(n, true);
             }
         }

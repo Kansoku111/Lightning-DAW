@@ -5,6 +5,7 @@
 
 use crate::model::session::{Clip, ClipContent, ClipId, MidiNote, Session, Track};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Velocity a step is entered with, and with an accent on it.
 pub const NORMAL: u8 = 95;
@@ -146,11 +147,17 @@ impl Pattern {
 
 impl Clip {
     /// What the event plays, in beats from its start.
-    pub fn played_notes(&self) -> Vec<MidiNote> {
+    pub fn played_notes(&self) -> Cow<'_, [MidiNote]> {
         let ClipContent::Midi { notes } = &self.content else {
-            return Vec::new();
+            return Cow::Borrowed(&[]);
         };
         let Some(p) = self.pattern.filter(|p| p.cycle() > EPS) else {
+            // Ordinary, untrimmed parts already contain exactly what plays.
+            if notes.iter().all(|n| {
+                n.start >= 0.0 && n.start < self.length && n.length <= self.length - n.start
+            }) {
+                return Cow::Borrowed(notes);
+            }
             return notes
                 .iter()
                 .filter(|n| n.start >= 0.0 && n.start < self.length)
@@ -195,7 +202,7 @@ impl Clip {
                 out[i].length = out[i].length.min(next - out[i].start);
             }
         }
-        out
+        Cow::Owned(out)
     }
 
     /// New pattern settings. Steps keep their place on the grid; an event that was
@@ -228,7 +235,7 @@ impl Session {
     pub fn pattern_to_part(&mut self, id: ClipId) -> Option<(&Track, &Clip)> {
         let clip = self.find_clip_mut(id)?;
         clip.pattern?;
-        clip.content = ClipContent::Midi { notes: clip.played_notes() };
+        clip.content = ClipContent::Midi { notes: clip.played_notes().into_owned() };
         clip.pattern = None;
         // The expanded notes belong to this event, not to the shared step grid.
         if clip.shared.is_some() {
@@ -264,6 +271,20 @@ mod tests {
 
     fn starts(c: &Clip) -> Vec<f64> {
         c.played_notes().iter().map(|n| n.start).collect()
+    }
+
+    #[test]
+    fn ordinary_parts_borrow_only_when_no_trimming_is_needed() {
+        let note = MidiNote::new(60, 1.0, 1.0, 90);
+        let mut c = event(2.0, vec![note]);
+        c.pattern = None;
+        assert!(matches!(c.played_notes(), Cow::Borrowed(_)));
+        c.length = 1.5;
+        assert_eq!(c.played_notes().as_ref(), [MidiNote { length: 0.5, ..note }]);
+        c.length = 1.0;
+        assert!(c.played_notes().is_empty());
+        c.length = 2.0;
+        assert_eq!(c.played_notes().as_ref(), [note]);
     }
 
     #[test]

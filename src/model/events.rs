@@ -274,7 +274,7 @@ impl Session {
 fn joined_notes(parts: &[Clip], start: f64) -> Vec<MidiNote> {
     let mut all = Vec::new();
     for part in parts {
-        all.extend(part.played_notes().into_iter().map(|n| MidiNote {
+        all.extend(part.played_notes().iter().map(|&n| MidiNote {
             start: n.start + part.start - start,
             ..n
         }));
@@ -521,7 +521,7 @@ mod tests {
         assert!(original.played_notes().is_empty() && original.controls.is_empty());
         for id in [b, c] {
             let old = s.find_clip(id).unwrap().1;
-            assert_eq!(old.played_notes(), [note]);
+            assert_eq!(old.played_notes().as_ref(), [note]);
             assert_eq!(old.controls, [cc]);
         }
     }

@@ -21,6 +21,7 @@ mod paint;
 mod tests;
 mod top_lanes;
 mod view;
+mod waveform;
 
 use drag::{ClipDrag, DragMode, RangeDrag};
 pub(crate) use paint::{dashed_outline, paint_ruler_numbers};

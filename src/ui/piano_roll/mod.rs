@@ -647,9 +647,17 @@ impl EditorState {
             return work;
         }
         let g = gather(&track.clips);
-        let index: HashMap<NoteRef, usize> =
-            g.refs.iter().enumerate().map(|(i, r)| (*r, i)).collect();
-        self.selected = self.refs.map(|r| index.get(&r).copied());
+        // gather keeps each part contiguous. Index only its first note; check the
+        // full reference in case the part has shrunk since the previous frame.
+        let starts: HashMap<ClipId, usize> = g.refs.iter()
+            .enumerate()
+            .filter(|(_, r)| r.index == 0)
+            .map(|(i, r)| (r.part, i))
+            .collect();
+        self.selected = self.refs.map(|r| {
+            let i = starts.get(&r.part)?.checked_add(r.index)?;
+            (g.refs.get(i) == Some(&r)).then_some(i)
+        });
         self.ctl.unpark(&g.controls);
         Work {
             original: g.notes.clone(),
@@ -845,7 +853,11 @@ pub fn draw_piano_roll(
     // ---------- The lanes under the notes ----------
     let velocity = panes.velocity();
     gestures::velocity_stroke(ui, st, &view, &ptr, velocity.unwrap_or(Rect::NOTHING), &mut work.notes);
-    let sel_spans = selected_spans(&work.notes, &st.selected);
+    let sel_spans = if panes.lanes.iter().any(|(lane, _)| matches!(lane, LaneView::Control(_))) {
+        selected_spans(&work.notes, &st.selected)
+    } else {
+        Vec::new()
+    };
     let inp = LaneInput {
         tool: na.tool,
         shape: st.shape,
@@ -867,11 +879,11 @@ pub fn draw_piano_roll(
     gestures::ruler(ui, st, na, &panes, &work.notes, playhead, actions);
 
     // ---------- Paint ----------
-    let tint = NoteTint { colors: st.note_colors, track: color };
+    let tint = NoteTint::new(st, color, work.notes.len());
     let over = Overlays { parts: &work.parts, onion: &onion, placing, split_mark };
-    paint::note_area(ui, st, na, &pal, tint, &work.notes, &over);
+    paint::note_area(ui, st, na, &pal, &tint, &work.notes, &over);
     paint::keys(ui, st, &view, panes.keys, &pal);
-    paint::velocity_lane(ui, st, &view, velocity, &pal, tint, &work.notes);
+    paint::velocity_lane(ui, st, &view, velocity, &pal, &tint, &work.notes);
     lanes::lane_heads(ui, &painter, st, &panes, &pal);
     paint::border_lines(&painter, &panes, &border_lines, &pal);
     paint::ruler(ui, st, &view, panes.ruler, &pal, color, &work.parts);

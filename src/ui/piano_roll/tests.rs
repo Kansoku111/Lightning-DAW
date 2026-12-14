@@ -137,6 +137,24 @@ fn lane_heights_follow_the_number_of_lanes() {
     assert_eq!(st.lane_heights, vec![VEL_H]);
 }
 
+#[test]
+fn stale_note_refs_do_not_select_the_next_part() {
+    let mut ed = Editor::new();
+    let track = &mut ed.session.tracks[0];
+    let mut second = track.clips[0].clone();
+    second.id = 2;
+    second.start = 4.0;
+    track.clips.push(second);
+    ed.st.select_note_refs(&[
+        NoteRef { part: 2, index: 0 },
+        NoteRef { part: 1, index: 1 }, // deleted from part 1
+        NoteRef { part: 1, index: 0 },
+    ]);
+    ed.step(Vec::new());
+    assert_eq!(ed.st.selected.items(), &[1, 0]);
+    assert_eq!(ed.st.selected.focus(), Some(1));
+}
+
 // ---- The editor driven through egui frames: the borders against the lanes ----
 
 use crate::model::session::Track;

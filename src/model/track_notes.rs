@@ -55,6 +55,8 @@ pub fn gather(clips: &[Clip]) -> TrackNotes {
             shared: c.shared.is_some(),
         });
         if let ClipContent::Midi { notes } = &c.content {
+            out.notes.reserve(notes.len());
+            out.refs.reserve(notes.len());
             for (index, n) in notes.iter().enumerate() {
                 let at = c.start + n.start;
                 out.notes.push(MidiNote {

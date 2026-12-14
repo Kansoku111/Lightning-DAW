@@ -194,35 +194,10 @@ fn paint_clip(
         Pos2::new(r.right(), r.bottom() - 1.0),
     );
     let ink = mix_color(base, Color32::WHITE, 0.45);
-    let x0 = content.left().max(clip_area.left()).floor() as i32;
-    let x1 = content.right().min(clip_area.right()).ceil() as i32;
     match &c.content {
         ClipContent::Audio { path, offset_sec } => {
             if let Some(data) = pool.get(path) {
-                let cy = content.center().y;
-                let half = content.height() * 0.5 - 1.0;
-                let sr = data.sample_rate as f64;
-                let to_frame = |b: f64| ((b - c.start) * 60.0 / bpm as f64 + offset_sec) * sr;
-                // The waveform shows the event volume
-                let gain = 10.0_f32.powf(c.gain_db / 20.0);
-                let mut shapes = Vec::with_capacity((x1 - x0).max(0) as usize);
-                for x in x0..x1 {
-                    let f0 = to_frame(view.beat_at(x as f32));
-                    let f1 = to_frame(view.beat_at(x as f32 + 1.0));
-                    let (lo, hi) = data.peak_range(f0, f1);
-                    if hi - lo < 1e-4 {
-                        continue;
-                    }
-                    let (lo, hi) = ((lo * gain).clamp(-1.0, 1.0), (hi * gain).clamp(-1.0, 1.0));
-                    shapes.push(Shape::line_segment(
-                        [
-                            Pos2::new(x as f32 + 0.5, cy - hi * half),
-                            Pos2::new(x as f32 + 0.5, cy - lo * half + 0.5),
-                        ],
-                        Stroke::new(1.0_f32, ink),
-                    ));
-                }
-                p.extend(shapes);
+                super::waveform::paint(p, view, content, c, *offset_sec, bpm, ink, &data);
             } else {
                 p.text(
                     content.left_center() + Vec2::new(4.0, 0.0),
@@ -234,6 +209,8 @@ fn paint_clip(
             }
         }
         ClipContent::Midi { .. } => {
+            let x0 = content.left().max(clip_area.left()).floor() as i32;
+            let x1 = content.right().min(clip_area.right()).ceil() as i32;
             let notes = c.played_notes();
             // A mark where the pattern starts over
             if let Some(pat) = c.pattern {
